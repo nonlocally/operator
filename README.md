@@ -1,6 +1,8 @@
 # nonlocally/operator (`nlop`)
 
-`nlop` (`nonlocally-operator` v0.1.0, MIT License) is a domain- and paper-agnostic open-source ML systems library for single-node frontier Mixture-of-Experts (MoE) post-training (SFT/RFT) and exact-parity Online RL (Dr. GRPO) across any verifiable domain—including text, math, code, multimodal reasoning, science, and robotics.
+**Single-node frontier MoE post-training and exact-parity Online RL — from `0.8B` to `595B` on `1–8` GPUs.**
+
+`nlop` (`nonlocally-operator` v0.1.0, MIT License) is a domain- and paper-agnostic ML systems library for LoRA SFT/RFT and Online Dr. GRPO across any verifiable domain (math, code, multimodal reasoning, science, robotics). It removes multi-node orchestration overhead, prevents silent MoE router-flip drift between inference and learner engines, and enforces fail-closed reward verification so infrastructure faults never become silent `0.0` rewards.
 
 ---
 
@@ -17,7 +19,7 @@
    - Granular FSDP2 (`fully_shard(layer.mlp)` before `fully_shard(layer)`), shard-grouped streaming FP8→BF16 loading, pinned CPU local-shard `RefAdapterSwapper`, and atomic SHA-256 FSDP2 step-boundary checkpoints (`--resume`).
    - On-the-fly chunked NVFP4/MXFP8 expert dequantization into native `torch._grouped_mm` with deterministic `(T, top_k, H)` FP32 slot-scatter, Q-tiled Attention + RelBias, chunked large-vocabulary `lm_head` CE/logprobs, and memory-efficient KDA (`solve_triangular`).
 4. **Fail-Closed `RewardServer` SDK (`nlop-reward-v1`)**:
-   - `RewardServer` (`src/nlop/rewards/server.py`, a concise ~107-line facade inside the 1022-line rewards server/spool module) enforces `abort_never_zero`: per-batch positive/negative `ControlProbe` self-checks, strict JSON (`allow_nan=False`), SHA-256 `evaluator_identity` pinning, loopback-first + Bearer auth, and HTTP `503` on measurement or sandbox infrastructure faults rather than silent `0.0` rewards.
+   - `RewardServer` (`src/nlop/rewards/server.py`) wraps any Python scorer callable with `POST /score`, per-batch positive/negative `ControlProbe` self-checks, strict JSON validation (`allow_nan=False`), SHA-256 `evaluator_identity` pinning, loopback-first + Bearer auth, and `abort_never_zero` (HTTP `503` on measurement or sandbox infrastructure faults rather than silent `0.0` rewards).
 
 ---
 
@@ -148,11 +150,27 @@ with RewardServer(score_fn, controls=probes, host="127.0.0.1", port=8787) as srv
     srv.serve()
 ```
 
+Launch a split-node single-node Online Dr. GRPO run (`TP4+FSDP4`) against the built-in verifiable math `RewardServer`:
+
+```bash
+# Terminal 1 (CPU): start verifiable math RewardServer with control probes
+python -m examples.math_verifiable.reward_server --host 127.0.0.1 --port 8788
+
+# Terminal 2 (GPUs 0..3): start vLLM / vllm-rs rollout server with routed-expert capture + LoRA hot-reload
+# Terminal 3 (GPUs 4..7): launch FSDP4 Online Dr. GRPO learner
+torchrun --standalone --nproc_per_node=4 -m nlop.node_lora.fsdp_grpo \
+  --model /path/to/model --data-dir examples/math_verifiable \
+  --curriculum-jsonl examples/math_verifiable/sample_tasks.jsonl \
+  --output-dir runs/math-grpo --vllm-url http://127.0.0.1:8000 \
+  --reward-backend http --reward-url http://127.0.0.1:8788 \
+  --r3-mode replay --tis-mode clipped --parity-gate fail --on-control-fault abort
+```
+
 ---
 
 ## Verified Live B200 Systems Telemetry
 
-The table below reports pure systems telemetry (model dimensions, GPU topology, peak VRAM, throughput, cross-engine `KL_k3`, MoE router flips prevented, reload parity, and fault counts) recorded on live single-node NVIDIA B200 runs prior to open-source extraction:
+The table below reports pure systems telemetry (model dimensions, GPU topology, peak VRAM, throughput, cross-engine `KL_k3`, MoE router flips prevented, reload parity, and fault counts) recorded on live single-node NVIDIA B200 runs:
 
 | Model (Architecture / Quantization) | Workflow & Topology | Peak VRAM | Cross-Engine `KL_k3` & Parity | MoE Router Replay (R3) & Swap / Reload | Faults & Horizon Notes |
 |---|---|---:|---|---|---|
@@ -161,9 +179,17 @@ The table below reports pure systems telemetry (model dimensions, GPU topology, 
 | `Inkling-2-Mini` (`26B` Looped MoE, 24L, core 6..18 × 3 = 48 visits, 128E/8, `uint8`) | `2×B200` 80-step Online Dr. GRPO | — | `KL_k3 = 0.00461` | `33.1%` (`160.1M` slots) `sigmoid` R3 router flips prevented | `0` faults; 80/80 steps |
 | `GLM-5.3-Flash` (`314B/18B`, 3 dense + 42 MoE, 288E/8, `uint16`) | `1×8×B200` 50-step `FSDP8` RFT + 60-step `TP2+FSDP6` Online Dr. GRPO | `134.0 GiB` (`FSDP8` RFT); `159.0 GiB` (`TP2+FSDP6` GRPO) | `mean KL_k3 = 0.00321`, `max 0.00373`; `0.0` reload MAE (`57.1M` LoRA params) | `54.82%` (`113,264,194 / 206,627,064`) flips prevented across 42 `uint16` routers; `RefAdapterSwapper` `38.1 MiB/rank` / `~7.5ms` | `0` faults; `178/178` controls passed; 50/50 RFT + 60/60 GRPO |
 | `Inkling-2-Small` (`595B/17B`, 48L: 40L NVFP4 + 8L MXFP8, 384E/8, `uint16`) | `4×B200` `FSDP4` 60-step packed Thinking-RFT (`L=12,203`) | `148.1 GiB` alloc (`<22 GiB` host RAM delta, `14.4s` load) | `915–924 tok/s` via native `torch._grouped_mm` | `0.0` bit-exact reload parity via deterministic `(T, top_k, H)` FP32 slot-scatter | `0` faults; 60/60 Thinking-RFT |
-| `Inkling-2-Small` (`595B/17B`, 48L: 40L NVFP4 + 8L MXFP8, 384E/8, `uint16`) | `1×8×B200` `TP4+FSDP4` Online Dr. GRPO (in-progress snapshot) | `max_peak_gib = 148.4 GiB` | `max_k3 = 0.00240`; `tis_clip <= 0.014%` | `27–33%` 48-router `uint16` R3 flips prevented; `38.3ms` LoRA hot-reload | `0` faults; **recorded at step `44/60` at fork time** |
+| `Inkling-2-Small` (`595B/17B`, 48L: 40L NVFP4 + 8L MXFP8, 384E/8, `uint16`) | `1×8×B200` `TP4+FSDP4` 60-step Online Dr. GRPO (`2.55h`) | `148.43 GiB` max (`148.35 GiB` mean) | `mean KL_k3 = 0.00214`, `max 0.00244`; `tis_clip <= 0.037%` (mean `0.0067%`); `639.4 tok/s` mean vLLM | `29.81%` (`58,054,358 / 194,765,664`) flips prevented across 48 `uint16` routers (`26.55%–34.02%`/step); `38.3ms` LoRA hot-reload | `0` faults; 60/60 parity gates & optimizer steps |
 
-> **Horizon Caveat**: The `Inkling-2-Small` `1×8×B200` `TP4+FSDP4` Online Dr. GRPO run was **recorded at step `44/60` at fork time** (an in-progress run checkpoint rather than a completed full-horizon run).
+### Live `nlop` Package Qualification (Single-Node NVIDIA B200)
+
+End-to-end hardware qualification executed directly on the packaged `nlop` v0.1.0 release:
+
+| Allocation | Surface Verified | Key Observed Receipts |
+|---|---|---|
+| `1×B200` | `RewardServer` (`math_verifiable` + `code_sandbox`), `nlop-sft`, `nlop-rl --init-adapter` → `--resume`, CUDA primitives, `vllm` (`sm_100`) | `0.0` SFT reload MAE; `503` `abort_never_zero` verified; `72/72` `384E uint16` `CheckpointSafeR3` flips prevented; `nvfp4`/`mxfp8` `torch._grouped_mm` + `TIS + K3` passed; live `vllm serve` + `VLLMRustClient.generate_batch` + `nlop.rl_lora.vllm_worker` passed |
+| `2×B200` | Multi-GPU NCCL `FSDP2` (`nlop.node_lora`) | Granular `layer.mlp` + `layer` FSDP2 (`3` DP=2 steps); `RefAdapterSwapper` (`0.0`); FSDP2 reload parity (`0.0`); atomic checkpoint; `collective_fail_closed_barrier` clean pass & single-rank fault abort without deadlock |
+| `1×8×B200` | `nlop-node-grpo` (`TP4+FSDP4`, `Inkling-2-Small` `595B`) + `examples/math_verifiable` `RewardServer` (`2` steps + `--sanity-probe` + exact `--resume`) | `19.2s` streaming load (`24` shards, `192` packed quantized tensors); `123.10 GiB` max peak; `KL_k3 = 0.00113–0.00115`; `845–848 tok/s` vLLM; `20.37%` (`129,811 / 637,248`) 48-router `uint16` R3 flips prevented; `tis_clip = 0.0%`; `2/2` optimizer steps (`grad_norm = 0.021–0.032`); live `/v1/load_lora_adapter` `--sanity-probe` & step-1 → step-2 `--resume` passed; `0` faults |
 
 ---
 

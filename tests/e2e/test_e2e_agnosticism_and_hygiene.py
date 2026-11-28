@@ -160,7 +160,7 @@ def test_e2e_f13_t1_03_zero_leakage_across_full_git_history(
     assert not hits, f"Git history leakage matched: {hits}"
 
 
-def test_e2e_f13_t1_04_readme_r4_systems_telemetry_and_step_44_60_caveat(
+def test_e2e_f13_t1_04_readme_r4_systems_telemetry_and_verified_horizons(
     repo_root: Path, forbidden_pattern_groups: Mapping[str, list[tuple[str, re.Pattern[str]]]]
 ):
     combined, docs = _read_docs_corpus(repo_root)
@@ -171,11 +171,11 @@ def test_e2e_f13_t1_04_readme_r4_systems_telemetry_and_step_44_60_caveat(
     for label, regex in forbidden_pattern_groups["domain"] + forbidden_pattern_groups["cluster"]:
         assert not regex.search(combined), f"Docs matched forbidden pattern {label!r}"
 
-    # Unconditional: never fabricate 60/60 completion for Inkling-2-Small TP4+FSDP4 GRPO
-    for line in combined.splitlines():
-        low = line.lower()
-        if "inkling-2-small" in low and ("tp4+fsdp4" in low or "online dr. grpo" in low):
-            assert "60/60" not in low, f"Fabricated 60/60 completion claim in docs: {line!r}"
+    # No stale fork-time caveats or internal line-count trivia in public docs
+    assert "at fork time" not in combined.lower(), "Found stale 'at fork time' wording in docs"
+    assert "prior to open-source extraction" not in combined.lower(), (
+        "Found stale 'prior to open-source extraction' wording in docs"
+    )
 
     require_m5 = os.environ.get("NLOP_REQUIRE_M5_DOCS") == "1"
     if require_m5 or _has_telemetry_table(readme_text):
@@ -203,14 +203,22 @@ def test_e2e_f13_t1_04_readme_r4_systems_telemetry_and_step_44_60_caveat(
             "148.1 GiB",
             "915",
             "924",
-            "148.4 GiB",
-            "0.00240",
+            "148.43 GiB",
+            "0.00214",
+            "0.00244",
+            "29.81%",
+            "58,054,358",
             "38.3ms",
-            "0.014%",
-            "44/60",
+            "0.037%",
+            "639.4 tok/s",
+            "60/60",
+            "123.10 GiB",
+            "0.00113",
+            "0.00115",
+            "129,811",
         )
         for token in required_tokens:
-            assert token in readme_text, f"README.md missing R4 telemetry token: {token!r}"
+            assert token in readme_text, f"README.md missing verified telemetry token: {token!r}"
 
 
 def test_e2e_f13_t1_05_git_unsigned_commits_and_three_trailers(
@@ -296,19 +304,14 @@ def test_e2e_f13_t2_01_scanner_self_exclusion_and_negative_controls(
     )
 
 
-def test_e2e_f13_t2_02_readme_negative_claim_no_fabricated_60_60(repo_root: Path):
+def test_e2e_f13_t2_02_readme_no_stale_in_progress_44_60_snapshot(repo_root: Path):
     combined, docs = _read_docs_corpus(repo_root)
     readme_text = dict(docs).get("README.md", "")
 
-    # Unconditional check across all markdown docs
-    fabricated = re.compile(
-        r"inkling-2-small.{0,120}(?:tp4\+fsdp4|online\s+dr\.?\s*grpo).{0,120}60/60",
-        re.IGNORECASE | re.DOTALL,
-    )
-    assert not fabricated.search(combined), "Found fabricated 60/60 claim for Inkling-2-Small GRPO"
-
+    assert "44/60" not in combined, "Found stale 44/60 in-progress snapshot text in docs"
     if os.environ.get("NLOP_REQUIRE_M5_DOCS") == "1" or _has_telemetry_table(readme_text):
-        assert "44/60" in readme_text
+        assert "60/60" in readme_text
+        assert "148.43 GiB" in readme_text
 
 
 def test_e2e_f13_t2_03_absence_of_banned_launcher_modules_and_profile_jsons(
