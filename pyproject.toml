@@ -26,6 +26,7 @@ examples = ["numpy>=1.26"]
 
 [project.scripts]
 nlop-workflows = "nlop.workflows:main"
+nlop-reward-server = "nlop.rewards.server:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

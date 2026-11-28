@@ -34,6 +34,24 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "get_model_family": ("nlop.model_families", "get_model_family"),
     "detect_model_family": ("nlop.model_families", "detect_model_family"),
     "resolve_model_family": ("nlop.model_families", "resolve_model_family"),
+    # Reward protocol & server SDK
+    "RewardServer": ("nlop.rewards.server", "RewardServer"),
+    "ControlProbe": ("nlop.rewards.protocol", "ControlProbe"),
+    "ControlProbeSpec": ("nlop.rewards.protocol", "ControlProbeSpec"),
+    "RewardCandidate": ("nlop.rewards.protocol", "RewardCandidate"),
+    "RewardCandidateResult": ("nlop.rewards.protocol", "RewardCandidateResult"),
+    "RewardBatchResult": ("nlop.rewards.protocol", "RewardBatchResult"),
+    "RewardBackend": ("nlop.rewards.protocol", "RewardBackend"),
+    "RewardClientConfig": ("nlop.rewards.client", "RewardClientConfig"),
+    "RewardHTTPClient": ("nlop.rewards.client", "RewardHTTPClient"),
+    "SpoolRewardBackend": ("nlop.rewards.client", "SpoolRewardBackend"),
+    "InProcessRewardBackend": ("nlop.rewards.client", "InProcessRewardBackend"),
+    "build_reward_backend": ("nlop.rewards.client", "build_reward_backend"),
+    "RewardError": ("nlop.rewards.protocol", "RewardError"),
+    "RewardRequestError": ("nlop.rewards.protocol", "RewardRequestError"),
+    "RewardConfigError": ("nlop.rewards.protocol", "RewardConfigError"),
+    "RewardMeasurementFault": ("nlop.rewards.protocol", "RewardMeasurementFault"),
+    "RewardSourceError": ("nlop.rewards.protocol", "RewardSourceError"),
 }
 
 __all__ = ["__version__", *_LAZY_EXPORTS]

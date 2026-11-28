@@ -37,6 +37,13 @@ def test_stdlib_operator_not_shadowed_and_pure_stdlib_import_boundary():
         "import nlop.workflows\n"
         "import nlop.inkling\n"
         "import nlop.model_families\n"
+        "import nlop.rewards\n"
+        "import nlop.rewards.protocol\n"
+        "import nlop.rewards.server\n"
+        "import nlop.rewards.client\n"
+        "assert nlop.RewardServer is nlop.rewards.RewardServer\n"
+        "assert nlop.RewardHTTPClient is nlop.rewards.RewardHTTPClient\n"
+        "assert nlop.ControlProbe is nlop.rewards.ControlProbe\n"
         "assert nlop.__version__ == '0.1.0'\n"
         "forbidden = {\n"
         "    'torch', 'transformers', 'peft', 'vllm', 'numpy', 'PIL',\n"
@@ -71,6 +78,7 @@ def test_packaging_metadata_license_python_version_and_scripts():
 
     scripts = project.get("scripts", {})
     assert "nlop-workflows" in scripts
+    assert "nlop-reward-server" in scripts
     for script_name, target in scripts.items():
         mod_name, attr_name = target.split(":", 1)
         mod = importlib.import_module(mod_name)
@@ -411,10 +419,25 @@ def test_static_leakage_and_domain_agnosticism_across_files_and_git_history():
         ("3015", "6388"),
         ("cluster.", "py"),
         ("worker.", "py"),
+        ("gd", "stk"),
+        ("shaped_", "v3b"),
+        ("sky", "rl"),
+        ("michae", "langelo"),
+    ]
+    word_boundary_fragments = [
+        ("i", "ou"),
+        ("di", "ce"),
+        ("mi", "les"),
     ]
     patterns = [
         (left + right, re.compile(re.escape(left + right), re.IGNORECASE))
         for left, right in forbidden_fragments
+    ] + [
+        (
+            left + right,
+            re.compile(rf"(?<![a-z]){re.escape(left + right)}(?![a-z])", re.IGNORECASE),
+        )
+        for left, right in word_boundary_fragments
     ]
 
     scan_roots = [
