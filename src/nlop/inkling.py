@@ -15,7 +15,7 @@ import re
 import shutil
 import struct
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -112,6 +112,25 @@ INKLING_END_MESSAGE_TOKEN = "<|end_message|>"
 INKLING_END_SAMPLING_TOKEN = "<|content_model_end_sampling|>"
 INKLING_END_OF_TEXT_TOKEN = "<|endoftext|>"
 INKLING_DIRECT_GENERATION_PREFIX = f"{INKLING_MODEL_MARKER}{INKLING_TEXT_MARKER}"
+INKLING_WIRE_MARKERS: tuple[str, ...] = (
+    INKLING_SYSTEM_MARKER,
+    INKLING_USER_MARKER,
+    INKLING_MODEL_MARKER,
+    INKLING_TOOL_MARKER,
+    INKLING_IMAGE_MARKER,
+    INKLING_IMAGE_PAD_TOKEN,
+    INKLING_THINKING_MARKER,
+    INKLING_TEXT_MARKER,
+    "<|content_xml|>",
+    INKLING_INVOKE_TOOL_JSON_MARKER,
+    INKLING_INVOKE_TOOL_TEXT_MARKER,
+    INKLING_TOOL_ERROR_MARKER,
+    INKLING_END_MESSAGE_TOKEN,
+    INKLING_END_SAMPLING_TOKEN,
+    INKLING_END_OF_TEXT_TOKEN,
+    "<|start_message|>",
+    "<|end_sampling|>",
+)
 
 INKLING_MIN_DYNAMIC_IMAGE_PADS = 4
 INKLING_MAX_DYNAMIC_IMAGE_PADS = 1296
@@ -687,6 +706,23 @@ def extract_python_code(text: str) -> str:
     return extract_code_block(text, languages=("python", "py"))
 
 
+def strip_inkling_wire_markers(
+    text: str,
+    *,
+    extra_markers: Iterable[str] = (),
+) -> str:
+    """Remove all Inkling wire markers (plus ``extra_markers``) to a fixed point."""
+    markers = tuple(m for m in (*INKLING_WIRE_MARKERS, *extra_markers) if m)
+    cleaned = text
+    while True:
+        prev = cleaned
+        for marker in markers:
+            if marker in cleaned:
+                cleaned = cleaned.replace(marker, "")
+        if cleaned == prev:
+            return cleaned
+
+
 def parse_inkling_thinking_trace(
     raw_text: str,
     *,
@@ -695,6 +731,7 @@ def parse_inkling_thinking_trace(
 ) -> ParsedThinkingTrace:
     """Parse Inkling typed content blocks deterministically."""
     state = "text" if prefilled_text else "idle"
+    last_phase: str | None = "text" if prefilled_text else None
     buf: list[str] = []
     thinking_blocks: list[str] = []
     text_blocks: list[str] = []
@@ -720,10 +757,12 @@ def parse_inkling_thinking_trace(
         elif part == INKLING_THINKING_MARKER:
             flush()
             state = "thinking"
+            last_phase = "thinking"
             saw_thinking_marker = True
         elif part == INKLING_TEXT_MARKER:
             flush()
             state = "text"
+            last_phase = "text"
             saw_text_marker = True
         elif part in (
             INKLING_INVOKE_TOOL_JSON_MARKER,
@@ -732,6 +771,7 @@ def parse_inkling_thinking_trace(
         ):
             flush()
             state = "other"
+            last_phase = "other"
         elif part == INKLING_END_MESSAGE_TOKEN:
             flush()
             state = "idle"
@@ -755,15 +795,29 @@ def parse_inkling_thinking_trace(
             cleaned = _SPECIAL_TOKEN_RE.sub("", "".join(buf)).strip()
             if cleaned:
                 text_blocks.append(cleaned)
+                last_phase = "text"
+
+    truncated_in_thinking = state == "thinking" or last_phase == "thinking"
+    thinking_text = "\n\n".join(b for b in thinking_blocks if b)
+    if truncated_in_thinking:
+        return ParsedThinkingTrace(
+            raw_text=raw_text,
+            thinking_blocks=tuple(thinking_blocks),
+            text_blocks=(),
+            thinking_text=thinking_text,
+            final_text="",
+            code="",
+            has_thinking=saw_thinking_marker,
+            has_content_text=False,
+            ended_cleanly=False,
+            truncated_in_thinking=True,
+        )
 
     final_text = text_blocks[-1] if text_blocks else ""
-    thinking_text = "\n\n".join(b for b in thinking_blocks if b)
     code = extract_code_block(final_text, languages=("python", "py")) if final_text else ""
-    truncated_in_thinking = saw_thinking_marker and not saw_text_marker
     ended_cleanly = (
         finish_reason != "length"
         and (saw_end_sampling or finish_reason == "stop")
-        and not truncated_in_thinking
         and bool(final_text)
     )
     return ParsedThinkingTrace(
@@ -776,33 +830,19 @@ def parse_inkling_thinking_trace(
         has_thinking=saw_thinking_marker,
         has_content_text=saw_text_marker,
         ended_cleanly=ended_cleanly,
-        truncated_in_thinking=truncated_in_thinking,
+        truncated_in_thinking=False,
     )
 
 
 def extract_inkling_response(raw_text: str) -> dict[str, Any]:
     """Parse direct or thinking-mode Inkling completions without losing thinking boundaries."""
-    if INKLING_TEXT_MARKER in raw_text:
-        before, after = raw_text.rsplit(INKLING_TEXT_MARKER, 1)
-        answer = after.split(INKLING_END_MESSAGE_TOKEN, 1)[0]
-        answer = answer.split(INKLING_END_SAMPLING_TOKEN, 1)[0].strip()
-        thinking: str | None = None
-        if INKLING_THINKING_MARKER in before:
-            thought = before.split(INKLING_THINKING_MARKER, 1)[1]
-            thought = thought.split(INKLING_END_MESSAGE_TOKEN, 1)[0]
-            thought = thought.split(INKLING_END_SAMPLING_TOKEN, 1)[0].strip()
-            thinking = thought
-        return {"text": answer, "thinking": thinking, "truncated_in_thinking": False}
-
-    if INKLING_THINKING_MARKER in raw_text:
-        thought = raw_text.split(INKLING_THINKING_MARKER, 1)[1]
-        thought = thought.split(INKLING_END_MESSAGE_TOKEN, 1)[0]
-        thought = thought.split(INKLING_END_SAMPLING_TOKEN, 1)[0].strip()
-        return {"text": "", "thinking": thought, "truncated_in_thinking": True}
-
-    answer = raw_text.split(INKLING_END_MESSAGE_TOKEN, 1)[0]
-    answer = answer.split(INKLING_END_SAMPLING_TOKEN, 1)[0].strip()
-    return {"text": answer, "thinking": None, "truncated_in_thinking": False}
+    prefilled_text = INKLING_TEXT_MARKER not in raw_text and INKLING_THINKING_MARKER not in raw_text
+    parsed = parse_inkling_thinking_trace(raw_text, prefilled_text=prefilled_text)
+    return {
+        "text": parsed.final_text,
+        "thinking": parsed.thinking_text if parsed.has_thinking else None,
+        "truncated_in_thinking": parsed.truncated_in_thinking,
+    }
 
 
 def validate_inkling_vision_budget(config: Any, *, vision: bool, max_length: int) -> dict[str, Any]:

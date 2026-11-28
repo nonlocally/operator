@@ -43,6 +43,7 @@ from nlop.inkling import (
     INKLING_TOOL_ERROR_MARKER,
     INKLING_TOOL_MARKER,
     INKLING_USER_MARKER,
+    strip_inkling_wire_markers,
 )
 from nlop.inkling import (
     INKLING_EOS_TOKEN_ID as INKLING_EOS_TOKEN_ID,
@@ -1681,21 +1682,31 @@ def _reconstruct_chat_raw_text(
 
     Closing markers (``<|end_message|>``, ``<|content_model_end_sampling|>``) are
     only appended when generation actually stopped at EOS/stop, never on length
-    truncation.
+    truncation. Wire markers inside ``reasoning`` and whitespace-only ``content``
+    are neutralized so reasoning prose can never escape into ``final_text``.
     """
     content = message.get("content") or ""
     reasoning = message.get("reasoning_content") or message.get("reasoning")
-    if isinstance(content, str) and (CONTENT_THINKING in content or CONTENT_TEXT in content):
+    safe_reasoning = (
+        strip_inkling_wire_markers(reasoning, extra_markers=("</think>", "<think>"))
+        if isinstance(reasoning, str)
+        else ""
+    )
+    has_reasoning = bool(safe_reasoning)
+    if (
+        not has_reasoning
+        and isinstance(content, str)
+        and (CONTENT_THINKING in content or CONTENT_TEXT in content)
+    ):
         return content
     stopped_cleanly = (eos_observed or finish_reason == "stop") and finish_reason != "length"
-    has_reasoning = isinstance(reasoning, str) and bool(reasoning)
-    has_content = isinstance(content, str) and bool(content)
+    has_content = isinstance(content, str) and bool(content.strip())
     parts: list[str] = []
     if has_reasoning:
         if has_content or stopped_cleanly:
-            parts.append(f"{MESSAGE_MODEL}{CONTENT_THINKING}{reasoning}{END_MESSAGE}")
+            parts.append(f"{MESSAGE_MODEL}{CONTENT_THINKING}{safe_reasoning}{END_MESSAGE}")
         else:
-            parts.append(f"{MESSAGE_MODEL}{CONTENT_THINKING}{reasoning}")
+            parts.append(f"{MESSAGE_MODEL}{CONTENT_THINKING}{safe_reasoning}")
     if has_content:
         if stopped_cleanly:
             parts.append(f"{MESSAGE_MODEL}{CONTENT_TEXT}{content}{END_MESSAGE}")

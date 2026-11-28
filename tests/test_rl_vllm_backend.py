@@ -1093,10 +1093,10 @@ def test_vllm_worker_engine_health_generate_probe_and_shutdown(tmp_path):
     assert code_404 == 404
     code_405, _ = dispatch_worker_request(engine, method="DELETE", path="/health")
     assert code_405 == 405
-    code_500, err_500 = dispatch_worker_request(
+    code_400, err_400 = dispatch_worker_request(
         engine, method="POST", path="/generate", body=b"{not-json"
     )
-    assert code_500 == 500 and "JSONDecodeError" in err_500["error"]
+    assert code_400 == 400 and "JSONDecodeError" in err_400["error"]
 
     assert is_candidate_truncated(
         finish_reason="length", truncated_flag=False, truncated_in_thinking=False

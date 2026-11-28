@@ -63,19 +63,57 @@ def rename_exclusive(source: Path, destination: Path) -> None:
         raise OSError(error, os.strerror(error), str(destination))
 
 
-def normalize_json_value(value: Any) -> Any:
-    """Recursively normalize Python values into deterministic JSON-compatible structures."""
-    if isinstance(value, enum.Enum):
-        return normalize_json_value(value.value)
-    if isinstance(value, Path):
-        return str(value)
-    if isinstance(value, Mapping):
-        return {str(key): normalize_json_value(item) for key, item in value.items()}
-    if isinstance(value, set):
-        return sorted(normalize_json_value(item) for item in value)
-    if isinstance(value, (tuple, list)):
-        return [normalize_json_value(item) for item in value]
-    return value
+def normalize_json_value(value: Any, *, max_depth: int = 256) -> Any:
+    """Iteratively normalize Python values into deterministic JSON-compatible structures."""
+    if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 1:
+        raise ValueError("max_depth must be a positive integer")
+
+    root_box: list[Any] = [None]
+
+    def _assign(target: Any, key_or_idx: Any, val: Any) -> None:
+        if target is root_box:
+            root_box[0] = val
+        else:
+            target[key_or_idx] = val
+
+    stack: list[tuple[Any, Any, Any, int]] = [(root_box, 0, value, 0)]
+    post: list[tuple[Any, Any, list[Any]]] = []
+
+    while stack:
+        target, key_or_idx, cur, depth = stack.pop()
+        while isinstance(cur, enum.Enum):
+            cur = cur.value
+        if isinstance(cur, Path):
+            _assign(target, key_or_idx, str(cur))
+        elif isinstance(cur, Mapping):
+            if depth >= max_depth:
+                raise ValueError(f"JSON value nesting exceeds maximum depth ({max_depth})")
+            out_dict: dict[str, Any] = {}
+            _assign(target, key_or_idx, out_dict)
+            for k, v in reversed(list(cur.items())):
+                stack.append((out_dict, str(k), v, depth + 1))
+        elif isinstance(cur, set):
+            if depth >= max_depth:
+                raise ValueError(f"JSON value nesting exceeds maximum depth ({max_depth})")
+            items = list(cur)
+            tmp_list: list[Any] = [None] * len(items)
+            post.append((target, key_or_idx, tmp_list))
+            for idx in range(len(items) - 1, -1, -1):
+                stack.append((tmp_list, idx, items[idx], depth + 1))
+        elif isinstance(cur, (tuple, list)):
+            if depth >= max_depth:
+                raise ValueError(f"JSON value nesting exceeds maximum depth ({max_depth})")
+            out_list: list[Any] = [None] * len(cur)
+            _assign(target, key_or_idx, out_list)
+            for idx in range(len(cur) - 1, -1, -1):
+                stack.append((out_list, idx, cur[idx], depth + 1))
+        else:
+            _assign(target, key_or_idx, cur)
+
+    for target, key_or_idx, tmp_list in reversed(post):
+        _assign(target, key_or_idx, sorted(tmp_list))
+
+    return root_box[0]
 
 
 def tuple_tree(value: Any) -> Any:
@@ -99,7 +137,7 @@ def json_bytes(
             allow_nan=False,
         )
         return (rendered + "\n").encode("utf-8")
-    except (ValueError, TypeError) as exc:
+    except (ValueError, TypeError, RecursionError) as exc:
         raise error_cls(f"Metadata must be finite JSON data: {exc}") from exc
 
 

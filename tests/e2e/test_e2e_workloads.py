@@ -2270,7 +2270,7 @@ def worker(rank, world_size, mesh):
     ])
     summary = fsdp_grpo.experiment(args)
     if rank == 0:
-        assert summary["status"] == "passed"
+        assert summary["status"] == "checkpointed"
         assert summary["steps_completed"] == 1
         assert summary["optimizer_steps"] == 1
         assert summary["probe_report"]["logprobs_changed"] is True

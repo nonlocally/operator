@@ -45,6 +45,7 @@ import contextlib
 import gc
 import importlib
 import json
+import math
 import os
 import re
 import shutil
@@ -1655,6 +1656,17 @@ def chunked_lm_head_ce_loss(
     valid_mask = y_flat != ignore_index
     total_valid = int(valid_mask.sum().item())
     if total_valid == 0:
+        if torch.is_grad_enabled() and (bool(h_flat.requires_grad) or lm_head_trainable):
+
+            def _zero_anchor(h_c: Any) -> Any:
+                return lm_head(h_c).float().sum() * 0.0
+
+            anchor = (
+                checkpoint(_zero_anchor, h_flat[:1], use_reentrant=False)
+                if use_ckpt
+                else _zero_anchor(h_flat[:1])
+            )
+            return anchor + float("nan")
         return torch.tensor(float("nan"), dtype=torch.float32, device=h_flat.device)
 
     total_nll: Any = None
@@ -1693,9 +1705,15 @@ def chunked_lm_head_completion_logprobs(
 
     if not isinstance(chunk_size, int) or isinstance(chunk_size, bool) or chunk_size < 1:
         raise ValueError(f"chunk_size must be a positive integer, got {chunk_size!r}")
+    if isinstance(temperature, bool):
+        raise ValueError(f"temperature must be positive and finite, got {temperature!r}")
     temp = float(temperature)
-    if temp <= 0.0:
-        raise ValueError(f"temperature must be positive, got {temperature!r}")
+    if not math.isfinite(temp) or temp <= 0.0:
+        raise ValueError(f"temperature must be positive and finite, got {temperature!r}")
+    if logit_softcap is not None and (
+        isinstance(logit_softcap, bool) or not math.isfinite(float(logit_softcap))
+    ):
+        raise ValueError(f"logit_softcap must be finite when provided, got {logit_softcap!r}")
 
     h_flat = hidden_states.reshape(-1, hidden_states.shape[-1])
     if isinstance(target_ids, torch.Tensor):
@@ -1915,6 +1933,14 @@ def chunked_completion_logprobs_fast(
 ) -> tuple[Any, Any]:
     """FSDP2-safe chunked equivalent of ``completion_logprobs_fast`` for 200K-vocab models."""
     import torch
+
+    if not isinstance(chunk_size, int) or isinstance(chunk_size, bool) or chunk_size < 1:
+        raise ValueError(f"chunk_size must be a positive integer, got {chunk_size!r}")
+    if isinstance(temperature, bool):
+        raise ValueError(f"temperature must be positive and finite, got {temperature!r}")
+    temp = float(temperature)
+    if not math.isfinite(temp) or temp <= 0.0:
+        raise ValueError(f"temperature must be positive and finite, got {temperature!r}")
 
     if device_transfer is None:
         from nlop.data import cuda_batch as device_transfer

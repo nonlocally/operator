@@ -676,6 +676,18 @@ def dr_grpo_sequence_loss_reference(
         raise ValueError(f"Unsupported token_norm: {token_norm!r}")
     if batch_denom < 1 or max_tokens < 1:
         raise ValueError("batch_denom and max_tokens must be >= 1")
+    if isinstance(tis_cap, bool) or not math.isfinite(float(tis_cap)) or float(tis_cap) <= 0.0:
+        raise ValueError(f"tis_cap must be finite and > 0, got {tis_cap!r}")
+    if isinstance(kl_coef, bool) or not math.isfinite(float(kl_coef)) or float(kl_coef) < 0.0:
+        raise ValueError(f"kl_coef must be finite and >= 0, got {kl_coef!r}")
+    if (
+        isinstance(clip_epsilon, bool)
+        or not math.isfinite(float(clip_epsilon))
+        or not (0.0 <= float(clip_epsilon) < 1.0)
+    ):
+        raise ValueError(f"clip_epsilon must be finite and in [0, 1), got {clip_epsilon!r}")
+    if isinstance(advantage, bool) or not math.isfinite(float(advantage)):
+        raise ValueError(f"advantage must be finite, got {advantage!r}")
     n_tok = len(new_logprobs_temp)
     if n_tok < 1 or not (
         len(learner_old_logprobs_temp)
@@ -779,6 +791,18 @@ def dr_grpo_sequence_loss(
         raise ValueError(f"Unsupported token_norm: {token_norm!r}")
     if batch_denom < 1 or max_tokens < 1:
         raise ValueError("batch_denom and max_tokens must be >= 1")
+    if isinstance(tis_cap, bool) or not math.isfinite(float(tis_cap)) or float(tis_cap) <= 0.0:
+        raise ValueError(f"tis_cap must be finite and > 0, got {tis_cap!r}")
+    if isinstance(kl_coef, bool) or not math.isfinite(float(kl_coef)) or float(kl_coef) < 0.0:
+        raise ValueError(f"kl_coef must be finite and >= 0, got {kl_coef!r}")
+    if (
+        isinstance(clip_epsilon, bool)
+        or not math.isfinite(float(clip_epsilon))
+        or not (0.0 <= float(clip_epsilon) < 1.0)
+    ):
+        raise ValueError(f"clip_epsilon must be finite and in [0, 1), got {clip_epsilon!r}")
+    if isinstance(advantage, bool) or not math.isfinite(float(advantage)):
+        raise ValueError(f"advantage must be finite, got {advantage!r}")
 
     cur_temp = new_logprobs_temp.float()
     old_temp = learner_old_logprobs_temp.detach().float().to(device=cur_temp.device)
@@ -871,6 +895,12 @@ def completion_logprobs_fast(
         otherwise, matching vLLM ``processed_logprobs`` for TIS.
     """
     import torch
+
+    if isinstance(temperature, bool):
+        raise ValueError(f"temperature must be positive and finite, got {temperature!r}")
+    temp = float(temperature)
+    if not math.isfinite(temp) or temp <= 0.0:
+        raise ValueError(f"temperature must be positive and finite, got {temperature!r}")
 
     if device_transfer is None:
         device_transfer = cuda_batch
@@ -1090,13 +1120,19 @@ def _capture_rng_default() -> tuple[dict[str, Any], dict[str, Any]]:
     return {"python": _normalize(random.getstate()), "numpy": numpy_state}, rng_tensors
 
 
-def _restore_rng_default(rng_meta: Mapping[str, Any], rng_tensors: Mapping[str, Any]) -> None:
+def _validate_rng_default(
+    rng_meta: Mapping[str, Any], rng_tensors: Mapping[str, Any]
+) -> tuple[Any, Any, Any]:
     import torch
 
     try:
         py_state = _tuple_tree(rng_meta["python"])
         random.Random().setstate(py_state)
-        if set(rng_tensors) != {"cpu", "cuda"} or not isinstance(rng_tensors["cuda"], list):
+        if (
+            not isinstance(rng_tensors, Mapping)
+            or set(rng_tensors) != {"cpu", "cuda"}
+            or not isinstance(rng_tensors["cuda"], list)
+        ):
             raise ValueError("Invalid Torch RNG keys")
         torch.Generator(device="cpu").set_state(rng_tensors["cpu"])
         cuda_count = torch.cuda.device_count() if torch.cuda.is_initialized() else 0
@@ -1122,13 +1158,24 @@ def _restore_rng_default(rng_meta: Mapping[str, Any], rng_tensors: Mapping[str, 
             np_mod.random.RandomState().set_state(np_state)
     except (KeyError, TypeError, ValueError, RuntimeError) as exc:
         raise CheckpointError(f"Invalid or incompatible checkpoint RNG state: {exc}") from exc
+    return py_state, np_mod, np_state
 
+
+def _apply_rng_default(validated: tuple[Any, Any, Any], rng_tensors: Mapping[str, Any]) -> None:
+    import torch
+
+    py_state, np_mod, np_state = validated
     random.setstate(py_state)
     torch.set_rng_state(rng_tensors["cpu"])
     if rng_tensors["cuda"]:
         torch.cuda.set_rng_state_all(rng_tensors["cuda"])
     if np_mod is not None and np_state is not None:
         np_mod.random.set_state(np_state)
+
+
+def _restore_rng_default(rng_meta: Mapping[str, Any], rng_tensors: Mapping[str, Any]) -> None:
+    validated = _validate_rng_default(rng_meta, rng_tensors)
+    _apply_rng_default(validated, rng_tensors)
 
 
 def _validate_grpo_checkpoint_state(state: Mapping[str, Any]) -> None:
@@ -1392,7 +1439,7 @@ def load_vllm_grpo_checkpoint(
     except Exception as exc:  # noqa: BLE001
         raise CheckpointError(f"Cannot safely deserialize checkpoint state: {exc}") from exc
 
-    def _default_load_adapter(mdl: Any, raw_safetensors: bytes, name: str) -> None:
+    def _prepare_peft_adapter(mdl: Any, raw_safetensors: bytes, name: str) -> dict[str, Any]:
         import peft
         from safetensors.torch import load as st_load
 
@@ -1404,11 +1451,76 @@ def load_vllm_grpo_checkpoint(
             raise CheckpointError(
                 f"Adapter {name!r} tensor keys, shapes, or dtypes differ from model"
             )
-        peft.set_peft_model_state_dict(mdl, loaded, adapter_name=name)
+        return loaded
 
-    load_adapter = adapter_loader or _default_load_adapter
+    def _snapshot_live_model(mdl: Any, *, has_ref: bool) -> tuple[str, Any]:
+        if adapter_loader is None:
+            import peft
 
-    # Validate optimizer & scheduler state before mutating live model/optimizer/scheduler
+            snap: dict[str, dict[str, Any]] = {
+                "default": {
+                    k: v.detach().clone()
+                    for k, v in peft.get_peft_model_state_dict(mdl, adapter_name="default").items()
+                }
+            }
+            if has_ref:
+                snap["ref"] = {
+                    k: v.detach().clone()
+                    for k, v in peft.get_peft_model_state_dict(mdl, adapter_name="ref").items()
+                }
+            return ("peft", snap)
+
+        if hasattr(mdl, "peft_config") and isinstance(getattr(mdl, "peft_config", None), Mapping):
+            import peft
+
+            snap = {}
+            for name in ("default", "ref") if has_ref else ("default",):
+                if name in mdl.peft_config:
+                    snap[name] = {
+                        k: v.detach().clone()
+                        for k, v in peft.get_peft_model_state_dict(mdl, adapter_name=name).items()
+                    }
+            return ("peft", snap)
+        if hasattr(mdl, "state_dict") and hasattr(mdl, "load_state_dict"):
+            return (
+                "state_dict",
+                {
+                    k: v.detach().clone() if hasattr(v, "detach") else copy.deepcopy(v)
+                    for k, v in mdl.state_dict().items()
+                },
+            )
+        if hasattr(mdl, "data") and hasattr(mdl, "copy_"):
+            return ("tensor", mdl.detach().clone())
+        if isinstance(mdl, dict):
+            return ("dict", copy.deepcopy(mdl))
+        if hasattr(mdl, "adapters") and isinstance(getattr(mdl, "adapters", None), dict):
+            return ("adapters", copy.deepcopy(mdl.adapters))
+        return ("none", None)
+
+    def _restore_live_model(mdl: Any, snapshot: tuple[str, Any]) -> None:
+        kind, payload = snapshot
+        if kind == "peft":
+            import peft
+
+            for name, state_dict in payload.items():
+                peft.set_peft_model_state_dict(mdl, state_dict, adapter_name=name)
+        elif kind == "state_dict":
+            mdl.load_state_dict(payload)
+        elif kind == "tensor":
+            import torch
+
+            with torch.no_grad():
+                mdl.copy_(payload)
+        elif kind == "dict":
+            mdl.clear()
+            mdl.update(payload)
+        elif kind == "adapters":
+            mdl.adapters.clear()
+            mdl.adapters.update(payload)
+
+    has_ref = bool(manifest.get("has_ref_adapter"))
+
+    # Validate optimizer, scheduler, adapters, and RNG state before mutating live model/optimizer/scheduler
     if not isinstance(sched_state, Mapping) or not sched_state:
         raise CheckpointError("LR scheduler state must be a non-empty mapping")
     prev_sched_state = copy.deepcopy(scheduler.state_dict())
@@ -1426,6 +1538,7 @@ def load_vllm_grpo_checkpoint(
             f"Optimizer state incompatible with current optimizer: {exc}"
         ) from exc
 
+    prev_opt_state = copy.deepcopy(optimizer.state_dict())
     prev_lrs = [group.get("lr") for group in getattr(optimizer, "param_groups", [])]
     try:
         scheduler.load_state_dict(copy.deepcopy(sched_state))
@@ -1442,18 +1555,53 @@ def load_vllm_grpo_checkpoint(
         if old_lr is not None:
             group["lr"] = old_lr
 
-    load_adapter(model, contents["adapter/adapter_model.safetensors"], "default")
-    if manifest.get("has_ref_adapter"):
-        load_adapter(model, contents["ref_adapter/adapter_model.safetensors"], "ref")
-    optimizer.load_state_dict(opt_state)
-    scheduler.load_state_dict(copy.deepcopy(sched_state))
-    if hasattr(optimizer, "zero_grad"):
-        optimizer.zero_grad(set_to_none=True)
+    prepared_default: dict[str, Any] | None = None
+    prepared_ref: dict[str, Any] | None = None
+    if adapter_loader is None:
+        prepared_default = _prepare_peft_adapter(
+            model, contents["adapter/adapter_model.safetensors"], "default"
+        )
+        if has_ref:
+            prepared_ref = _prepare_peft_adapter(
+                model, contents["ref_adapter/adapter_model.safetensors"], "ref"
+            )
 
-    if rng_restore is not None:
-        rng_restore(rng_meta, rng_tensors)
-    else:
-        _restore_rng_default(rng_meta, rng_tensors)
+    validated_rng = _validate_rng_default(rng_meta, rng_tensors) if rng_restore is None else None
+    prev_model_snapshot = _snapshot_live_model(model, has_ref=has_ref)
+
+    try:
+        if adapter_loader is None:
+            import peft
+
+            assert prepared_default is not None
+            peft.set_peft_model_state_dict(model, prepared_default, adapter_name="default")
+            if has_ref:
+                assert prepared_ref is not None
+                peft.set_peft_model_state_dict(model, prepared_ref, adapter_name="ref")
+        else:
+            adapter_loader(model, contents["adapter/adapter_model.safetensors"], "default")
+            if has_ref:
+                adapter_loader(model, contents["ref_adapter/adapter_model.safetensors"], "ref")
+
+        optimizer.load_state_dict(copy.deepcopy(opt_state))
+        scheduler.load_state_dict(copy.deepcopy(sched_state))
+
+        if rng_restore is not None:
+            rng_restore(rng_meta, rng_tensors)
+        else:
+            assert validated_rng is not None
+            _apply_rng_default(validated_rng, rng_tensors)
+
+        if hasattr(optimizer, "zero_grad"):
+            optimizer.zero_grad(set_to_none=True)
+    except Exception:
+        _restore_live_model(model, prev_model_snapshot)
+        optimizer.load_state_dict(copy.deepcopy(prev_opt_state))
+        scheduler.load_state_dict(copy.deepcopy(prev_sched_state))
+        for group, old_lr in zip(getattr(optimizer, "param_groups", []), prev_lrs, strict=True):
+            if old_lr is not None:
+                group["lr"] = old_lr
+        raise
 
     return {
         "state": state,

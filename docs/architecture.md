@@ -17,7 +17,7 @@ src/nlop/
 ├── rewards/
 │   ├── __init__.py        # Public exports for RewardServer, ControlProbe, clients, faults
 │   ├── protocol.py        # nlop-reward-v1 strict JSON, canonical_digest, faults, ControlProbe
-│   ├── server.py          # RewardServer (~107-line facade in 983-line server/spool/CLI module)
+│   ├── server.py          # RewardServer (~107-line facade in 1022-line server/spool/CLI module)
 │   └── client.py          # Fail-closed RewardHTTPClient, SpoolRewardBackend, InProcessRewardBackend
 ├── sft_lora/
 │   └── train.py           # 1-GPU SFT/RFT (nlop-sft)

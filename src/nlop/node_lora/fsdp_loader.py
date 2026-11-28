@@ -1636,6 +1636,14 @@ def load_adapter_into_fsdp2(
 
     for st_key, (_name, param) in sorted(expected_keys.items()):
         tensor = loaded[st_key]
+        if tuple(tensor.shape) != tuple(param.shape):
+            raise CheckpointError(
+                f"Adapter tensor shape mismatch for {st_key!r}: "
+                f"{tuple(tensor.shape)} != {tuple(param.shape)}"
+            )
+
+    for st_key, (_name, param) in sorted(expected_keys.items()):
+        tensor = loaded[st_key]
         if device is not None and not _is_dtensor(param):
             tensor = tensor.to(device=device)
         _slice_full_tensor_into_param(param, tensor)
@@ -1796,13 +1804,19 @@ def _capture_rng_rank() -> tuple[dict[str, Any], dict[str, Any]]:
     )
 
 
-def _restore_rng_rank(rng_meta: Mapping[str, Any], rng_tensors: Mapping[str, Any]) -> None:
+def _validate_rng_rank(
+    rng_meta: Mapping[str, Any], rng_tensors: Mapping[str, Any]
+) -> tuple[Any, Any, Any, list[Any]]:
     import torch
 
     try:
         py_state = tuple_tree(rng_meta["python"])
         random.Random().setstate(py_state)
-        if set(rng_tensors) != {"cpu", "cuda"} or not isinstance(rng_tensors["cuda"], list):
+        if (
+            not isinstance(rng_tensors, Mapping)
+            or set(rng_tensors) != {"cpu", "cuda"}
+            or not isinstance(rng_tensors["cuda"], list)
+        ):
             raise ValueError("Invalid Torch RNG keys")
         torch.Generator(device="cpu").set_state(rng_tensors["cpu"])
         saved_cuda = rng_tensors["cuda"]
@@ -1833,7 +1847,15 @@ def _restore_rng_rank(rng_meta: Mapping[str, Any], rng_tensors: Mapping[str, Any
             np_mod.random.RandomState().set_state(np_state)
     except (KeyError, TypeError, ValueError, RuntimeError) as exc:
         raise CheckpointError(f"Invalid or incompatible checkpoint RNG state: {exc}") from exc
+    return py_state, np_mod, np_state, saved_cuda
 
+
+def _apply_rng_rank(
+    validated: tuple[Any, Any, Any, list[Any]], rng_tensors: Mapping[str, Any]
+) -> None:
+    import torch
+
+    py_state, np_mod, np_state, saved_cuda = validated
     random.setstate(py_state)
     torch.set_rng_state(rng_tensors["cpu"])
     if saved_cuda and torch.cuda.is_available() and torch.cuda.is_initialized():
@@ -1843,6 +1865,11 @@ def _restore_rng_rank(rng_meta: Mapping[str, Any], rng_tensors: Mapping[str, Any
             torch.cuda.set_rng_state_all(saved_cuda)
     if np_mod is not None and np_state is not None:
         np_mod.random.set_state(np_state)
+
+
+def _restore_rng_rank(rng_meta: Mapping[str, Any], rng_tensors: Mapping[str, Any]) -> None:
+    validated = _validate_rng_rank(rng_meta, rng_tensors)
+    _apply_rng_rank(validated, rng_tensors)
 
 
 def _publish_tree_atomic_exclusive(source: Path, destination: Path) -> None:
@@ -2112,20 +2139,106 @@ def load_fsdp_grpo_checkpoint(
         else opt_state
     )
 
-    if adapter_loader is not None:
-        adapter_loader(model, root / "adapter")
-    else:
-        load_adapter_into_fsdp2(model, root / "adapter", device=device, adapter_name="default")
+    try:
+        opt_probe = copy.deepcopy(optimizer)
+    except Exception:  # noqa: BLE001
+        opt_probe = None
 
-    optimizer.load_state_dict(prepared_opt_state)
-    scheduler.load_state_dict(copy.deepcopy(sched_state))
-    if hasattr(optimizer, "zero_grad"):
-        optimizer.zero_grad(set_to_none=True)
-
-    if rng_restore is not None:
-        rng_restore(rng_meta, rng_tensors)
+    if opt_probe is not None:
+        try:
+            opt_probe.load_state_dict(copy.deepcopy(prepared_opt_state))
+            del opt_probe
+        except Exception as exc:  # noqa: BLE001
+            raise CheckpointError(
+                f"Optimizer state incompatible with current optimizer: {exc}"
+            ) from exc
+        prev_opt_state = copy.deepcopy(optimizer.state_dict())
     else:
-        _restore_rng_rank(rng_meta, rng_tensors)
+        prev_opt_state = copy.deepcopy(optimizer.state_dict())
+        try:
+            optimizer.load_state_dict(copy.deepcopy(prepared_opt_state))
+        except Exception as exc:  # noqa: BLE001
+            optimizer.load_state_dict(prev_opt_state)
+            raise CheckpointError(
+                f"Optimizer state incompatible with current optimizer: {exc}"
+            ) from exc
+        optimizer.load_state_dict(copy.deepcopy(prev_opt_state))
+
+    prev_lrs = [group.get("lr") for group in getattr(optimizer, "param_groups", [])]
+    try:
+        scheduler.load_state_dict(copy.deepcopy(sched_state))
+    except Exception as exc:  # noqa: BLE001
+        scheduler.load_state_dict(copy.deepcopy(prev_sched_state))
+        for group, old_lr in zip(getattr(optimizer, "param_groups", []), prev_lrs, strict=True):
+            if old_lr is not None:
+                group["lr"] = old_lr
+        raise CheckpointError(
+            f"LR scheduler state incompatible with current scheduler: {exc}"
+        ) from exc
+    scheduler.load_state_dict(copy.deepcopy(prev_sched_state))
+    for group, old_lr in zip(getattr(optimizer, "param_groups", []), prev_lrs, strict=True):
+        if old_lr is not None:
+            group["lr"] = old_lr
+
+    validated_rng = _validate_rng_rank(rng_meta, rng_tensors) if rng_restore is None else None
+
+    def _snapshot_fsdp_model(mdl: Any) -> tuple[str, Any]:
+        if hasattr(mdl, "named_parameters"):
+            if adapter_loader is None:
+                params = [
+                    (param, _param_local_view(param).detach().clone())
+                    for name, param in mdl.named_parameters()
+                    if ".lora_" in name
+                ]
+            else:
+                params = [
+                    (param, _param_local_view(param).detach().clone())
+                    for _name, param in mdl.named_parameters()
+                ]
+            return ("params", params)
+        if isinstance(mdl, dict):
+            return ("dict", copy.deepcopy(mdl))
+        return ("none", None)
+
+    def _restore_fsdp_model(mdl: Any, snapshot: tuple[str, Any]) -> None:
+        kind, payload = snapshot
+        if kind == "params" and payload:
+            import torch
+
+            with torch.no_grad():
+                for param, saved_local in payload:
+                    _param_local_view(param).copy_(saved_local)
+        elif kind == "dict":
+            mdl.clear()
+            mdl.update(payload)
+
+    prev_model_snapshot = _snapshot_fsdp_model(model)
+
+    try:
+        if adapter_loader is not None:
+            adapter_loader(model, root / "adapter")
+        else:
+            load_adapter_into_fsdp2(model, root / "adapter", device=device, adapter_name="default")
+
+        optimizer.load_state_dict(copy.deepcopy(prepared_opt_state))
+        scheduler.load_state_dict(copy.deepcopy(sched_state))
+
+        if rng_restore is not None:
+            rng_restore(rng_meta, rng_tensors)
+        else:
+            assert validated_rng is not None
+            _apply_rng_rank(validated_rng, rng_tensors)
+
+        if hasattr(optimizer, "zero_grad"):
+            optimizer.zero_grad(set_to_none=True)
+    except Exception:
+        _restore_fsdp_model(model, prev_model_snapshot)
+        optimizer.load_state_dict(copy.deepcopy(prev_opt_state))
+        scheduler.load_state_dict(copy.deepcopy(prev_sched_state))
+        for group, old_lr in zip(getattr(optimizer, "param_groups", []), prev_lrs, strict=True):
+            if old_lr is not None:
+                group["lr"] = old_lr
+        raise
 
     has_ref = bool(manifest.get("has_ref_adapter", False))
     return {

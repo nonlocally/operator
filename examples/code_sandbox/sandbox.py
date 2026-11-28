@@ -42,6 +42,9 @@ DEFAULT_ALLOWED_MODULES: frozenset[str] = frozenset(
 
 FORBIDDEN_MODULES: frozenset[str] = frozenset(
     {
+        "_io",
+        "_posixsubprocess",
+        "_thread",
         "asyncio",
         "builtins",
         "code",
@@ -55,6 +58,7 @@ FORBIDDEN_MODULES: frozenset[str] = frozenset(
         "importlib",
         "inspect",
         "io",
+        "linecache",
         "marshal",
         "mmap",
         "multiprocessing",
@@ -62,20 +66,28 @@ FORBIDDEN_MODULES: frozenset[str] = frozenset(
         "os",
         "pathlib",
         "pickle",
+        "pkgutil",
+        "platform",
         "posix",
         "pty",
         "resource",
+        "runpy",
         "shutil",
         "signal",
+        "site",
         "smtplib",
         "socket",
         "ssl",
         "subprocess",
         "sys",
+        "sysconfig",
         "tempfile",
         "threading",
+        "traceback",
+        "types",
         "urllib",
         "webbrowser",
+        "zipimport",
     }
 )
 
@@ -101,13 +113,20 @@ FORBIDDEN_BUILTINS: frozenset[str] = frozenset(
 
 FORBIDDEN_NAMES: frozenset[str] = frozenset(
     {
+        "ForwardRef",
+        "Formatter",
+        "_eval_type",
         "attrgetter",
+        "eval_type_backport",
+        "get_type_hints",
         "methodcaller",
     }
 )
 
 FORBIDDEN_ATTRIBUTES: frozenset[str] = frozenset(
     {
+        "Formatter",
+        "ForwardRef",
         "ag_await",
         "ag_code",
         "ag_frame",
@@ -117,14 +136,19 @@ FORBIDDEN_ATTRIBUTES: frozenset[str] = frozenset(
         "cr_await",
         "cr_code",
         "cr_frame",
+        "eval_type_backport",
         "f_back",
         "f_builtins",
         "f_code",
         "f_globals",
         "f_locals",
+        "format",
+        "format_map",
         "func_closure",
         "func_code",
         "func_globals",
+        "get_field",
+        "get_type_hints",
         "gi_code",
         "gi_frame",
         "gi_yieldfrom",
@@ -143,6 +167,7 @@ FORBIDDEN_ATTRIBUTES: frozenset[str] = frozenset(
         "sys",
         "tb_frame",
         "tb_next",
+        "vformat",
     }
 )
 
@@ -424,19 +449,63 @@ def _main():
         forbidden_attrs
         | forbidden_modules
         | forbidden_names
-        | frozenset({"sys", "os", "io", "builtins", "attrgetter", "methodcaller"})
+        | frozenset(
+            {
+                "sys",
+                "os",
+                "io",
+                "_io",
+                "builtins",
+                "attrgetter",
+                "methodcaller",
+                "get_type_hints",
+                "eval_type_backport",
+                "_eval_type",
+                "ForwardRef",
+                "Formatter",
+                "format_map",
+                "vformat",
+                "get_field",
+            }
+        )
     )
     raw_import = _builtins.__import__
     _ImportError = _builtins.ImportError
+    _PermissionError = _builtins.PermissionError
+    _ValueError = _builtins.ValueError
     _isinstance = _builtins.isinstance
+    _int = _builtins.int
     _str = _builtins.str
     _compile = _builtins.compile
     _exec = _builtins.exec
     _getattr = _builtins.getattr
     _setattr = _builtins.setattr
+    _hasattr = _builtins.hasattr
     _vars = _builtins.vars
     _id = _builtins.id
+    _set = _builtins.set
+    _frozenset = _builtins.frozenset
     _ModuleType = _types.ModuleType
+    _getframe = _sys._getframe
+    _realpath = _os.path.realpath
+    _sep = _os.sep
+    _stdlib_prefixes = tuple(
+        p
+        for p in (
+            _realpath(x)
+            for x in (_sys.prefix, _sys.base_prefix, _sys.exec_prefix)
+            if x
+        )
+        if p
+    )
+    _safe_codegen_files = _frozenset(
+        p
+        for prefix in _stdlib_prefixes
+        for p in (
+            _realpath(_os.path.join(prefix, "lib", f"python{_sys.version_info.major}.{_sys.version_info.minor}", "dataclasses.py")),
+            _realpath(_os.path.join(prefix, "lib", f"python{_sys.version_info.major}.{_sys.version_info.minor}", "collections", "__init__.py")),
+        )
+    )
 
     def _sanitize_module(mod, seen=None):
         if seen is None:
@@ -567,30 +636,147 @@ def _main():
     status = "ok"
     error = None
 
-    with _contextlib.redirect_stdout(stdout_buf), _contextlib.redirect_stderr(stderr_buf):
+    for _pre_mod in _frozenset(
+        (*allowed_modules, "collections.abc", "inspect", "ast", "dis", "opcode", "linecache", "tokenize", "token", "warnings")
+    ):
+        if _pre_mod.split(".", 1)[0] in allowed_modules and _pre_mod.split(".", 1)[0] not in forbidden_modules:
+            try:
+                raw_import(_pre_mod)
+            except _ImportError:
+                pass
+        elif _pre_mod in ("collections.abc", "inspect", "ast", "dis", "opcode", "linecache", "tokenize", "token", "warnings"):
+            try:
+                raw_import(_pre_mod)
+            except _ImportError:
+                pass
+
+    if "io" not in allowed_modules:
+        _io.open = _blocked_open
+        _io.FileIO = _blocked_open
+        _io.open_code = _blocked_open
+        for _io_mod_name in ("io", "_io"):
+            _io_mod = _sys.modules.get(_io_mod_name)
+            if _io_mod is not None:
+                for _io_attr in ("open", "FileIO", "open_code"):
+                    if _hasattr(_io_mod, _io_attr):
+                        _setattr(_io_mod, _io_attr, _blocked_open)
+
+    _allowed_sources = {payload["code"], *tests}
+    _allowed_exec_ids = _set()
+    _audit_active = False
+    _in_harness_compile = False
+
+    def _is_stdlib_codegen_caller():
         try:
-            exec_isolated(payload["code"], "<candidate>", ns, _compile, _exec)
-        except SyntaxError as exc:
-            status = "syntax_error"
-            error = f"{type(exc).__name__}: {exc}"
-        except BaseException as exc:
-            status = "runtime_error"
-            error = f"{type(exc).__name__}: {exc}"
-        else:
-            for idx, test_src in enumerate(tests):
-                try:
-                    exec_isolated(test_src, f"<test_{idx}>", ns, _compile, _exec)
-                    passed_tests += 1
-                except AssertionError as exc:
-                    status = "assertion_error"
-                    error = (
-                        f"AssertionError: {exc}" if str(exc) else f"Test {idx} assertion failed"
-                    )
-                    break
-                except BaseException as exc:
-                    status = "runtime_error"
-                    error = f"{type(exc).__name__}: {exc}"
-                    break
+            frame = _getframe(1)
+        except _ValueError:
+            return False
+        while frame is not None:
+            fname = frame.f_code.co_filename
+            if fname in _safe_codegen_files or (
+                _realpath(fname) in _safe_codegen_files
+                if fname and not fname.startswith("<")
+                else False
+            ):
+                return True
+            if fname and (fname.startswith("<candidate>") or fname.startswith("<test_")):
+                return False
+            frame = frame.f_back
+        return False
+
+    def _is_importlib_caller():
+        try:
+            frame = _getframe(1)
+        except _ValueError:
+            return False
+        while frame is not None:
+            fname = frame.f_code.co_filename
+            if fname.startswith("<frozen importlib._bootstrap"):
+                return True
+            if fname and (fname.startswith("<candidate>") or fname.startswith("<test_")):
+                return False
+            frame = frame.f_back
+        return False
+
+    def _harness_compile(src, fname, mode):
+        nonlocal _in_harness_compile
+        if src not in _allowed_sources or (
+            fname != "<candidate>" and not fname.startswith("<test_")
+        ):
+            raise _PermissionError("compile() is disabled in sandbox")
+        _in_harness_compile = True
+        try:
+            code_obj = _compile(src, fname, mode)
+        finally:
+            _in_harness_compile = False
+        _allowed_exec_ids.add(_id(code_obj))
+        return code_obj
+
+    def _audit_hook(event, args):
+        if not _audit_active:
+            return
+        if (
+            event in ("os.system", "os.popen", "os.posix_spawn", "os.open", "subprocess.Popen", "pty.spawn", "fcntl.ioctl", "fcntl.fcntl")
+            or event.startswith(("os.spawn", "os.exec", "os.fork", "os.kill", "socket.", "ctypes."))
+        ):
+            raise _PermissionError(f"Sandbox audit blocked {event}")
+        if event == "open":
+            path_arg = args[0] if args else None
+            raise _PermissionError(f"Sandbox audit blocked open({path_arg!r})")
+        if event == "compile":
+            if _in_harness_compile or _is_stdlib_codegen_caller() or _is_importlib_caller():
+                return
+            raise _PermissionError("Sandbox audit blocked compile/eval")
+        if event == "exec":
+            code_obj = args[0] if args else None
+            if _id(code_obj) in _allowed_exec_ids:
+                return
+            co_file = _getattr(code_obj, "co_filename", "")
+            if (
+                _isinstance(co_file, _str)
+                and (
+                    co_file.startswith("<frozen ")
+                    or (co_file and not co_file.startswith("<") and _realpath(co_file).startswith(_stdlib_prefixes))
+                )
+            ) or _is_stdlib_codegen_caller():
+                return
+            raise _PermissionError("Sandbox audit blocked unauthorized exec")
+        if event == "import":
+            mod_name = args[0] if args and _isinstance(args[0], _str) else ""
+            mod_root = mod_name.split(".", 1)[0]
+            if mod_root in forbidden_modules and not _is_importlib_caller() and not _is_stdlib_codegen_caller():
+                raise _PermissionError(f"Sandbox audit blocked import of {mod_name!r}")
+
+    _sys.addaudithook(_audit_hook)
+
+    with _contextlib.redirect_stdout(stdout_buf), _contextlib.redirect_stderr(stderr_buf):
+        _audit_active = True
+        try:
+            try:
+                exec_isolated(payload["code"], "<candidate>", ns, _harness_compile, _exec)
+            except SyntaxError as exc:
+                status = "syntax_error"
+                error = f"{type(exc).__name__}: {exc}"
+            except BaseException as exc:
+                status = "runtime_error"
+                error = f"{type(exc).__name__}: {exc}"
+            else:
+                for idx, test_src in enumerate(tests):
+                    try:
+                        exec_isolated(test_src, f"<test_{idx}>", ns, _harness_compile, _exec)
+                        passed_tests += 1
+                    except AssertionError as exc:
+                        status = "assertion_error"
+                        error = (
+                            f"AssertionError: {exc}" if str(exc) else f"Test {idx} assertion failed"
+                        )
+                        break
+                    except BaseException as exc:
+                        status = "runtime_error"
+                        error = f"{type(exc).__name__}: {exc}"
+                        break
+        finally:
+            _audit_active = False
 
     _write_json(
         "__result.json",

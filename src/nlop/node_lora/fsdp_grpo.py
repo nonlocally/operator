@@ -1850,7 +1850,15 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                     summary_metric_counts[m_key] = summary_metric_counts.get(m_key, 0) + 1
 
             doc = {
-                "status": "stopped_sigterm" if stop_requested else "passed",
+                "status": (
+                    "stopped_sigterm"
+                    if stop_requested
+                    else (
+                        "checkpointed"
+                        if int(cursor_state["global_step"]) < args.steps
+                        else "passed"
+                    )
+                ),
                 "workflow": "node_online_grpo",
                 "run_name": args.run_name,
                 "model": str(args.model),
