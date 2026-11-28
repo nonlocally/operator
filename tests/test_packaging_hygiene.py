@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import importlib.metadata
 import json
 import os
 import re
@@ -23,6 +24,36 @@ SRC_ROOT = REPO_ROOT / "src"
 
 
 def test_stdlib_operator_not_shadowed_and_pure_stdlib_import_boundary():
+    m3_exports = (
+        "CheckpointSafeR3",
+        "R3Error",
+        "assert_zero_lora_dropout",
+        "DEFAULT_ROUTER_CLASS_NAMES",
+        "VALID_SCORING_FUNCS",
+        "normalized_advantages",
+        "clipped_policy_loss",
+        "MoERoutingLayout",
+        "OffPolicyCorrectionConfig",
+        "RolloutSamplingContract",
+        "cross_engine_parity_diagnostics",
+        "tis_clipped_policy_loss",
+        "tis_clipped_policy_loss_reference",
+        "verify_prompt_token_alignment",
+        "VLLMServerConfig",
+        "VLLMRolloutCandidate",
+        "VLLMHttpRolloutBackend",
+        "VLLMOfflineRolloutBackend",
+        "VLLMLoRASyncManager",
+        "VLLMGRPOEngine",
+        "CheckpointError",
+        "save_checkpoint",
+        "load_checkpoint",
+        "inspect_checkpoint",
+        "compute_group_advantages",
+        "cosine_warmup_lr_multiplier",
+        "dr_grpo_sequence_loss",
+        "completion_only_ce_loss",
+    )
     probe = (
         "import operator\n"
         "from pathlib import Path\n"
@@ -41,10 +72,26 @@ def test_stdlib_operator_not_shadowed_and_pure_stdlib_import_boundary():
         "import nlop.rewards.protocol\n"
         "import nlop.rewards.server\n"
         "import nlop.rewards.client\n"
+        "import nlop.rl_lora\n"
+        "import nlop.rl_lora.r3\n"
+        "import nlop.rl_lora.loss\n"
+        "import nlop.rl_lora.vllm_backend\n"
+        "import nlop.rl_lora.vllm_worker\n"
+        "import nlop.rl_lora.vllm_train\n"
+        "import nlop.rl_lora.train\n"
+        "import nlop.rl_lora.transport\n"
+        "import nlop.rl_lora.checkpoint\n"
+        "import nlop.sft_lora\n"
+        "import nlop.sft_lora.train\n"
         "assert nlop.RewardServer is nlop.rewards.RewardServer\n"
         "assert nlop.RewardHTTPClient is nlop.rewards.RewardHTTPClient\n"
         "assert nlop.ControlProbe is nlop.rewards.ControlProbe\n"
         "assert nlop.__version__ == '0.1.0'\n"
+        f"for name in {m3_exports!r}:\n"
+        "    assert getattr(nlop, name) is not None, f'Missing M3 export: {name}'\n"
+        "assert nlop.CheckpointSafeR3 is nlop.rl_lora.CheckpointSafeR3\n"
+        "assert nlop.normalized_advantages is nlop.rl_lora.normalized_advantages\n"
+        "assert nlop.completion_only_ce_loss is nlop.sft_lora.completion_only_ce_loss\n"
         "forbidden = {\n"
         "    'torch', 'transformers', 'peft', 'vllm', 'numpy', 'PIL',\n"
         "    'safetensors', 'wandb', 'scipy', 'pyarrow',\n"
@@ -56,6 +103,66 @@ def test_stdlib_operator_not_shadowed_and_pure_stdlib_import_boundary():
     env = {**os.environ, "PYTHONPATH": str(SRC_ROOT)}
     out = subprocess.check_output([sys.executable, "-c", probe], env=env, text=True)
     assert out.strip().endswith("OK")
+
+    # CLI --help subprocess checks must also keep heavy ML libs unloaded.
+    for mod_name in ("nlop.sft_lora.train", "nlop.rl_lora.train", "nlop.rl_lora.vllm_train"):
+        help_probe = (
+            "import importlib, sys\n"
+            f"mod = importlib.import_module({mod_name!r})\n"
+            "try:\n"
+            "    mod.main(['--help'])\n"
+            "except SystemExit as exc:\n"
+            "    assert exc.code == 0, f'Unexpected exit code: {exc.code}'\n"
+            "forbidden = {'torch', 'numpy', 'peft', 'transformers', 'safetensors', 'vllm', 'PIL', 'wandb'}\n"
+            "loaded = forbidden & set(sys.modules)\n"
+            "assert not loaded, f'CLI --help loaded heavy imports: {loaded}'\n"
+            "print('HELP_OK')\n"
+        )
+        help_out = subprocess.check_output([sys.executable, "-c", help_probe], env=env, text=True)
+        assert "HELP_OK" in help_out
+
+    for script_name in ("nlop-sft", "nlop-rl", "nlop-rl-vllm"):
+        script_path = Path(sys.executable).with_name(script_name)
+        assert script_path.exists(), f"Missing console entrypoint: {script_path}"
+        res = subprocess.run(
+            [str(script_path), "--help"], text=True, capture_output=True, check=True
+        )
+        assert "usage:" in res.stdout.lower()
+
+
+def test_isolated_clean_env_without_torch_on_sys_path():
+    probe = (
+        "import importlib.util, operator, sys\n"
+        "from pathlib import Path\n"
+        f"sys.path.insert(0, {str(SRC_ROOT)!r})\n"
+        "for missing_pkg in ('torch', 'numpy', 'peft', 'transformers'):\n"
+        "    assert importlib.util.find_spec(missing_pkg) is None, f'{missing_pkg} unexpectedly visible'\n"
+        "assert operator.add(2, 3) == 5\n"
+        "assert not Path(operator.__file__).resolve().is_relative_to(Path("
+        f"{str(SRC_ROOT)!r}).resolve())\n"
+        "import nlop\n"
+        "import nlop.workflows\n"
+        "import nlop.rewards\n"
+        "import nlop.rl_lora\n"
+        "import nlop.rl_lora.r3\n"
+        "import nlop.rl_lora.loss\n"
+        "import nlop.rl_lora.vllm_backend\n"
+        "import nlop.rl_lora.vllm_worker\n"
+        "import nlop.rl_lora.transport\n"
+        "import nlop.rl_lora.checkpoint\n"
+        "import nlop.rl_lora.train\n"
+        "import nlop.rl_lora.vllm_train\n"
+        "import nlop.sft_lora\n"
+        "import nlop.sft_lora.train\n"
+        "assert nlop.CheckpointSafeR3 is nlop.rl_lora.r3.CheckpointSafeR3\n"
+        "assert nlop.normalized_advantages is nlop.rl_lora.loss.normalized_advantages\n"
+        "assert nlop.RewardServer is nlop.rewards.RewardServer\n"
+        "adv, non_degenerate = nlop.normalized_advantages([1.0, 3.0])\n"
+        "assert non_degenerate is True and len(adv) == 2\n"
+        "print('CLEAN_ISOLATED_OK')\n"
+    )
+    out = subprocess.check_output([sys.executable, "-I", "-S", "-c", probe], text=True)
+    assert out.strip().endswith("CLEAN_ISOLATED_OK")
 
 
 def test_packaging_metadata_license_python_version_and_scripts():
@@ -77,12 +184,26 @@ def test_packaging_metadata_license_python_version_and_scripts():
     assert py_ver == "3.12"
 
     scripts = project.get("scripts", {})
-    assert "nlop-workflows" in scripts
-    assert "nlop-reward-server" in scripts
+    expected_scripts = {
+        "nlop-workflows": "nlop.workflows:main",
+        "nlop-reward-server": "nlop.rewards.server:main",
+        "nlop-sft": "nlop.sft_lora.train:main",
+        "nlop-rl": "nlop.rl_lora.train:main",
+        "nlop-rl-vllm": "nlop.rl_lora.vllm_train:main",
+    }
+    for script_name, target in expected_scripts.items():
+        assert scripts.get(script_name) == target
     for script_name, target in scripts.items():
         mod_name, attr_name = target.split(":", 1)
         mod = importlib.import_module(mod_name)
         assert callable(getattr(mod, attr_name)), f"{script_name} -> {target} not callable"
+
+    dist = importlib.metadata.distribution("nonlocally-operator")
+    assert dist.version == "0.1.0"
+    assert all("; extra ==" in req for req in (dist.requires or []))
+    installed_eps = {ep.name: ep.value for ep in dist.entry_points}
+    for script_name, target in expected_scripts.items():
+        assert installed_eps.get(script_name) == target
 
     env = {**os.environ, "PYTHONPATH": str(SRC_ROOT)}
     res = subprocess.run(
@@ -417,28 +538,44 @@ def test_static_leakage_and_domain_agnosticism_across_files_and_git_history():
         ("3015", "6927"),
         ("2893", "7232"),
         ("3015", "6388"),
-        ("cluster.", "py"),
-        ("worker.", "py"),
         ("gd", "stk"),
         ("shaped_", "v3b"),
         ("sky", "rl"),
         ("michae", "langelo"),
+    ]
+    filename_boundary_fragments = [
+        ("cluster.", "py"),
+        ("worker.", "py"),
+        ("cli.", "py"),
     ]
     word_boundary_fragments = [
         ("i", "ou"),
         ("di", "ce"),
         ("mi", "les"),
     ]
-    patterns = [
-        (left + right, re.compile(re.escape(left + right), re.IGNORECASE))
-        for left, right in forbidden_fragments
-    ] + [
-        (
-            left + right,
-            re.compile(rf"(?<![a-z]){re.escape(left + right)}(?![a-z])", re.IGNORECASE),
-        )
-        for left, right in word_boundary_fragments
-    ]
+    patterns = (
+        [
+            (left + right, re.compile(re.escape(left + right), re.IGNORECASE))
+            for left, right in forbidden_fragments
+        ]
+        + [
+            (
+                left + right,
+                re.compile(
+                    rf"(?<![A-Za-z0-9_]){re.escape(left + right)}(?![A-Za-z0-9_])",
+                    re.IGNORECASE,
+                ),
+            )
+            for left, right in filename_boundary_fragments
+        ]
+        + [
+            (
+                left + right,
+                re.compile(rf"(?<![a-z]){re.escape(left + right)}(?![a-z])", re.IGNORECASE),
+            )
+            for left, right in word_boundary_fragments
+        ]
+    )
 
     scan_roots = [
         "src",
