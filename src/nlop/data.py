@@ -1,0 +1,310 @@
+"""Pure-stdlib dataset, curriculum, token-masking, and output-directory helpers."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import random
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+_DEFAULT_OWNED_OUTPUT_NAMES: tuple[str, ...] = (
+    "config.json",
+    "run.json",
+    "metrics.json",
+    "metrics-summary.json",
+    "samples.json",
+    "eval-inputs.local.json",
+    "eval-targets.local.json",
+    "failure.json",
+    "adapter",
+    "adapter-vllm",
+    "wandb",
+)
+
+_PROMPT_ONLY_FORBIDDEN_KEYS: tuple[str, ...] = ("target", "labels", "completion", "answer")
+
+
+def synthetic_rows() -> list[dict[str, Any]]:
+    """Small, disjoint arithmetic-to-code sanity dataset for smoke verification."""
+    rows: list[dict[str, Any]] = []
+    for number in range(1, 33):
+        for op, verb in (("+", "add"), ("*", "multiply")):
+            rows.append(
+                {
+                    "id": f"synthetic-{verb}-{number}",
+                    "prompt": (
+                        "Return only a Python function named transform(x), without markdown. "
+                        f"It must {verb} the integer {number} "
+                        + ("to x." if op == "+" else "by x.")
+                    ),
+                    "target": f"def transform(x):\n    return x {op} {number}\n",
+                    "split": "eval" if number % 5 == 0 else "train",
+                }
+            )
+    return rows
+
+
+def resolve_relative_image(data_dir: Path, relative_str: Any, row_id: str) -> tuple[Path, str]:
+    """Resolve a relative image path safely inside ``data_dir`` and return ``(path, sha256)``."""
+    if not isinstance(relative_str, str) or not relative_str:
+        raise ValueError(f"Vision row {row_id} requires an image path")
+    relative = Path(relative_str)
+    if relative.is_absolute():
+        raise ValueError(f"Image must be a relative path: {row_id}")
+    image_path = (data_dir / relative).resolve(strict=True)
+    if not image_path.is_relative_to(data_dir):
+        raise ValueError(f"Image escapes data directory: {row_id}")
+    return image_path, hashlib.sha256(image_path.read_bytes()).hexdigest()
+
+
+def load_rows(
+    data_dir: Path | None,
+    vision: bool,
+    *,
+    raw_completion: bool = False,
+    prompt_only: bool = False,
+    require_eval: bool = True,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+    """Load validated JSONL train/eval splits with dedup and symlink-safe image checks."""
+    if data_dir is None:
+        if vision:
+            raise ValueError("A vision model requires --data-dir containing JSONL and image files")
+        if prompt_only:
+            raise ValueError("Prompt-only loading requires --data-dir containing JSONL files")
+        rows = synthetic_rows()
+    else:
+        data_dir = Path(data_dir).resolve(strict=True)
+        files = sorted(data_dir.glob("*.jsonl"))
+        if not files:
+            raise ValueError(f"No root-level *.jsonl files in {data_dir}")
+        rows = []
+        for path in files:
+            for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if line.strip():
+                    row = json.loads(line)
+                    if not isinstance(row, dict):
+                        raise ValueError(f"{path.name}:{line_number}: expected a JSON object")
+                    rows.append(row)
+
+    seen: set[str] = set()
+    content_splits: dict[str, str] = {}
+    digest = hashlib.sha256()
+    train: list[dict[str, Any]] = []
+    evaluation: list[dict[str, Any]] = []
+    required_keys: tuple[str, ...] = (
+        ("id", "prompt", "split")
+        if (raw_completion or prompt_only)
+        else ("id", "prompt", "target", "split")
+    )
+
+    for original in rows:
+        row = dict(original)
+        for key in required_keys:
+            if not isinstance(row.get(key), str) or not row[key].strip():
+                raise ValueError(f"Every row needs nonempty string {key!r}")
+
+        if prompt_only:
+            if any(row.get(key) not in (None, "") for key in _PROMPT_ONLY_FORBIDDEN_KEYS):
+                raise ValueError(
+                    f"{row['id']}: prompt-only input must not include supervised targets"
+                )
+        elif raw_completion:
+            completion = row.get("raw_completion")
+            if completion is None:
+                completion = row.get("target")
+            if not isinstance(completion, str) or not completion.strip():
+                raise ValueError(
+                    "Every raw-completion row needs nonempty 'raw_completion' or 'target'"
+                )
+            row["target"] = completion
+
+        if row["id"] in seen:
+            raise ValueError(f"Duplicate record id: {row['id']}")
+        seen.add(row["id"])
+
+        split = row["split"].lower()
+        if split in {"test", "heldout"}:
+            raise ValueError(
+                f"Reserved split {split!r} in {row['id']}; provide a separate validation export "
+                "using eval, val, or validation rather than folding final test data into validation"
+            )
+        if split not in {"train", "eval", "val", "validation"}:
+            raise ValueError(f"Unknown split {split!r} in {row['id']}")
+        split = "train" if split == "train" else "eval"
+
+        image_hash = ""
+        if vision:
+            assert data_dir is not None
+            image_path, image_hash = resolve_relative_image(data_dir, row.get("image"), row["id"])
+            row["image_path"] = image_path
+
+        extra_image_hashes: list[str] = []
+        raw_history = row.get("history")
+        if raw_history is not None:
+            if not isinstance(raw_history, list):
+                raise ValueError(f"Row {row['id']} 'history' must be a list of turn dicts")
+            resolved_history: list[dict[str, Any]] = []
+            for turn_idx, turn in enumerate(raw_history):
+                if not isinstance(turn, dict):
+                    raise ValueError(f"Row {row['id']} history[{turn_idx}] must be a dict")
+                fb_text = turn.get("feedback_text")
+                if not isinstance(fb_text, str) or not fb_text.strip():
+                    raise ValueError(
+                        f"Row {row['id']} history[{turn_idx}] needs nonempty 'feedback_text'"
+                    )
+                for text_field in ("final_text", "completion", "code"):
+                    val = turn.get(text_field)
+                    if val is not None and not isinstance(val, str):
+                        raise ValueError(
+                            f"Row {row['id']} history[{turn_idx}] {text_field!r} must be a string"
+                        )
+                resolved_turn = dict(turn)
+                fb_img = turn.get("feedback_image")
+                if fb_img is not None and fb_img != "":
+                    if not vision:
+                        raise ValueError(
+                            f"Non-vision row {row['id']} history[{turn_idx}] cannot include "
+                            "'feedback_image'"
+                        )
+                    assert data_dir is not None
+                    fb_img_path, fb_img_hash = resolve_relative_image(
+                        data_dir, fb_img, f"{row['id']}:history[{turn_idx}]"
+                    )
+                    resolved_turn["feedback_image"] = str(fb_img_path)
+                    extra_image_hashes.append(fb_img_hash)
+                else:
+                    resolved_turn["feedback_image"] = None
+                resolved_history.append(resolved_turn)
+            row["resolved_history"] = resolved_history
+
+        content = hashlib.sha256((row["prompt"] + "\0" + image_hash).encode("utf-8")).hexdigest()
+        if content in content_splits and content_splits[content] != split:
+            raise ValueError(f"The same model input appears in train and eval: {row['id']}")
+        content_splits[content] = split
+
+        digest.update(json.dumps(original, sort_keys=True).encode("utf-8"))
+        digest.update(image_hash.encode("utf-8"))
+        for extra_hash in extra_image_hashes:
+            digest.update(extra_hash.encode("utf-8"))
+        (train if split == "train" else evaluation).append(row)
+
+    if not train:
+        raise ValueError("Need at least one train record")
+    if require_eval and not evaluation:
+        raise ValueError("Need at least one train and one validation record")
+    return train, evaluation, digest.hexdigest()
+
+
+def load_train_curriculum(
+    data_dir: Path, curriculum_jsonl: Path | None = None
+) -> tuple[list[dict[str, Any]], str]:
+    """Load strictly train-only prompt rows and return ``(rows, sha256)``."""
+    root = Path(data_dir).resolve(strict=True)
+    if curriculum_jsonl is not None:
+        paths = [Path(curriculum_jsonl).resolve(strict=True)]
+    else:
+        paths = sorted(root.glob("*.jsonl"))
+    if not paths:
+        raise ValueError(f"No JSONL curriculum files found under {curriculum_jsonl or root}")
+
+    digest = hashlib.sha256()
+    rows: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for path in paths:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                raise ValueError("Every curriculum row must be a JSON object")
+            split = str(row.get("split", "")).strip().lower()
+            if split != "train":
+                if curriculum_jsonl is not None:
+                    bad_id = row.get("id") or row.get("task_id")
+                    raise ValueError(
+                        f"Refusing non-train curriculum row {bad_id!r} split={split!r}"
+                    )
+                continue
+            tid = row.get("id")
+            if not isinstance(tid, str) or not tid.strip():
+                tid = row.get("task_id")
+            prompt = row.get("prompt")
+            if not isinstance(tid, str) or not tid.strip():
+                raise ValueError("Curriculum row requires non-empty string 'id'")
+            if not isinstance(prompt, str) or not prompt.strip():
+                raise ValueError(f"Curriculum row {tid!r} requires non-empty string 'prompt'")
+            if tid in seen_ids:
+                raise ValueError(f"Duplicate train curriculum id: {tid!r}")
+            seen_ids.add(tid)
+            normalized_row = row if row.get("id") == tid else {**row, "id": tid}
+            digest.update(json.dumps(normalized_row, sort_keys=True).encode("utf-8"))
+            rows.append(normalized_row)
+    if not rows:
+        raise ValueError("Curriculum contains zero train rows")
+    return rows, digest.hexdigest()
+
+
+def select_step_rows(
+    curriculum_rows: Sequence[dict[str, Any]],
+    *,
+    cursor_state: dict[str, Any],
+    batch_tasks: int,
+    seed: int,
+) -> list[dict[str, Any]]:
+    """Advance the deterministic curriculum cursor by ``batch_tasks`` rows."""
+    count = len(curriculum_rows)
+    if count <= 0:
+        raise ValueError("curriculum_rows cannot be empty")
+    if batch_tasks <= 0:
+        raise ValueError("batch_tasks must be positive")
+    selected: list[dict[str, Any]] = []
+    for _ in range(batch_tasks):
+        if cursor_state["curriculum_cursor"] >= len(cursor_state["curriculum_order"]):
+            cursor_state["epoch"] += 1
+            order = list(range(count))
+            random.Random(seed + cursor_state["epoch"]).shuffle(order)
+            cursor_state["curriculum_order"] = order
+            cursor_state["curriculum_cursor"] = 0
+        idx = cursor_state["curriculum_order"][cursor_state["curriculum_cursor"]]
+        cursor_state["curriculum_cursor"] += 1
+        selected.append(curriculum_rows[idx])
+    return selected
+
+
+def assistant_token_labels(prompt_ids: Sequence[int], full_ids: Sequence[int]) -> list[int]:
+    """Mask the exact prompt prefix (including image tokens) with ``-100`` and keep completion."""
+    prompt_list = list(prompt_ids)
+    full_list = list(full_ids)
+    if not prompt_list or full_list[: len(prompt_list)] != prompt_list:
+        raise ValueError("full-token sequence does not have the exact prompt-token prefix")
+    if len(prompt_list) >= len(full_list):
+        raise ValueError("no supervised assistant tokens")
+    return [-100] * len(prompt_list) + full_list[len(prompt_list) :]
+
+
+def supervision_weights(examples: Sequence[Mapping[str, Any]]) -> list[float]:
+    """Compute token-mean loss weights for single-example gradient accumulation."""
+    counts = [example["supervised_tokens"] for example in examples]
+    if not counts or any(type(count) is not int or count <= 0 for count in counts):
+        raise ValueError("each microbatch must have a positive integer supervised-token count")
+    total = sum(counts)
+    return [count / total for count in counts]
+
+
+def prepare_output_directory(output_dir: Path, *, owned_names: Sequence[str] | None = None) -> None:
+    """Create ``output_dir`` while refusing to overwrite existing training evidence."""
+    names = tuple(owned_names) if owned_names is not None else _DEFAULT_OWNED_OUTPUT_NAMES
+    if any((output_dir / name).exists() or (output_dir / name).is_symlink() for name in names):
+        raise FileExistsError(
+            "Output directory already contains training evidence; choose a new --output-dir"
+        )
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+
+def cuda_batch(batch: Mapping[str, Any], device: Any = "cuda:0") -> dict[str, Any]:
+    """Transfer tensor-like values in ``batch`` to ``device`` without eager ``torch`` import."""
+    return {
+        key: value.to(device) if hasattr(value, "to") else value for key, value in batch.items()
+    }
