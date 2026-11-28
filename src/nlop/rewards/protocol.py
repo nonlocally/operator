@@ -108,7 +108,7 @@ def parse_strict_json(raw: bytes | bytearray | str) -> Any:
         if not isinstance(text, str):
             raise TypeError(f"Expected bytes or str, got {type(raw).__name__}")
         return json.loads(text, parse_constant=_reject_nonfinite)
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError, RecursionError) as exc:
         raise RewardRequestError(f"Invalid strict JSON payload: {exc}") from exc
 
 
@@ -662,7 +662,12 @@ def normalize_score_request(payload: Any, *, require_digest: bool = False) -> di
                 raise RewardRequestError(
                     f"candidates[{idx}].metadata must be a mapping when provided"
                 )
-            entry["metadata"] = normalize_json_value(dict(cand_meta))
+            try:
+                entry["metadata"] = normalize_json_value(dict(cand_meta))
+            except (ValueError, TypeError, RecursionError) as exc:
+                raise RewardRequestError(
+                    f"candidates[{idx}].metadata contains invalid or deeply nested JSON: {exc}"
+                ) from exc
         norm_candidates.append(entry)
 
     normalized["candidates"] = norm_candidates
@@ -670,7 +675,7 @@ def normalize_score_request(payload: Any, *, require_digest: bool = False) -> di
     # Reject non-finite floats or non-JSON-serializable objects in metadata before digest check.
     try:
         canonical_json(normalized)
-    except (ValueError, TypeError) as exc:
+    except (ValueError, TypeError, RecursionError) as exc:
         raise RewardRequestError(
             f"Score request contains non-finite or invalid JSON data: {exc}"
         ) from exc
@@ -679,7 +684,12 @@ def normalize_score_request(payload: Any, *, require_digest: bool = False) -> di
     if raw_digest is not None:
         if not is_sha256_hex(raw_digest):
             raise RewardRequestError("request_sha256 must be a 64-character lowercase SHA-256 hex")
-        expected = request_digest(payload)
+        try:
+            expected = request_digest(payload)
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise RewardRequestError(
+                f"Score request contains non-finite or invalid JSON data: {exc}"
+            ) from exc
         if raw_digest != expected:
             raise RewardRequestError(
                 f"request_sha256 mismatch: expected {expected}, got {raw_digest}"

@@ -47,6 +47,12 @@ from nlop.rl_lora.vllm_backend import (
     verify_prompt_token_alignment,
 )
 
+DEFAULT_MAX_REQUEST_BYTES = 64 * 1024 * 1024
+
+
+def _reject_nonfinite_json(constant: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant rejected: {constant}")
+
 
 def coerce_routed_experts_dtype(arr: Any, np_mod: Any, layout: MoERoutingLayout) -> Any:
     """Preserve uint16 whenever ``layout.num_experts > 256``; use uint8 only for <= 256.
@@ -563,6 +569,7 @@ def dispatch_worker_request(
     path: str,
     body: bytes = b"{}",
     shutdown_event: threading.Event | None = None,
+    max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES,
 ) -> tuple[int, dict[str, Any]]:
     """Pure protocol dispatcher shared by HTTP handler and CPU unit tests."""
     if method == "GET":
@@ -571,8 +578,17 @@ def dispatch_worker_request(
         return 404, {"error": f"unknown path {path}"}
     if method != "POST":
         return 405, {"error": f"unsupported method {method}"}
+    if body and len(body) > max_request_bytes:
+        return 413, {"error": f"Request exceeds {max_request_bytes} bytes"}
     try:
-        payload = json.loads(body.decode("utf-8")) if body else {}
+        payload = (
+            json.loads(body.decode("utf-8"), parse_constant=_reject_nonfinite_json) if body else {}
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+        return 400, {"error": f"{type(exc).__name__}: {exc}"}
+    if not isinstance(payload, dict):
+        return 400, {"error": "JSON payload must be an object"}
+    try:
         if path == "/generate":
             return 200, engine.generate_batch(payload)
         if path == "/probe":
@@ -586,34 +602,90 @@ def dispatch_worker_request(
         return 500, {"error": f"{type(exc).__name__}: {exc}"}
 
 
-def make_handler(engine: VLLMGRPOEngine, shutdown_event: threading.Event):
+def make_handler(
+    engine: VLLMGRPOEngine,
+    shutdown_event: threading.Event,
+    *,
+    max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES,
+):
+    if isinstance(max_request_bytes, bool) or max_request_bytes < 1:
+        raise ValueError(f"max_request_bytes must be a positive integer, got {max_request_bytes!r}")
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt: str, *args: Any) -> None:
             return
 
-        def _send(self, code: int, obj: dict[str, Any]) -> None:
+        def _send(self, code: int, obj: dict[str, Any], *, close_connection: bool = False) -> None:
             raw = (json.dumps(obj, allow_nan=False) + "\n").encode("utf-8")
+            if close_connection:
+                self.close_connection = True
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
+            if close_connection:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(raw)
 
         def do_GET(self) -> None:  # noqa: N802
-            code, obj = dispatch_worker_request(engine, method="GET", path=self.path)
+            code, obj = dispatch_worker_request(
+                engine,
+                method="GET",
+                path=self.path,
+                max_request_bytes=max_request_bytes,
+            )
             self._send(code, obj)
 
         def do_POST(self) -> None:  # noqa: N802
-            length = int(self.headers.get("Content-Length", "0"))
+            cl_values = self.headers.get_all("Content-Length") or []
+            if len(cl_values) > 1:
+                self._send(
+                    400,
+                    {"error": "Duplicate Content-Length header"},
+                    close_connection=True,
+                )
+                return
+            raw_len = cl_values[0] if cl_values else "0"
+            try:
+                length = int(raw_len)
+            except ValueError:
+                self._send(
+                    400,
+                    {"error": f"Invalid Content-Length: {raw_len!r}"},
+                    close_connection=True,
+                )
+                return
+            if length < 0:
+                self._send(
+                    400,
+                    {"error": f"Invalid negative Content-Length: {length}"},
+                    close_connection=True,
+                )
+                return
+            if length > max_request_bytes:
+                self._send(
+                    413,
+                    {"error": f"Request exceeds {max_request_bytes} bytes"},
+                    close_connection=True,
+                )
+                return
             body = self.rfile.read(length) if length > 0 else b"{}"
+            if length > 0 and len(body) != length:
+                self._send(
+                    400,
+                    {"error": f"Truncated request body: expected {length} bytes, got {len(body)}"},
+                    close_connection=True,
+                )
+                return
             code, obj = dispatch_worker_request(
                 engine,
                 method="POST",
                 path=self.path,
                 body=body,
                 shutdown_event=shutdown_event,
+                max_request_bytes=max_request_bytes,
             )
             self._send(code, obj)
 

@@ -58,7 +58,7 @@ _MAX_EXPONENT = 100
 _MAX_POW_EST_BITS = 4096
 _MAX_FRACTION_BITS = 8192
 _MAX_EQUIV_DEPTH = 32
-_UNIVARIATE_PROBES = (2, 3, 5, 7)
+_UNIVARIATE_PROBES = (2, 3, 5, 7, 11, 17, 29)
 
 _UNWRAP_CMD_RE = re.compile(r"\\(?:text|mathrm|mathbf|textbf|operatorname|mbox)\s*\{")
 _BOXED_CMD_RE = re.compile(r"(?<![A-Za-z])\\(?:boxed|fbox)\s*\{")
@@ -69,7 +69,10 @@ _ANSWER_PHRASE_RE = re.compile(
 )
 
 
-def _extract_final_text(completion: str) -> tuple[str, bool]:
+def _extract_final_text(
+    completion: str,
+    metadata: Mapping[str, Any] | None = None,
+) -> tuple[str, bool]:
     """Strip thinking traces fail-closed when truncated inside thinking."""
     if any(
         marker in completion
@@ -79,8 +82,16 @@ def _extract_final_text(completion: str) -> tuple[str, bool]:
         if parsed.truncated_in_thinking:
             return "", True
         return parsed.final_text, False
-    if "<think>" in completion or "</think>" in completion:
-        parsed = parse_xml_think_trace(completion, prefilled_open=False)
+    meta = metadata or {}
+    prefilled_open = bool(meta.get("prefilled_open", False))
+    thinking_enabled = bool(meta.get("thinking_enabled") or meta.get("enable_thinking"))
+    starts_with_think = completion.lstrip().startswith("<think>")
+    if (
+        starts_with_think
+        or prefilled_open
+        or (thinking_enabled and ("<think>" in completion or "</think>" in completion))
+    ):
+        parsed = parse_xml_think_trace(completion, prefilled_open=prefilled_open)
         if parsed.truncated_in_thinking:
             return "", True
         return parsed.final_text, False
@@ -146,9 +157,13 @@ def _strip_outer_delimiters(text: str) -> str:
     return s
 
 
-def extract_math_answer(completion: str) -> str | None:
+def extract_math_answer(
+    completion: str,
+    *,
+    metadata: Mapping[str, Any] | None = None,
+) -> str | None:
     """Extract the final answer from ``\\boxed{}``, GSM8K ``####``, or short text."""
-    final_text, truncated = _extract_final_text(completion)
+    final_text, truncated = _extract_final_text(completion, metadata=metadata)
     if truncated or not final_text.strip():
         return None
 
@@ -256,6 +271,7 @@ def _replace_powers(text: str) -> str:
             break
         exp_inner, end_pos = braced
         s = s[:idx] + f"**({exp_inner})" + s[end_pos:]
+    s = re.sub(r"\^\s*\(", "**(", s)
     s = re.sub(r"\^\s*([A-Za-z0-9])", r"**\1", s)
     return s
 
@@ -269,6 +285,9 @@ def normalize_latex(expr: str) -> str:
         s = s.replace(token, "")
     s = _unwrap_text_commands(s)
     s = _strip_outer_delimiters(s)
+    s = re.sub(r"\\ln(?![A-Za-z])", "log", s)
+    s = re.sub(r"\\(sin|cos|tan|log|exp)(?![A-Za-z])", r"\1", s)
+    s = re.sub(r"\bln\s*\(", "log(", s)
     for alias in (r"\dfrac", r"\tfrac", r"\cfrac"):
         s = s.replace(alias, r"\frac")
     s = _replace_fracs(s)
@@ -594,6 +613,7 @@ def answers_equivalent(
             return False, {"method": "eval_error", "matched": False}
 
     var_name = next(iter(vars_p))
+    valid_probes = 0
     for probe_val in _UNIVARIATE_PROBES:
         if not use_float:
             try:
@@ -601,16 +621,32 @@ def answers_equivalent(
                 ft = _eval_fraction_ast(tree_t, {var_name: Fraction(probe_val)})
                 if fp != ft:
                     return False, {"method": "univariate_fraction", "matched": False}
+                valid_probes += 1
                 continue
             except (ValueError, ZeroDivisionError, OverflowError):
                 pass
+        vp: float | None = None
+        vt: float | None = None
+        err_p = False
+        err_t = False
         try:
             vp = _eval_float_ast(tree_p, {var_name: float(probe_val)})
-            vt = _eval_float_ast(tree_t, {var_name: float(probe_val)})
-            if not math.isclose(vp, vt, rel_tol=1e-6, abs_tol=1e-9):
-                return False, {"method": "univariate_float", "matched": False}
         except (ValueError, ZeroDivisionError, OverflowError):
+            err_p = True
+        try:
+            vt = _eval_float_ast(tree_t, {var_name: float(probe_val)})
+        except (ValueError, ZeroDivisionError, OverflowError):
+            err_t = True
+        if err_p and err_t:
+            continue
+        if err_p != err_t:
             return False, {"method": "univariate_error", "matched": False}
+        assert vp is not None and vt is not None
+        if not math.isclose(vp, vt, rel_tol=1e-6, abs_tol=1e-9):
+            return False, {"method": "univariate_float", "matched": False}
+        valid_probes += 1
+    if valid_probes == 0:
+        return False, {"method": "univariate_error", "matched": False}
     return True, {"method": "univariate_probe", "matched": True}
 
 
@@ -691,7 +727,7 @@ class MathScorer:
 
     def __call__(self, candidate: RewardCandidate) -> RewardCandidateResult:
         truth = self._resolve_ground_truth(candidate)
-        extracted = extract_math_answer(candidate.completion)
+        extracted = extract_math_answer(candidate.completion, metadata=candidate.metadata)
         if extracted is None:
             return RewardCandidateResult(
                 candidate_id=candidate.candidate_id,

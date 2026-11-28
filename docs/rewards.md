@@ -19,7 +19,7 @@
 
 ## 2. `RewardServer`, Clients, & Security (`server.py` & `client.py`)
 
-`src/nlop/rewards/server.py` (983 lines total covering `_RewardService`, HTTP/spool transports, CLI, and the ~107-line `RewardServer` public facade class) exposes:
+`src/nlop/rewards/server.py` (1022 lines total covering `_RewardService`, HTTP/spool transports, CLI, and the ~107-line `RewardServer` public facade class) exposes:
 
 - **HTTP Endpoints**:
   - `GET /health` -> `200` `{status, evaluator_identity, fault_policy, controls_count}`

@@ -598,7 +598,27 @@ def _make_handler(
             self._dispatch("GET")
 
         def do_POST(self) -> None:  # noqa: N802
-            raw_len = self.headers.get("Content-Length")
+            cl_values = self.headers.get_all("Content-Length") or []
+            if len(cl_values) > 1:
+                raw = dump_strict_json(
+                    {
+                        "error": "request",
+                        "fault_policy": FAULT_POLICY_ABORT_NEVER_ZERO,
+                        "message": "Duplicate Content-Length header",
+                    }
+                )
+                self._write_reply(
+                    400,
+                    {
+                        "Content-Type": "application/json; charset=utf-8",
+                        "Content-Length": str(len(raw)),
+                        "Cache-Control": "no-store",
+                    },
+                    raw,
+                    close_connection=True,
+                )
+                return
+            raw_len = cl_values[0] if cl_values else None
             if raw_len is None:
                 raw = dump_strict_json(
                     {
@@ -639,7 +659,26 @@ def _make_handler(
                     close_connection=True,
                 )
                 return
-            if length < 0 or length > max_request_bytes:
+            if length < 0:
+                raw = dump_strict_json(
+                    {
+                        "error": "request",
+                        "fault_policy": FAULT_POLICY_ABORT_NEVER_ZERO,
+                        "message": "Invalid Content-Length header",
+                    }
+                )
+                self._write_reply(
+                    400,
+                    {
+                        "Content-Type": "application/json; charset=utf-8",
+                        "Content-Length": str(len(raw)),
+                        "Cache-Control": "no-store",
+                    },
+                    raw,
+                    close_connection=True,
+                )
+                return
+            if length > max_request_bytes:
                 raw = dump_strict_json(
                     {
                         "error": "request",

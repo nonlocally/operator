@@ -84,7 +84,10 @@ CODE_CONTROL_PROBES: tuple[ControlProbe, ...] = (
 )
 
 
-def _extract_code_or_truncated(completion: str) -> tuple[str, bool]:
+def _extract_code_or_truncated(
+    completion: str,
+    metadata: Mapping[str, Any] | None = None,
+) -> tuple[str, bool]:
     if any(
         marker in completion
         for marker in (INKLING_THINKING_MARKER, INKLING_TEXT_MARKER, INKLING_MODEL_MARKER)
@@ -93,8 +96,16 @@ def _extract_code_or_truncated(completion: str) -> tuple[str, bool]:
         if parsed.truncated_in_thinking:
             return "", True
         return parsed.code or extract_python_code(parsed.final_text), False
-    if "<think>" in completion or "</think>" in completion:
-        parsed = parse_xml_think_trace(completion, prefilled_open=False)
+    meta = metadata or {}
+    prefilled_open = bool(meta.get("prefilled_open", False))
+    thinking_enabled = bool(meta.get("thinking_enabled") or meta.get("enable_thinking"))
+    starts_with_think = completion.lstrip().startswith("<think>")
+    if (
+        starts_with_think
+        or prefilled_open
+        or (thinking_enabled and ("<think>" in completion or "</think>" in completion))
+    ):
+        parsed = parse_xml_think_trace(completion, prefilled_open=prefilled_open)
         if parsed.truncated_in_thinking:
             return "", True
         return parsed.code or extract_python_code(parsed.final_text), False
@@ -153,7 +164,9 @@ class CodeSandboxScorer:
 
     def __call__(self, candidate: RewardCandidate) -> RewardCandidateResult:
         tests = self._resolve_tests(candidate)
-        code, truncated = _extract_code_or_truncated(candidate.completion)
+        code, truncated = _extract_code_or_truncated(
+            candidate.completion, metadata=candidate.metadata
+        )
         if truncated:
             return RewardCandidateResult(
                 candidate_id=candidate.candidate_id,

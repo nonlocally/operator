@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Any
 
 from nlop.inkling import normalize_reasoning_effort as normalize_inkling_effort
+from nlop.inkling import strip_inkling_wire_markers
 from nlop.model_families import (
     ModelFamilyAdapter,
     get_model_family,
@@ -505,23 +506,44 @@ def _validate_choice_tokens(
     return eos_observed, truncated
 
 
+def _strip_xml_think_markers(text: str) -> str:
+    """Strip ``</think>`` and ``<think>`` to a fixed point so split tags cannot re-form."""
+    cleaned = text
+    while True:
+        prev = cleaned
+        for marker in ("</think>", "<think>"):
+            if marker in cleaned:
+                cleaned = cleaned.replace(marker, "")
+        if cleaned == prev:
+            return cleaned
+
+
 def _extract_choice_raw_text(choice: Mapping[str, Any], *, is_inkling: bool = False) -> str:
     msg = choice.get("message")
     if not isinstance(msg, Mapping):
         raise VLLMRolloutError("vLLM-rs chat choice missing message object")
     content = msg.get("content")
     reasoning = msg.get("reasoning_content") or msg.get("reasoning")
+    has_content = isinstance(content, str) and bool(content.strip())
     if isinstance(reasoning, str) and reasoning:
         # RL servers must NOT use --reasoning-parser, but if a reasoning field appears,
-        # reconstruct cleanly without silently dropping the thinking segment.
+        # reconstruct cleanly without silently dropping the thinking segment or leaking
+        # thinking prose if reasoning itself contains a literal closing marker.
         if is_inkling:
-            if isinstance(content, str) and content:
-                return f"<|content_thinking|>{reasoning}<|content_text|>{content}"
-            return f"<|content_thinking|>{reasoning}"
-        if isinstance(content, str) and content:
-            return f"{reasoning}</think>\n{content}"
-        return reasoning
-    if content is None:
+            safe_reasoning = strip_inkling_wire_markers(
+                reasoning, extra_markers=("</think>", "<think>")
+            )
+            if safe_reasoning:
+                if has_content:
+                    return f"<|content_thinking|>{safe_reasoning}<|content_text|>{content}"
+                return f"<|content_thinking|>{safe_reasoning}"
+        else:
+            safe_reasoning = _strip_xml_think_markers(reasoning)
+            if safe_reasoning:
+                if has_content:
+                    return f"<think>{safe_reasoning}</think>\n{content}"
+                return f"<think>{safe_reasoning}"
+    if content is None or (isinstance(content, str) and not content.strip()):
         return ""
     return str(content)
 

@@ -17,7 +17,7 @@
    - Granular FSDP2 (`fully_shard(layer.mlp)` before `fully_shard(layer)`), shard-grouped streaming FP8→BF16 loading, pinned CPU local-shard `RefAdapterSwapper`, and atomic SHA-256 FSDP2 step-boundary checkpoints (`--resume`).
    - On-the-fly chunked NVFP4/MXFP8 expert dequantization into native `torch._grouped_mm` with deterministic `(T, top_k, H)` FP32 slot-scatter, Q-tiled Attention + RelBias, chunked large-vocabulary `lm_head` CE/logprobs, and memory-efficient KDA (`solve_triangular`).
 4. **Fail-Closed `RewardServer` SDK (`nlop-reward-v1`)**:
-   - `RewardServer` (`src/nlop/rewards/server.py`, a concise ~107-line facade inside the 983-line rewards server/spool module) enforces `abort_never_zero`: per-batch positive/negative `ControlProbe` self-checks, strict JSON (`allow_nan=False`), SHA-256 `evaluator_identity` pinning, loopback-first + Bearer auth, and HTTP `503` on measurement or sandbox infrastructure faults rather than silent `0.0` rewards.
+   - `RewardServer` (`src/nlop/rewards/server.py`, a concise ~107-line facade inside the 1022-line rewards server/spool module) enforces `abort_never_zero`: per-batch positive/negative `ControlProbe` self-checks, strict JSON (`allow_nan=False`), SHA-256 `evaluator_identity` pinning, loopback-first + Bearer auth, and HTTP `503` on measurement or sandbox infrastructure faults rather than silent `0.0` rewards.
 
 ---
 
