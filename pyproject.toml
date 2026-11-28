@@ -30,6 +30,8 @@ nlop-reward-server = "nlop.rewards.server:main"
 nlop-sft = "nlop.sft_lora.train:main"
 nlop-rl = "nlop.rl_lora.train:main"
 nlop-rl-vllm = "nlop.rl_lora.vllm_train:main"
+nlop-node-sft = "nlop.node_lora.fsdp_sft:main"
+nlop-node-grpo = "nlop.node_lora.fsdp_grpo:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

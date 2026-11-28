@@ -83,6 +83,13 @@ def test_stdlib_operator_not_shadowed_and_pure_stdlib_import_boundary():
         "import nlop.rl_lora.checkpoint\n"
         "import nlop.sft_lora\n"
         "import nlop.sft_lora.train\n"
+        "import nlop.node_lora\n"
+        "import nlop.node_lora.glm5_patches\n"
+        "import nlop.node_lora.inkling2_patches\n"
+        "import nlop.node_lora.fsdp_loader\n"
+        "import nlop.node_lora.vllm_rust_client\n"
+        "import nlop.node_lora.fsdp_sft\n"
+        "import nlop.node_lora.fsdp_grpo\n"
         "assert nlop.RewardServer is nlop.rewards.RewardServer\n"
         "assert nlop.RewardHTTPClient is nlop.rewards.RewardHTTPClient\n"
         "assert nlop.ControlProbe is nlop.rewards.ControlProbe\n"
@@ -92,6 +99,16 @@ def test_stdlib_operator_not_shadowed_and_pure_stdlib_import_boundary():
         "assert nlop.CheckpointSafeR3 is nlop.rl_lora.CheckpointSafeR3\n"
         "assert nlop.normalized_advantages is nlop.rl_lora.normalized_advantages\n"
         "assert nlop.completion_only_ce_loss is nlop.sft_lora.completion_only_ce_loss\n"
+        "assert len(nlop.node_lora.__all__) == 74\n"
+        "assert len(nlop.__all__) == 142\n"
+        "assert 'Inkling2QuantizedFrozenExperts' not in nlop.node_lora.__all__\n"
+        "assert 'Inkling2QuantizedFrozenExperts' not in nlop.__all__\n"
+        "for name in nlop.node_lora.__all__:\n"
+        "    val = getattr(nlop.node_lora, name)\n"
+        "    assert val is not None, f'Missing node_lora export: {name}'\n"
+        "    assert getattr(nlop, name) is val, f'Mismatched nlop export: {name}'\n"
+        "for name in nlop.__all__:\n"
+        "    assert getattr(nlop, name) is not None, f'Missing nlop export: {name}'\n"
         "forbidden = {\n"
         "    'torch', 'transformers', 'peft', 'vllm', 'numpy', 'PIL',\n"
         "    'safetensors', 'wandb', 'scipy', 'pyarrow',\n"
@@ -105,7 +122,13 @@ def test_stdlib_operator_not_shadowed_and_pure_stdlib_import_boundary():
     assert out.strip().endswith("OK")
 
     # CLI --help subprocess checks must also keep heavy ML libs unloaded.
-    for mod_name in ("nlop.sft_lora.train", "nlop.rl_lora.train", "nlop.rl_lora.vllm_train"):
+    for mod_name in (
+        "nlop.sft_lora.train",
+        "nlop.rl_lora.train",
+        "nlop.rl_lora.vllm_train",
+        "nlop.node_lora.fsdp_sft",
+        "nlop.node_lora.fsdp_grpo",
+    ):
         help_probe = (
             "import importlib, sys\n"
             f"mod = importlib.import_module({mod_name!r})\n"
@@ -121,7 +144,7 @@ def test_stdlib_operator_not_shadowed_and_pure_stdlib_import_boundary():
         help_out = subprocess.check_output([sys.executable, "-c", help_probe], env=env, text=True)
         assert "HELP_OK" in help_out
 
-    for script_name in ("nlop-sft", "nlop-rl", "nlop-rl-vllm"):
+    for script_name in ("nlop-sft", "nlop-rl", "nlop-rl-vllm", "nlop-node-sft", "nlop-node-grpo"):
         script_path = Path(sys.executable).with_name(script_name)
         assert script_path.exists(), f"Missing console entrypoint: {script_path}"
         res = subprocess.run(
@@ -154,11 +177,28 @@ def test_isolated_clean_env_without_torch_on_sys_path():
         "import nlop.rl_lora.vllm_train\n"
         "import nlop.sft_lora\n"
         "import nlop.sft_lora.train\n"
+        "import nlop.node_lora\n"
+        "import nlop.node_lora.glm5_patches\n"
+        "import nlop.node_lora.inkling2_patches\n"
+        "import nlop.node_lora.fsdp_loader\n"
+        "import nlop.node_lora.vllm_rust_client\n"
+        "import nlop.node_lora.fsdp_sft\n"
+        "import nlop.node_lora.fsdp_grpo\n"
         "assert nlop.CheckpointSafeR3 is nlop.rl_lora.r3.CheckpointSafeR3\n"
         "assert nlop.normalized_advantages is nlop.rl_lora.loss.normalized_advantages\n"
         "assert nlop.RewardServer is nlop.rewards.RewardServer\n"
         "adv, non_degenerate = nlop.normalized_advantages([1.0, 3.0])\n"
         "assert non_degenerate is True and len(adv) == 2\n"
+        "assert len(nlop.node_lora.__all__) == 74\n"
+        "assert 'Inkling2QuantizedFrozenExperts' not in nlop.node_lora.__all__\n"
+        "for name in nlop.node_lora.__all__:\n"
+        "    assert getattr(nlop.node_lora, name) is not None, f'Missing node_lora export: {name}'\n"
+        "assert nlop.compute_dp_token_loss_weight is nlop.node_lora.compute_dp_token_loss_weight\n"
+        "assert nlop.compute_dp_token_loss_weight(25, 100, 8) == 2.0\n"
+        "assert nlop.compute_dp_token_loss_weight(0, 100, 8) == 0.0\n"
+        "assert nlop.normalize_glm5_reasoning_effort is nlop.node_lora.normalize_glm5_reasoning_effort\n"
+        "assert nlop.normalize_glm5_reasoning_effort('HIGH') == 'high'\n"
+        "assert 'torch' not in sys.modules\n"
         "print('CLEAN_ISOLATED_OK')\n"
     )
     out = subprocess.check_output([sys.executable, "-I", "-S", "-c", probe], text=True)
@@ -190,6 +230,8 @@ def test_packaging_metadata_license_python_version_and_scripts():
         "nlop-sft": "nlop.sft_lora.train:main",
         "nlop-rl": "nlop.rl_lora.train:main",
         "nlop-rl-vllm": "nlop.rl_lora.vllm_train:main",
+        "nlop-node-sft": "nlop.node_lora.fsdp_sft:main",
+        "nlop-node-grpo": "nlop.node_lora.fsdp_grpo:main",
     }
     for script_name, target in expected_scripts.items():
         assert scripts.get(script_name) == target
@@ -521,6 +563,7 @@ def test_static_leakage_and_domain_agnosticism_across_files_and_git_history():
     forbidden_fragments = [
         ("pix", "cell"),
         ("rc", "01"),
+        ("rc", "-01"),
         ("pho", "tonic"),
         ("gds", "factory"),
         ("/scra", "tch/"),
@@ -529,6 +572,7 @@ def test_static_leakage_and_domain_agnosticism_across_files_and_git_history():
         ("engag", "ing"),
         ("mit_nor", "mal_gpu"),
         ("mit_pre", "emptabl"),
+        ("mit", "-entity"),
         ("c8i-", "node"),
         ("ai", "cr"),
         ("train", "ing_infra"),
@@ -542,6 +586,8 @@ def test_static_leakage_and_domain_agnosticism_across_files_and_git_history():
         ("shaped_", "v3b"),
         ("sky", "rl"),
         ("michae", "langelo"),
+        ("all", "_ious"),
+        ("all_rc", "01s"),
     ]
     filename_boundary_fragments = [
         ("cluster.", "py"),
