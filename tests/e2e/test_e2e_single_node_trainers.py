@@ -1506,3 +1506,304 @@ def test_e2e_f9_t2_05_mutually_exclusive_resume_init_adapter_and_resume_precheck
     with pytest.raises(CheckpointError, match="exceeds --steps"):
         vllm_train.experiment(args_bad_steps)
     assert counters["model_loads"] == 0
+
+
+def test_e2e_f9_t2_06_rl_init_adapter_stop_after_resume_and_drift_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E2E-F9-T2-06: SFT -> nlop-rl --init-adapter --stop-after -> --resume parity & drift guard."""
+    import hashlib
+
+    model_dir = tmp_path / "model"
+    bundle = _prepare_trainer_bundle(model_dir, seed=53)
+
+    def _rng_seeded_generate(
+        self: Any,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        max_new_tokens: int = 4,
+        generation_config: Any | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        del attention_mask, kwargs
+        was_training = self.training
+        self.eval()
+        max_tok = (
+            int(generation_config.max_new_tokens)
+            if generation_config is not None
+            else int(max_new_tokens)
+        )
+        steps = min(3, max_tok)
+        eos_id = (
+            int(generation_config.eos_token_id)
+            if generation_config is not None and isinstance(generation_config.eos_token_id, int)
+            else 2
+        )
+        cur = input_ids.clone()
+        scores: list[torch.Tensor] = []
+        with torch.no_grad():
+            for idx in range(steps):
+                inp = cur if idx == 0 else cur[:, -1:]
+                logits = self(inp).logits[:, -1, :]
+                scores.append(logits)
+                next_tok = (
+                    eos_id
+                    if idx == steps - 1
+                    else int(torch.randint(10, 32, (1,), device=cur.device).item())
+                )
+                cur = torch.cat(
+                    [cur, torch.tensor([[next_tok]], dtype=cur.dtype, device=cur.device)], dim=1
+                )
+        if was_training:
+            self.train()
+        if generation_config is not None and getattr(
+            generation_config, "return_dict_in_generate", False
+        ):
+            return SimpleNamespace(sequences=cur, scores=tuple(scores))
+        return cur
+
+    bundle["base_model"].generate = types.MethodType(_rng_seeded_generate, bundle["base_model"])
+    sft_data = tmp_path / "sft_data"
+    write_jsonl_dataset_rows(
+        sft_data,
+        [
+            {
+                "id": "s1",
+                "split": "train",
+                "prompt": "Solve x+1",
+                "target": "def f(x): return x + 1",
+            },
+            {
+                "id": "s2",
+                "split": "train",
+                "prompt": "Solve x+2",
+                "target": "def g(x): return x + 2",
+            },
+            {
+                "id": "se1",
+                "split": "eval",
+                "prompt": "Solve x-1",
+                "target": "def h(x): return x - 1",
+            },
+        ],
+    )
+    rl_data = tmp_path / "rl_data"
+    write_jsonl_dataset_rows(
+        rl_data,
+        [
+            {"id": "r1", "split": "train", "prompt": "Task one prompt"},
+            {"id": "r2", "split": "train", "prompt": "Task two prompt"},
+            {"id": "rv1", "split": "validation", "prompt": "Validation prompt"},
+        ],
+    )
+    rl_data_alt = tmp_path / "rl_data_alt"
+    write_jsonl_dataset_rows(
+        rl_data_alt,
+        [
+            {"id": "r1", "split": "train", "prompt": "Different task prompt"},
+            {"id": "rv1", "split": "validation", "prompt": "Validation prompt"},
+        ],
+    )
+
+    _mock_cuda_single_gpu(monkeypatch)
+    counters = {"model_loads": 0}
+    _patch_transformers_loader(monkeypatch, bundle, call_counter=counters)
+
+    # Stage 1: SFT with non-default --lora-rank 4
+    sft_out = tmp_path / "sft_out"
+    sft_args = sft_train.arguments(
+        [
+            "--model",
+            str(model_dir),
+            "--revision",
+            PIN_REV,
+            "--data-dir",
+            str(sft_data),
+            "--run-name",
+            "e2e-sft-r4",
+            "--output-dir",
+            str(sft_out),
+            "--steps",
+            "2",
+            "--model-family",
+            "inkling2_loop",
+            "--lora-rank",
+            "4",
+            "--no-gradient-checkpointing",
+        ]
+    )
+    sft_res = sft_train.experiment(sft_args)
+    assert sft_res["status"] == "passed"
+    init_adapter = sft_out / "adapter"
+    expected_init_sha = hashlib.sha256(
+        (init_adapter / "adapter_model.safetensors").read_bytes()
+    ).hexdigest()
+
+    def _scorer_a(cands: list[Any]) -> list[RewardCandidateResult]:
+        out: list[RewardCandidateResult] = []
+        idx = 0
+        for c in cands:
+            if c.candidate_id.startswith("__control__"):
+                out.append(
+                    RewardCandidateResult(candidate_id=c.candidate_id, reward=1.0, passed=True)
+                )
+            else:
+                out.append(
+                    RewardCandidateResult(
+                        candidate_id=c.candidate_id,
+                        reward=float(idx % 2),
+                        passed=bool(idx % 2),
+                    )
+                )
+                idx += 1
+        return out
+
+    def _scorer_b(cands: list[Any]) -> list[RewardCandidateResult]:
+        return _scorer_a(cands)
+
+    probe = ControlProbe(name="pos", completion="ok", expect_passed=True, exact_reward=1.0)
+    with (
+        running_reward_server_ctx(
+            SimpleNamespace(score_batch=_scorer_a),
+            controls=[probe],
+            batch=True,
+            evaluator_name="eval-a",
+        ) as (
+            _srv_a,
+            url_a,
+            _cli_a,
+        ),
+        running_reward_server_ctx(
+            SimpleNamespace(score_batch=_scorer_b),
+            controls=[probe],
+            batch=True,
+            evaluator_name="eval-b",
+        ) as (
+            _srv_b,
+            url_b,
+            _cli_b,
+        ),
+    ):
+
+        def _rl_cli(
+            out_dir: Path, extra: list[str], *, data_dir: Path = rl_data, url: str = url_a
+        ) -> list[str]:
+            return [
+                "--model",
+                str(model_dir),
+                "--revision",
+                PIN_REV,
+                "--run-name",
+                out_dir.name,
+                "--output-dir",
+                str(out_dir),
+                "--data-dir",
+                str(data_dir),
+                "--steps",
+                "2",
+                "--group-size",
+                "2",
+                "--precision",
+                "fp32",
+                "--r3",
+                "on",
+                "--reward-backend",
+                "http",
+                "--reward-url",
+                url,
+                "--max-new-tokens",
+                "8",
+                "--max-length",
+                "256",
+                *extra,
+            ]
+
+        # Baseline uninterrupted 2-step --init-adapter run (CLI omits --lora-rank, defaults to 8)
+        out_unint = tmp_path / "rl_unint"
+        res_unint = rl_train.experiment(
+            rl_train.arguments(_rl_cli(out_unint, ["--init-adapter", str(init_adapter)]))
+        )
+        assert res_unint["status"] == "passed"
+
+        # Stage 2A: --init-adapter --stop-after 1
+        out1 = tmp_path / "rl_part1"
+        res1 = rl_train.experiment(
+            rl_train.arguments(
+                _rl_cli(out1, ["--init-adapter", str(init_adapter), "--stop-after", "1"])
+            )
+        )
+        assert res1["status"] == "checkpointed"
+        assert res1["adapter_warmstart"] is True
+        assert res1["full_state_resume"] is False
+        ckpt1 = out1 / "checkpoints" / "step-000001"
+        meta1 = inspect_checkpoint(ckpt1)
+        assert meta1["identity"]["lora_target_preset"] == "init-adapter"
+        assert meta1["identity"]["init_adapter_sha256"] == expected_init_sha
+        assert meta1["identity"]["rank"] == 4
+
+        # Stage 2B: --resume WITHOUT --init-adapter and WITHOUT --lora-rank 4
+        out2 = tmp_path / "rl_part2"
+        res2 = rl_train.experiment(rl_train.arguments(_rl_cli(out2, ["--resume", str(ckpt1)])))
+        assert res2["status"] == "passed"
+        assert res2["full_state_resume"] is True
+        assert res2["adapter_warmstart"] is False
+        assert res2["completed_groups"] == 2
+
+        cfg2 = json.loads((out2 / "config.json").read_text(encoding="utf-8"))
+        assert cfg2["identity"]["lora_target_preset"] == "init-adapter"
+        assert cfg2["identity"]["init_adapter_sha256"] == expected_init_sha
+        assert cfg2["identity"]["rank"] == 4
+
+        ckpt2 = out2 / "checkpoints" / "step-000002"
+        meta2 = inspect_checkpoint(ckpt2)
+        assert meta2["identity"]["lora_target_preset"] == "init-adapter"
+        assert meta2["identity"]["init_adapter_sha256"] == expected_init_sha
+
+        w_unint = load_file(str(out_unint / "adapter" / "adapter_model.safetensors"))
+        w_resumed = load_file(str(out2 / "adapter" / "adapter_model.safetensors"))
+        assert set(w_unint) == set(w_resumed)
+        for key in w_unint:
+            assert torch.allclose(w_unint[key], w_resumed[key], atol=1e-6, rtol=1e-6)
+
+        # Stage 3: Negative resume security checks still fail closed (pre-load checks avoid model_loads)
+        loads_before = counters["model_loads"]
+        with pytest.raises(CheckpointError, match="training objective"):
+            args_bad_model = rl_train.arguments(
+                _rl_cli(tmp_path / "rl_bad_model", ["--resume", str(ckpt1)])
+            )
+            args_bad_model.model = str(tmp_path / "other_model")
+            rl_train.experiment(args_bad_model)
+        assert counters["model_loads"] == loads_before
+
+        with pytest.raises(CheckpointError, match="training objective"):
+            args_bad_rev = rl_train.arguments(
+                _rl_cli(tmp_path / "rl_bad_rev", ["--resume", str(ckpt1)])
+            )
+            args_bad_rev.revision = "a" * 40
+            rl_train.experiment(args_bad_rev)
+        assert counters["model_loads"] == loads_before
+
+        with pytest.raises(CheckpointError, match="training objective"):
+            rl_train.experiment(
+                rl_train.arguments(
+                    _rl_cli(tmp_path / "rl_bad_lr", ["--resume", str(ckpt1), "--lr", "0.0001"])
+                )
+            )
+        assert counters["model_loads"] == loads_before
+
+        with pytest.raises(CheckpointError, match="training objective"):
+            rl_train.experiment(
+                rl_train.arguments(
+                    _rl_cli(
+                        tmp_path / "rl_bad_data", ["--resume", str(ckpt1)], data_dir=rl_data_alt
+                    )
+                )
+            )
+        assert counters["model_loads"] == loads_before
+
+        with pytest.raises(RewardSourceError):
+            rl_train.experiment(
+                rl_train.arguments(
+                    _rl_cli(tmp_path / "rl_bad_eval", ["--resume", str(ckpt1)], url=url_b)
+                )
+            )

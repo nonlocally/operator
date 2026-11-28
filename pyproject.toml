@@ -18,7 +18,7 @@ train = [
     "peft>=0.17,<0.20",
     "accelerate>=1.10,<2",
     "wandb>=0.20,<1",
-    "Pillow>=10,<13",
+    "Pillow>=10,<14",
     "safetensors>=0.5,<1",
 ]
 dev = ["pytest>=8,<10", "ruff>=0.11,<1", "build>=1.2,<2"]
