@@ -256,7 +256,7 @@ WORKFLOWS: dict[str, Workflow] = {
             "cross-engine parity exceedance (when --parity-gate fail), nonfinite/missing "
             "gradients, R3 router count mismatch or LIFO stack underrun/leftover, prompt token "
             "alignment divergence, RewardMeasurementFault or evaluator identity drift "
-            "(abort-never-zero), or vLLM export/reload failure."
+            "(abort-never-zero), or vLLM export/reload failure, and writes failure.json on rank 0 cleanly."
         ),
         gpu_requirements=(
             "8 CUDA GPUs on one node with intra-node NCCL: TP2/TP4 vLLM/vllm-rs rollout engine "
