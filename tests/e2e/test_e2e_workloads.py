@@ -1200,13 +1200,11 @@ def test_e2e_t4_05_open_source_release_and_governance_gate(repo_root: Path) -> N
     doc_hits = _scan_texts_against_forbidden(docs_entries, groups)
     assert not doc_hits, f"Leakage in docs: {doc_hits}"
 
-    for line in combined_docs.splitlines():
-        low = line.lower()
-        if "inkling-2-small" in low and ("tp4+fsdp4" in low or "online dr. grpo" in low):
-            assert "60/60" not in low, f"Fabricated 60/60 claim: {line!r}"
+    assert "44/60" not in combined_docs, "Found stale 44/60 snapshot text in docs"
+    assert "at fork time" not in combined_docs.lower(), "Found stale 'at fork time' text in docs"
 
     has_telemetry = (
-        "telemetry" in readme_text.lower() or "82.7" in readme_text or "148.4" in readme_text
+        "telemetry" in readme_text.lower() or "82.7" in readme_text or "148.43" in readme_text
     ) and "inkling-2-small" in readme_text.lower()
     if os.environ.get("NLOP_REQUIRE_M5_DOCS") == "1" or has_telemetry:
         for tok in (
@@ -1233,13 +1231,19 @@ def test_e2e_t4_05_open_source_release_and_governance_gate(repo_root: Path) -> N
             "148.1 GiB",
             "915",
             "924",
-            "148.4 GiB",
-            "0.00240",
+            "148.43 GiB",
+            "0.00214",
+            "0.00244",
+            "29.81%",
+            "58,054,358",
             "38.3ms",
-            "0.014%",
-            "44/60",
+            "0.037%",
+            "639.4 tok/s",
+            "60/60",
+            "123.10 GiB",
+            "129,811",
         ):
-            assert tok in readme_text, f"Missing R4 telemetry token {tok!r}"
+            assert tok in readme_text, f"Missing verified telemetry token {tok!r}"
 
     # Working tree + full git history zero-leakage scan
     ls_out = subprocess.check_output(

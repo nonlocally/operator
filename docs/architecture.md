@@ -17,7 +17,7 @@ src/nlop/
 ├── rewards/
 │   ├── __init__.py        # Public exports for RewardServer, ControlProbe, clients, faults
 │   ├── protocol.py        # nlop-reward-v1 strict JSON, canonical_digest, faults, ControlProbe
-│   ├── server.py          # RewardServer (~107-line facade in 1022-line server/spool/CLI module)
+│   ├── server.py          # RewardServer facade, HTTP/spool transports, ControlProbe runner, & CLI
 │   └── client.py          # Fail-closed RewardHTTPClient, SpoolRewardBackend, InProcessRewardBackend
 ├── sft_lora/
 │   └── train.py           # 1-GPU SFT/RFT (nlop-sft)
@@ -47,7 +47,7 @@ src/nlop/
   - `[train]`: `transformers>=4.57,<6`, `peft>=0.17,<0.20`, `accelerate>=1.10,<2`, `wandb>=0.20,<1`, `Pillow>=10,<14`, `safetensors>=0.5,<1`
   - `[dev]`: `pytest>=8,<10`, `ruff>=0.11,<1`, `build>=1.2,<2`
   - `[examples]`: `numpy>=1.26`
-- **PEP-562 Lazy Exports**: `src/nlop/__init__.py` maps 141 lazy exports in `_LAZY_EXPORTS` (`142` total public attributes in `__all__` including `__version__`) and resolves them on first access via `__getattr__` / `importlib.import_module`.
+- **PEP-562 Lazy Exports**: `src/nlop/__init__.py` registers public exports in `_LAZY_EXPORTS` (matching `__all__` alongside `__version__`) and resolves each symbol on first access via `__getattr__` / `importlib.import_module`.
 - **CPU CLI Pre-Parsing**: Trainer `main()` entrypoints (`nlop.sft_lora.train`, `nlop.rl_lora.train`, `nlop.rl_lora.vllm_train`, `nlop.node_lora.fsdp_sft`, `nlop.node_lora.fsdp_grpo`) parse `argparse` flags before importing ML stacks, so `--help` and argument validation work in CPU-only environments.
 
 ---
