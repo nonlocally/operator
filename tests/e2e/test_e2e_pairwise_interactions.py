@@ -1508,6 +1508,8 @@ def test_e2e_t3_12_r3_packed_quantized_experts_and_chunked_lm_head_backward() ->
             return logits, w, idx
 
     def _build_pair(quant_modes: tuple[str, str]):
+        g = torch.Generator().manual_seed(3120)
+
         class _PackedLayer(nn.Module):
             def __init__(self, qm: str) -> None:
                 super().__init__()
@@ -1523,20 +1525,64 @@ def test_e2e_t3_12_r3_packed_quantized_experts_and_chunked_lm_head_backward() ->
                 with torch.no_grad():
                     if qm == "nvfp4":
                         self.experts.w13_weight.copy_(
-                            torch.randint(0, 256, self.experts.w13_weight.shape, dtype=torch.uint8)
+                            torch.randint(
+                                0,
+                                256,
+                                self.experts.w13_weight.shape,
+                                generator=g,
+                                dtype=torch.uint8,
+                            )
+                        )
+                        self.experts.w13_weight_scale.copy_(
+                            (
+                                torch.rand(self.experts.w13_weight_scale.shape, generator=g) * 64.0
+                                + 16.0
+                            ).to(torch.float8_e4m3fn)
+                        )
+                        self.experts.w13_weight_amax.copy_(
+                            torch.rand((num_e,), generator=g) * 4.0 + 1.0
                         )
                         self.experts.w2_weight.copy_(
-                            torch.randint(0, 256, self.experts.w2_weight.shape, dtype=torch.uint8)
+                            torch.randint(
+                                0, 256, self.experts.w2_weight.shape, generator=g, dtype=torch.uint8
+                            )
+                        )
+                        self.experts.w2_weight_scale.copy_(
+                            (
+                                torch.rand(self.experts.w2_weight_scale.shape, generator=g) * 64.0
+                                + 16.0
+                            ).to(torch.float8_e4m3fn)
+                        )
+                        self.experts.w2_weight_amax.copy_(
+                            torch.rand((num_e,), generator=g) * 4.0 + 1.0
                         )
                     else:
                         self.experts.w13_weight.copy_(
-                            (torch.randn(self.experts.w13_weight.shape) * 0.4).to(
+                            (torch.randn(self.experts.w13_weight.shape, generator=g) * 0.4).to(
                                 torch.float8_e4m3fn
                             )
                         )
+                        self.experts.w13_weight_scale.copy_(
+                            torch.randint(
+                                124,
+                                129,
+                                self.experts.w13_weight_scale.shape,
+                                generator=g,
+                                dtype=torch.uint8,
+                            )
+                        )
                         self.experts.w2_weight.copy_(
-                            (torch.randn(self.experts.w2_weight.shape) * 0.4).to(
+                            (torch.randn(self.experts.w2_weight.shape, generator=g) * 0.4).to(
                                 torch.float8_e4m3fn
+                            )
+                        )
+                        self.experts.w2_weight_scale.copy_(
+                            torch.randint(
+                                124,
+                                129,
+                                self.experts.w2_weight_scale.shape,
+                                generator=g,
+                                dtype=torch.uint8,
                             )
                         )
 
@@ -1720,6 +1766,8 @@ def test_e2e_t3_12_r3_packed_quantized_experts_and_chunked_lm_head_backward() ->
         ref_temp = (logits_ref / 0.8).log_softmax(-1).gather(-1, tgt[:, None]).squeeze(-1)
         (-(ref_temp.sum() + 0.5 * ref_t1.sum())).backward()
 
+        assert torch.isfinite(lp_temp).all() and torch.isfinite(lp_t1).all()
+        assert torch.isfinite(ref_temp).all() and torch.isfinite(ref_t1).all()
         assert torch.allclose(lp_temp.detach(), ref_temp.detach(), atol=1e-4, rtol=1e-4)
         assert torch.allclose(lp_t1.detach(), ref_t1.detach(), atol=1e-4, rtol=1e-4)
         for i in range(2):

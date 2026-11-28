@@ -820,7 +820,7 @@ def create_inkling2_quantized_frozen_experts_class() -> type:
                         f"({self.intermediate_dim}) divisible by 16"
                     )
                 self.w13_weight = nn.Parameter(
-                    torch.empty(
+                    torch.zeros(
                         (self.num_experts, 2 * self.intermediate_dim, self.hidden_dim // 2),
                         dtype=torch.uint8,
                         **kw,
@@ -828,7 +828,7 @@ def create_inkling2_quantized_frozen_experts_class() -> type:
                     requires_grad=False,
                 )
                 self.w13_weight_scale = nn.Parameter(
-                    torch.empty(
+                    torch.ones(
                         (self.num_experts, 2 * self.intermediate_dim, self.hidden_dim // 16),
                         dtype=torch.float8_e4m3fn,
                         **kw,
@@ -836,7 +836,7 @@ def create_inkling2_quantized_frozen_experts_class() -> type:
                     requires_grad=False,
                 )
                 self.w13_weight_amax = nn.Parameter(
-                    torch.empty((self.num_experts,), dtype=torch.float32, **kw),
+                    torch.ones((self.num_experts,), dtype=torch.float32, **kw),
                     requires_grad=False,
                 )
                 self.register_buffer(
@@ -845,7 +845,7 @@ def create_inkling2_quantized_frozen_experts_class() -> type:
                     persistent=True,
                 )
                 self.w2_weight = nn.Parameter(
-                    torch.empty(
+                    torch.zeros(
                         (self.num_experts, self.hidden_dim, self.intermediate_dim // 2),
                         dtype=torch.uint8,
                         **kw,
@@ -853,7 +853,7 @@ def create_inkling2_quantized_frozen_experts_class() -> type:
                     requires_grad=False,
                 )
                 self.w2_weight_scale = nn.Parameter(
-                    torch.empty(
+                    torch.ones(
                         (self.num_experts, self.hidden_dim, self.intermediate_dim // 16),
                         dtype=torch.float8_e4m3fn,
                         **kw,
@@ -861,7 +861,7 @@ def create_inkling2_quantized_frozen_experts_class() -> type:
                     requires_grad=False,
                 )
                 self.w2_weight_amax = nn.Parameter(
-                    torch.empty((self.num_experts,), dtype=torch.float32, **kw),
+                    torch.ones((self.num_experts,), dtype=torch.float32, **kw),
                     requires_grad=False,
                 )
                 self.register_buffer(
@@ -876,7 +876,7 @@ def create_inkling2_quantized_frozen_experts_class() -> type:
                         f"({self.intermediate_dim}) divisible by 32"
                     )
                 self.w13_weight = nn.Parameter(
-                    torch.empty(
+                    torch.zeros(
                         (self.num_experts, 2 * self.intermediate_dim, self.hidden_dim),
                         dtype=torch.float8_e4m3fn,
                         **kw,
@@ -884,8 +884,9 @@ def create_inkling2_quantized_frozen_experts_class() -> type:
                     requires_grad=False,
                 )
                 self.w13_weight_scale = nn.Parameter(
-                    torch.empty(
+                    torch.full(
                         (self.num_experts, 2 * self.intermediate_dim, self.hidden_dim // 32),
+                        127,
                         dtype=torch.uint8,
                         **kw,
                     ),
@@ -894,7 +895,7 @@ def create_inkling2_quantized_frozen_experts_class() -> type:
                 self.w13_weight_amax = None
                 self.w13_weight_outer_scale_denominator = None
                 self.w2_weight = nn.Parameter(
-                    torch.empty(
+                    torch.zeros(
                         (self.num_experts, self.hidden_dim, self.intermediate_dim),
                         dtype=torch.float8_e4m3fn,
                         **kw,
@@ -902,8 +903,9 @@ def create_inkling2_quantized_frozen_experts_class() -> type:
                     requires_grad=False,
                 )
                 self.w2_weight_scale = nn.Parameter(
-                    torch.empty(
+                    torch.full(
                         (self.num_experts, self.hidden_dim, self.intermediate_dim // 32),
+                        127,
                         dtype=torch.uint8,
                         **kw,
                     ),

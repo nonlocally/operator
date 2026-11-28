@@ -3594,3 +3594,87 @@ def test_install_experts_from_hf_quant_config_string_device_rope_and_dup_key_gua
         inkling2_patches.load_inkling2_quantized_checkpoint_into_fsdp2(
             _MiniEmbed(), dup_ckpt, device=torch.device("cpu")
         )
+
+
+@pytest.mark.parametrize("quant_mode", ["nvfp4", "mxfp8"])
+def test_quantized_frozen_experts_default_init_finite_and_meta_safe(quant_mode: str) -> None:
+    """Fresh Inkling2QuantizedFrozenExperts has finite defaults on CPU and keeps meta allocations on meta."""
+    import torch
+
+    num_e, hidden_dim, inter_dim = 4, 32, 32
+    cpu_mod = inkling2_patches.make_inkling2_quantized_frozen_experts(
+        num_experts=num_e,
+        hidden_dim=hidden_dim,
+        intermediate_dim=inter_dim,
+        quant_mode=quant_mode,
+        chunk_size=2,
+    )
+    for name, p in cpu_mod.named_parameters():
+        assert p.device.type == "cpu", name
+        assert torch.isfinite(p.float()).all(), f"Non-finite default parameter {name}"
+
+    if quant_mode == "nvfp4":
+        w13 = inkling2_patches.dequantize_nvfp4_experts(
+            cpu_mod.w13_weight,
+            cpu_mod.w13_weight_scale,
+            cpu_mod.w13_weight_amax,
+            cpu_mod.w13_weight_outer_scale_denominator,
+            out_dtype=torch.float32,
+        )
+        w2 = inkling2_patches.dequantize_nvfp4_experts(
+            cpu_mod.w2_weight,
+            cpu_mod.w2_weight_scale,
+            cpu_mod.w2_weight_amax,
+            cpu_mod.w2_weight_outer_scale_denominator,
+            out_dtype=torch.float32,
+        )
+    else:
+        w13 = inkling2_patches.dequantize_mxfp8_experts(
+            cpu_mod.w13_weight, cpu_mod.w13_weight_scale, out_dtype=torch.float32
+        )
+        w2 = inkling2_patches.dequantize_mxfp8_experts(
+            cpu_mod.w2_weight, cpu_mod.w2_weight_scale, out_dtype=torch.float32
+        )
+    assert torch.isfinite(w13).all()
+    assert torch.isfinite(w2).all()
+
+    g = torch.Generator().manual_seed(17)
+    x = torch.randn((3, hidden_dim), generator=g, dtype=torch.float32)
+    idx = torch.tensor([[0, 1], [2, 3], [1, 2]], dtype=torch.long)
+    rw = torch.full((3, 2), 0.5, dtype=torch.float32)
+    out = cpu_mod(x, idx, rw)
+    assert out.shape == (3, hidden_dim)
+    assert torch.isfinite(out).all()
+
+    meta_mod = inkling2_patches.make_inkling2_quantized_frozen_experts(
+        num_experts=num_e,
+        hidden_dim=hidden_dim,
+        intermediate_dim=inter_dim,
+        quant_mode=quant_mode,
+        chunk_size=2,
+        device="meta",
+    )
+    if quant_mode == "nvfp4":
+        expected = {
+            "w13_weight": ((num_e, 2 * inter_dim, hidden_dim // 2), torch.uint8),
+            "w13_weight_scale": ((num_e, 2 * inter_dim, hidden_dim // 16), torch.float8_e4m3fn),
+            "w13_weight_amax": ((num_e,), torch.float32),
+            "w2_weight": ((num_e, hidden_dim, inter_dim // 2), torch.uint8),
+            "w2_weight_scale": ((num_e, hidden_dim, inter_dim // 16), torch.float8_e4m3fn),
+            "w2_weight_amax": ((num_e,), torch.float32),
+        }
+    else:
+        expected = {
+            "w13_weight": ((num_e, 2 * inter_dim, hidden_dim), torch.float8_e4m3fn),
+            "w13_weight_scale": ((num_e, 2 * inter_dim, hidden_dim // 32), torch.uint8),
+            "w2_weight": ((num_e, hidden_dim, inter_dim), torch.float8_e4m3fn),
+            "w2_weight_scale": ((num_e, hidden_dim, inter_dim // 32), torch.uint8),
+        }
+    params = dict(meta_mod.named_parameters())
+    assert set(params) == set(expected)
+    for name, (shape, dtype) in expected.items():
+        assert params[name].device.type == "meta", name
+        assert tuple(params[name].shape) == shape, name
+        assert params[name].dtype == dtype, name
+    for b_name, buf in meta_mod.named_buffers():
+        assert buf.device.type == "meta", b_name
