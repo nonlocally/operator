@@ -491,3 +491,111 @@ def test_source_identity_includes_imported_shared_helpers(tmp_path, monkeypatch)
     before = train.workflow_source_hash()
     helper.write_text("transfer with changed dtype")
     assert train.workflow_source_hash() != before
+
+
+def test_validate_resume_precheck_init_adapter_and_drift_rejection(tmp_path):
+    from nlop.rl_lora.checkpoint import CheckpointError
+
+    init_sha = "d" * 64
+    ds_sha = "e" * 64
+    base_argv = cli(tmp_path) + ["--steps", "4", "--resume", str(tmp_path / "ckpt")]
+    args = train.arguments(base_argv)
+
+    def _preview(
+        *,
+        step: int = 1,
+        init_adapter_sha256: str | None = init_sha,
+        lora_target_preset: str = "init-adapter",
+        rank: int = 4,
+        alpha: int = 8,
+        evaluator_identity: str | None = EVAL_SHA_A,
+        **identity_overrides,
+    ) -> dict:
+        identity = {
+            "schema_version": 1,
+            "workflow": "rl_lora",
+            "model": args.model,
+            "revision": args.revision,
+            "lr": args.lr,
+            "precision": args.precision,
+            "seed": args.seed,
+            "group_size": args.group_size,
+            "max_length": args.max_length,
+            "max_new_tokens": args.max_new_tokens,
+            "max_image_pixels": args.max_image_pixels,
+            "clip_epsilon": args.clip_epsilon,
+            "parity_max_error": args.parity_max_error,
+            "parity_mean_error": args.parity_mean_error,
+            "gradient_checkpointing": args.gradient_checkpointing,
+            "reasoning_effort": args.reasoning_effort,
+            "dataset_sha256": ds_sha,
+            "rank": rank,
+            "alpha": alpha,
+            "lora_target_preset": lora_target_preset,
+            "init_adapter_sha256": init_adapter_sha256,
+            "evaluator_identity": evaluator_identity,
+        }
+        identity.update(identity_overrides)
+        return {"state": {"step": step}, "identity": identity}
+
+    # Accepts valid --init-adapter checkpoint even when CLI omits --lora-rank/--lora-targets
+    assert train.validate_resume_precheck(_preview(), args, dataset_sha256=ds_sha) == init_sha
+
+    # Rejects malformed init_adapter_sha256 / lora_target_preset combinations
+    with pytest.raises(CheckpointError, match="without init_adapter_sha256"):
+        train.validate_resume_precheck(
+            _preview(init_adapter_sha256=None, lora_target_preset="init-adapter"),
+            args,
+            dataset_sha256=ds_sha,
+        )
+    with pytest.raises(CheckpointError, match="invalid init_adapter_sha256"):
+        train.validate_resume_precheck(
+            _preview(init_adapter_sha256="not-a-sha256", lora_target_preset="init-adapter"),
+            args,
+            dataset_sha256=ds_sha,
+        )
+    with pytest.raises(CheckpointError, match="without lora_target_preset"):
+        train.validate_resume_precheck(
+            _preview(init_adapter_sha256=init_sha, lora_target_preset="qwen-qv"),
+            args,
+            dataset_sha256=ds_sha,
+        )
+
+    # Rejects genuine resume drift
+    with pytest.raises(CheckpointError, match="--steps"):
+        train.validate_resume_precheck(_preview(step=5), args, dataset_sha256=ds_sha)
+    with pytest.raises(CheckpointError, match="training objective"):
+        train.validate_resume_precheck(_preview(model="other/model"), args, dataset_sha256=ds_sha)
+    with pytest.raises(CheckpointError, match="training objective"):
+        train.validate_resume_precheck(_preview(revision="f" * 40), args, dataset_sha256=ds_sha)
+    with pytest.raises(CheckpointError, match="training objective"):
+        train.validate_resume_precheck(_preview(lr=1e-4), args, dataset_sha256=ds_sha)
+    with pytest.raises(CheckpointError, match="training objective"):
+        train.validate_resume_precheck(_preview(precision="fp32"), args, dataset_sha256=ds_sha)
+    with pytest.raises(CheckpointError, match="training objective"):
+        train.validate_resume_precheck(_preview(seed=99), args, dataset_sha256=ds_sha)
+    with pytest.raises(CheckpointError, match="training objective"):
+        train.validate_resume_precheck(_preview(), args, dataset_sha256="f" * 64)
+
+    args_bad_eval = train.arguments(base_argv + ["--expected-evaluator-identity", EVAL_SHA_B])
+    with pytest.raises(ValueError, match="evaluator_identity"):
+        train.validate_resume_precheck(_preview(), args_bad_eval, dataset_sha256=ds_sha)
+
+    # Non-init-adapter checkpoint enforces matching rank, alpha, and explicit --lora-targets
+    non_init_preview = _preview(
+        init_adapter_sha256=None, lora_target_preset="qwen-qv", rank=4, alpha=8
+    )
+    matching_args = train.arguments(
+        base_argv + ["--lora-rank", "4", "--lora-alpha", "8", "--lora-targets", "qwen-qv"]
+    )
+    assert (
+        train.validate_resume_precheck(non_init_preview, matching_args, dataset_sha256=ds_sha)
+        is None
+    )
+    with pytest.raises(CheckpointError, match="training objective"):
+        train.validate_resume_precheck(non_init_preview, args, dataset_sha256=ds_sha)
+    bad_targets_args = train.arguments(
+        base_argv + ["--lora-rank", "4", "--lora-alpha", "8", "--lora-targets", "inkling-qv"]
+    )
+    with pytest.raises(CheckpointError, match="training objective"):
+        train.validate_resume_precheck(non_init_preview, bad_targets_args, dataset_sha256=ds_sha)

@@ -616,6 +616,16 @@ def test_f32_bytes_to_bf16_bytes_ieee754_round_to_nearest_even():
     got = list(struct.unpack(f"<{len(in_u32)}H", out_py))
     assert got == expected_bf16
 
+    # Wide (>=32-element) mixed finite + NaN vector exercising AVX2/AVX-512 SIMD lanes
+    wide_in_u32 = (in_u32 * 3) + [0x7FC00001, 0xFFC00001, 0x3F800000, 0xBF800000]
+    wide_expected = (expected_bf16 * 3) + [0x7FC0, 0x7FC0, 0x3F80, 0xBF80]
+    assert len(wide_in_u32) >= 32
+    wide_raw_f32 = struct.pack(f"<{len(wide_in_u32)}I", *wide_in_u32)
+    wide_out_py = glm5_patches.f32_bytes_to_bf16_bytes(wide_raw_f32, use_torch=False)
+    wide_out_torch = glm5_patches.f32_bytes_to_bf16_bytes(wide_raw_f32, use_torch=True)
+    assert wide_out_py == wide_out_torch
+    assert list(struct.unpack(f"<{len(wide_in_u32)}H", wide_out_torch)) == wide_expected
+
 
 def test_cast_safetensors_slice_to_bf16_f64_overflow_ties_subnormals_and_nans():
     f64_u64_cases = [
@@ -655,6 +665,19 @@ def test_cast_safetensors_slice_to_bf16_f64_overflow_ties_subnormals_and_nans():
     assert got[6:10] == [0x3F80, 0x3F82, 0x3F82, 0x3F80]
     assert got[10:17] == [0x0000, 0x0001, 0x0000, 0x0001, 0x0080, 0x7F7F, 0x7F80]
     assert got[17:] == [0x7FC0, 0x7FC0, 0x7FC0, 0x0000, 0x8000]
+
+    # Wide (>=32-element) F64 mixed finite + NaN vector exercising AVX2/AVX-512 SIMD lanes
+    wide_f64 = f64_u64_cases * 2
+    assert len(wide_f64) >= 32
+    wide_raw_f64 = struct.pack(f"<{len(wide_f64)}Q", *wide_f64)
+    wide_f64_py = glm5_patches._cast_safetensors_slice_to_bf16(
+        "F64", wide_raw_f64, [len(wide_f64)], use_torch=False
+    )
+    wide_f64_torch = glm5_patches._cast_safetensors_slice_to_bf16(
+        "F64", wide_raw_f64, [len(wide_f64)], use_torch=True
+    )
+    assert wide_f64_py == wide_f64_torch
+    assert list(struct.unpack(f"<{len(wide_f64)}H", wide_f64_torch)) == got * 2
 
 
 def test_export_and_verify_glm5_vllm_adapter_roundtrip_and_tamper_detection(tmp_path):

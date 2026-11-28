@@ -542,6 +542,9 @@ def f32_bytes_to_bf16_bytes(raw: bytes, *, use_torch: bool = True) -> bytes:
         buf = bytearray(raw)
         t_f32 = torch.frombuffer(buf, dtype=torch.float32)
         t_bf16 = t_f32.to(torch.bfloat16).contiguous()
+        nan_mask = torch.isnan(t_f32)
+        if bool(nan_mask.any()):
+            t_bf16.view(torch.int16)[nan_mask] = 0x7FC0
         try:
             storage_bytes = t_bf16.view(torch.uint8).numpy().tobytes()
         except Exception:  # noqa: BLE001
@@ -586,6 +589,9 @@ def _cast_safetensors_slice_to_bf16(
             buf = bytearray(raw_slice)
             t_f64 = torch.frombuffer(buf, dtype=torch.float64)
             t_bf16 = t_f64.to(torch.bfloat16).contiguous()
+            nan_mask = torch.isnan(t_f64)
+            if bool(nan_mask.any()):
+                t_bf16.view(torch.int16)[nan_mask] = 0x7FC0
             try:
                 storage_bytes = t_bf16.view(torch.uint8).numpy().tobytes()
             except Exception:  # noqa: BLE001

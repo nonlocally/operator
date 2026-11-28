@@ -348,15 +348,27 @@ class SpoolRewardBackend(_IdentityPinMixin):
                 os.fsync(fd)
             finally:
                 os.close(fd)
+            unsupported = {errno.ENOTSUP, errno.EINVAL}
+            if hasattr(errno, "ENOSYS"):
+                unsupported.add(errno.ENOSYS)
             try:
                 rename_exclusive(tmp_path, target)
             except OSError as exc:
-                if exc.errno == errno.ENOTSUP:
-                    if target.exists() or target.is_symlink():
+                if exc.errno in unsupported:
+                    try:
+                        os.link(tmp_path, target, follow_symlinks=False)
+                    except FileExistsError as link_exc:
                         raise RewardRequestError(
                             f"Spool request already exists: {target.name}"
-                        ) from exc
-                    tmp_path.replace(target)
+                        ) from link_exc
+                    except OSError as link_exc:
+                        if link_exc.errno not in {errno.ENOTSUP, errno.EPERM, errno.EACCES}:
+                            raise
+                        if target.exists() or target.is_symlink():
+                            raise RewardRequestError(
+                                f"Spool request already exists: {target.name}"
+                            ) from exc
+                        tmp_path.replace(target)
                 elif exc.errno == errno.EEXIST:
                     raise RewardRequestError(
                         f"Spool request already exists: {target.name}"

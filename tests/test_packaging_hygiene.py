@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import importlib
 import importlib.metadata
 import json
@@ -12,6 +14,7 @@ import sys
 import tomllib
 import types
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -381,13 +384,57 @@ def test_telemetry_atomic_io_and_optional_wandb(tmp_path, monkeypatch):
     dst_dir = tmp_path / "dst_dir"
     src_dir.mkdir()
     (src_dir / "file.txt").write_text("hello", encoding="utf-8")
-    telemetry.rename_exclusive(src_dir, dst_dir)
-    assert (dst_dir / "file.txt").read_text(encoding="utf-8") == "hello"
+    try:
+        telemetry.rename_exclusive(src_dir, dst_dir)
+    except OSError as exc:
+        if exc.errno not in {errno.ENOTSUP, errno.EINVAL}:
+            raise
+        assert src_dir.is_dir()
+        assert (src_dir / "file.txt").read_text(encoding="utf-8") == "hello"
+        assert not dst_dir.exists()
+    else:
+        assert (dst_dir / "file.txt").read_text(encoding="utf-8") == "hello"
 
-    dup_dir = tmp_path / "dup_dir"
-    dup_dir.mkdir()
-    with pytest.raises(OSError):
-        telemetry.rename_exclusive(dup_dir, dst_dir)
+        dup_dir = tmp_path / "dup_dir"
+        dup_dir.mkdir()
+        with pytest.raises(OSError):
+            telemetry.rename_exclusive(dup_dir, dst_dir)
+
+
+def test_rename_exclusive_linux_renameat2_mocked(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    calls: list[tuple[Any, ...]] = []
+    fake_errno = 0
+    fake_rc = 0
+
+    def _fake_renameat2(*args):
+        calls.append(args)
+        return fake_rc
+
+    _fake_renameat2.argtypes = []
+    _fake_renameat2.restype = ctypes.c_int
+
+    class _FakeLib:
+        renameat2 = staticmethod(_fake_renameat2)
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda *_a, **_kw: _FakeLib())
+    monkeypatch.setattr(ctypes, "get_errno", lambda: fake_errno)
+
+    telemetry.rename_exclusive(src, dst)
+    assert calls == [(-100, os.fsencode(src), -100, os.fsencode(dst), 1)]
+
+    fake_rc = -1
+    fake_errno = errno.EEXIST
+    with pytest.raises(OSError) as exc_eexist:
+        telemetry.rename_exclusive(src, dst)
+    assert exc_eexist.value.errno == errno.EEXIST
+
+    fake_errno = errno.EINVAL
+    with pytest.raises(OSError) as exc_einval:
+        telemetry.rename_exclusive(src, dst)
+    assert exc_einval.value.errno == errno.EINVAL
 
 
 def test_data_loaders_curriculum_masking_and_output_dir(tmp_path):

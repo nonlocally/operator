@@ -695,6 +695,83 @@ def _package_versions() -> dict[str, str]:
     return versions
 
 
+def validate_resume_precheck(
+    preview: Mapping[str, Any],
+    args: argparse.Namespace,
+    *,
+    dataset_sha256: str | None = None,
+) -> str | None:
+    """Validate resume state/identity pre-model-load and return verified init_adapter_sha256."""
+    from nlop.rl_lora.checkpoint import CheckpointError
+
+    saved_state = preview["state"]
+    saved_identity = preview["identity"]
+    if int(saved_state["step"]) > int(args.steps):
+        raise CheckpointError("Resume checkpoint exceeds requested total --steps")
+    saved_eval_id = saved_identity.get("evaluator_identity")
+    if (
+        args.expected_evaluator_identity is not None
+        and saved_eval_id is not None
+        and saved_eval_id != args.expected_evaluator_identity
+    ):
+        raise ValueError(
+            "Checkpoint evaluator_identity disagrees with --expected-evaluator-identity"
+        )
+    saved_init_sha = saved_identity.get("init_adapter_sha256")
+    saved_preset = saved_identity.get("lora_target_preset")
+    if saved_init_sha is not None:
+        if not isinstance(saved_init_sha, str) or not is_sha256_hex(saved_init_sha):
+            raise CheckpointError("Checkpoint identity has invalid init_adapter_sha256")
+        if saved_preset != "init-adapter":
+            raise CheckpointError(
+                "Checkpoint identity has init_adapter_sha256 without "
+                "lora_target_preset='init-adapter'"
+            )
+    elif saved_preset == "init-adapter":
+        raise CheckpointError(
+            "Checkpoint identity has lora_target_preset='init-adapter' without init_adapter_sha256"
+        )
+
+    # Fail fast before loading multi-GB base model weights on obvious objective drift.
+    if saved_identity.get("schema_version") != 1 or saved_identity.get("workflow") != "rl_lora":
+        raise CheckpointError("Checkpoint identity does not match rl_lora workflow")
+    for key in (
+        "model",
+        "revision",
+        "lr",
+        "precision",
+        "seed",
+        "group_size",
+        "max_length",
+        "max_new_tokens",
+        "max_image_pixels",
+        "clip_epsilon",
+        "parity_max_error",
+        "parity_mean_error",
+        "gradient_checkpointing",
+        "reasoning_effort",
+    ):
+        if saved_identity.get(key) != getattr(args, key):
+            raise CheckpointError(
+                "Checkpoint identity does not match the requested training objective"
+            )
+    if dataset_sha256 is not None and saved_identity.get("dataset_sha256") != dataset_sha256:
+        raise CheckpointError("Checkpoint identity does not match the requested training objective")
+    if saved_init_sha is None:
+        if (
+            saved_identity.get("rank") != args.lora_rank
+            or saved_identity.get("alpha") != args.lora_alpha
+        ):
+            raise CheckpointError(
+                "Checkpoint identity does not match the requested training objective"
+            )
+        if args.lora_targets != "auto" and saved_preset != args.lora_targets:
+            raise CheckpointError(
+                "Checkpoint identity does not match the requested training objective"
+            )
+    return saved_init_sha
+
+
 def experiment(args: argparse.Namespace) -> dict:
     import torch
     import transformers
@@ -720,6 +797,10 @@ def experiment(args: argparse.Namespace) -> dict:
     elif not torch.cuda.is_available() or torch.cuda.device_count() != 1:
         raise RuntimeError("Exactly one visible, allocated CUDA GPU is required")
     prepare_output(args.output_dir)
+    preview = inspect_checkpoint(args.resume) if args.resume else None
+    resumed_init_adapter_sha256: str | None = (
+        validate_resume_precheck(preview, args) if preview is not None else None
+    )
     random.seed(args.seed)
     torch.manual_seed(args.seed)
     torch.cuda.manual_seed_all(args.seed)
@@ -737,6 +818,8 @@ def experiment(args: argparse.Namespace) -> dict:
     )
     parse_inkling = inkling or is_thinking_enabled(args.reasoning_effort, is_inkling=inkling)
     rows, validation_rows, dataset_hash = load_rows(args.data_dir, vision)
+    if preview is not None:
+        validate_resume_precheck(preview, args, dataset_sha256=dataset_hash)
     prompt_text_by_id = {row["id"]: row["prompt"] for row in rows}
     if vision:
         processor_kwargs: dict[str, Any] = {
@@ -792,12 +875,20 @@ def experiment(args: argparse.Namespace) -> dict:
         **dtype_kwarg,
     )
     init_adapter_sha256: str | None = None
+    adapter_source: Path | None = None
     if args.init_adapter is not None:
         init_weights = args.init_adapter / "adapter_model.safetensors"
         if not init_weights.is_file():
             raise FileNotFoundError(f"Missing init adapter weights: {init_weights}")
         init_adapter_sha256 = hashlib.sha256(init_weights.read_bytes()).hexdigest()
-        model = PeftModel.from_pretrained(base, args.init_adapter, is_trainable=True)
+        adapter_source = args.init_adapter
+    elif resumed_init_adapter_sha256 is not None:
+        assert args.resume is not None
+        init_adapter_sha256 = resumed_init_adapter_sha256
+        adapter_source = args.resume / "adapter"
+
+    if adapter_source is not None:
+        model = PeftModel.from_pretrained(base, adapter_source, is_trainable=True)
         for parameter in model.parameters():
             if parameter.requires_grad and parameter.dtype != base_dtype:
                 parameter.data = parameter.data.to(dtype=base_dtype)
@@ -908,17 +999,8 @@ def experiment(args: argparse.Namespace) -> dict:
             "eos_token_id": eos,
         },
     )
-    preview = inspect_checkpoint(args.resume) if args.resume else None
     if preview:
         saved_eval_id = preview["identity"].get("evaluator_identity")
-        if (
-            args.expected_evaluator_identity is not None
-            and saved_eval_id is not None
-            and saved_eval_id != args.expected_evaluator_identity
-        ):
-            raise ValueError(
-                "Checkpoint evaluator_identity disagrees with --expected-evaluator-identity"
-            )
         if saved_eval_id is not None:
             identity["evaluator_identity"] = saved_eval_id
 

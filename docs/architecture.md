@@ -44,7 +44,7 @@ src/nlop/
 
 - **Distribution & Import Name**: Distribution `nonlocally-operator` (`version = "0.1.0"`, `license = "MIT"`, `requires-python = ">=3.11"`) packages `nlop` from `src/nlop/`. Importing `nlop` never shadows Python's stdlib `import operator`.
 - **Zero Base Runtime Dependencies**: `dependencies = []` in `pyproject.toml`. Optional extras are:
-  - `[train]`: `transformers>=4.57,<6`, `peft>=0.17,<0.20`, `accelerate>=1.10,<2`, `wandb>=0.20,<1`, `Pillow>=10,<13`, `safetensors>=0.5,<1`
+  - `[train]`: `transformers>=4.57,<6`, `peft>=0.17,<0.20`, `accelerate>=1.10,<2`, `wandb>=0.20,<1`, `Pillow>=10,<14`, `safetensors>=0.5,<1`
   - `[dev]`: `pytest>=8,<10`, `ruff>=0.11,<1`, `build>=1.2,<2`
   - `[examples]`: `numpy>=1.26`
 - **PEP-562 Lazy Exports**: `src/nlop/__init__.py` maps 141 lazy exports in `_LAZY_EXPORTS` (`142` total public attributes in `__all__` including `__version__`) and resolves them on first access via `__getattr__` / `importlib.import_module`.

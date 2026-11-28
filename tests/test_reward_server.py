@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import http.client
 import json
 import os
@@ -813,3 +814,63 @@ def test_http11_keepalive_connection_close_and_ipv6_loopback_consistency():
         allow_non_loopback=True,
     )
     assert cfg_public_v6.allow_non_loopback is True
+
+
+def test_spool_backend_handles_einval_via_os_link_and_refuses_overwrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from nlop.rewards import client as reward_client
+
+    spool_dir = tmp_path / "spool_einval"
+    backend = SpoolRewardBackend(spool_dir, timeout_seconds=1.0, poll_interval=0.02)
+
+    # 1) NFS-style EINVAL on rename_exclusive publishes atomically via os.link with zero .tmp files
+    monkeypatch.setattr(
+        reward_client,
+        "rename_exclusive",
+        lambda _src, _dst: (_ for _ in ()).throw(OSError(errno.EINVAL, "Invalid argument")),
+    )
+    target = backend.requests_dir / "req_clean.json"
+    backend._write_request_exclusive(target, b'{"ok": true}\n')
+    assert target.read_bytes() == b'{"ok": true}\n'
+    assert [p.name for p in backend.requests_dir.iterdir()] == ["req_clean.json"]
+
+    # 2) Existing target must raise RewardRequestError and preserve existing contents
+    with pytest.raises(RewardRequestError, match="already exists"):
+        backend._write_request_exclusive(target, b'{"overwrite": true}\n')
+    assert target.read_bytes() == b'{"ok": true}\n'
+    assert [p.name for p in backend.requests_dir.iterdir()] == ["req_clean.json"]
+
+    # 3) Concurrent race where target appears before os.link must also raise RewardRequestError
+    raced_target = backend.requests_dir / "req_raced.json"
+
+    def _race_then_einval(_src: Path, dst: Path) -> None:
+        dst.write_bytes(b'{"winner": "other"}\n')
+        raise OSError(errno.EINVAL, "Invalid argument")
+
+    monkeypatch.setattr(reward_client, "rename_exclusive", _race_then_einval)
+    with pytest.raises(RewardRequestError, match="already exists"):
+        backend._write_request_exclusive(raced_target, b'{"loser": "me"}\n')
+    assert raced_target.read_bytes() == b'{"winner": "other"}\n'
+    assert sorted(p.name for p in backend.requests_dir.iterdir()) == [
+        "req_clean.json",
+        "req_raced.json",
+    ]
+
+    # 4) If os.link itself returns ENOTSUP, fallback checks existence then replaces atomically
+    monkeypatch.setattr(
+        reward_client,
+        "rename_exclusive",
+        lambda _src, _dst: (_ for _ in ()).throw(OSError(errno.EINVAL, "Invalid argument")),
+    )
+    monkeypatch.setattr(
+        reward_client.os,
+        "link",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.ENOTSUP, "Not supported")),
+    )
+    fallback_target = backend.requests_dir / "req_fallback.json"
+    backend._write_request_exclusive(fallback_target, b'{"fallback": true}\n')
+    assert fallback_target.read_bytes() == b'{"fallback": true}\n'
+    with pytest.raises(RewardRequestError, match="already exists"):
+        backend._write_request_exclusive(fallback_target, b'{"overwrite": true}\n')
+    assert fallback_target.read_bytes() == b'{"fallback": true}\n'
