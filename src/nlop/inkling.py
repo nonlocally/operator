@@ -1,0 +1,1188 @@
+"""Model-family helpers, wire protocol constants, and LoRA remappers for Inkling models.
+
+This module uses only the Python standard library at import time so control-plane
+validation, prompt rendering, thinking-trace parsing, and pure-Python safetensors
+adapter remapping work without Torch, Transformers, PEFT, or safetensors installed.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import struct
+import tempfile
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+INKLING_MODEL_TYPE = "inkling2_loop"
+INKLING_MODEL_TYPES = ("inkling2_loop", "inkling2")
+QWEN35_MODEL_TYPES = ("qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text")
+GLM5_MODEL_TYPES = ("glm5_next", "glm5_next_text", "glm5_next_moe")
+ATTN_IMPLEMENTATIONS = ("auto", "sdpa", "eager")
+LORA_TARGET_PRESETS = (
+    "auto",
+    "qwen-qv",
+    "inkling-attn",
+    "inkling-qv",
+    "qwen35-attn-gdn",
+    "qwen35-all-linear",
+    "glm5-attn-kda",
+)
+
+QWEN_QV_SUFFIXES = (".self_attn.q_proj", ".self_attn.v_proj")
+INKLING_ATTENTION_SUFFIXES = (
+    ".self_attn.q_proj.linear",
+    ".self_attn.k_proj.linear",
+    ".self_attn.v_proj.linear",
+    ".self_attn.o_proj.linear",
+    ".self_attn.o_proj.gate_proj",
+)
+INKLING_QV_SUFFIXES = (
+    ".self_attn.q_proj.linear",
+    ".self_attn.v_proj.linear",
+)
+QWEN35_ATTN_GDN_SUFFIXES = (
+    ".self_attn.q_proj",
+    ".self_attn.k_proj",
+    ".self_attn.v_proj",
+    ".self_attn.o_proj",
+    ".linear_attn.in_proj_qkv",
+    ".linear_attn.in_proj_z",
+    ".linear_attn.in_proj_b",
+    ".linear_attn.in_proj_a",
+    ".linear_attn.out_proj",
+)
+QWEN35_ALL_LINEAR_SUFFIXES = (
+    *QWEN35_ATTN_GDN_SUFFIXES,
+    ".mlp.gate_proj",
+    ".mlp.up_proj",
+    ".mlp.down_proj",
+    ".mlp.shared_expert.gate_proj",
+    ".mlp.shared_expert.up_proj",
+    ".mlp.shared_expert.down_proj",
+)
+GLM5_ATTN_KDA_SUFFIXES = (
+    ".self_attn.q_proj",
+    ".self_attn.k_proj",
+    ".self_attn.v_proj",
+    ".self_attn.b_proj",
+    ".self_attn.f_a_proj",
+    ".self_attn.f_b_proj",
+    ".self_attn.g_a_proj",
+    ".self_attn.g_b_proj",
+    ".self_attn.o_proj",
+    ".self_attn.q_a_proj",
+    ".self_attn.q_b_proj",
+    ".self_attn.kv_a_proj_with_mqa",
+    ".self_attn.kv_b_proj",
+)
+LORA_PRESET_SUFFIXES: dict[str, tuple[str, ...]] = {
+    "qwen-qv": QWEN_QV_SUFFIXES,
+    "inkling-attn": INKLING_ATTENTION_SUFFIXES,
+    "inkling-qv": INKLING_QV_SUFFIXES,
+    "qwen35-attn-gdn": QWEN35_ATTN_GDN_SUFFIXES,
+    "qwen35-all-linear": QWEN35_ALL_LINEAR_SUFFIXES,
+    "glm5-attn-kda": GLM5_ATTN_KDA_SUFFIXES,
+}
+
+INKLING_EOS_TOKEN_ID = 200006
+INKLING_PAD_TOKEN_ID = 199999
+INKLING_IMAGE_MARKER_ID = 200005
+INKLING_IMAGE_PAD_ID = 200054
+INKLING_PATCH_SIZE = 40
+
+INKLING_SYSTEM_MARKER = "<|message_system|>"
+INKLING_USER_MARKER = "<|message_user|>"
+INKLING_MODEL_MARKER = "<|message_model|>"
+INKLING_TOOL_MARKER = "<|message_tool|>"
+INKLING_IMAGE_MARKER = "<|content_image|>"
+INKLING_IMAGE_PAD_TOKEN = "<|unused_200054|>"
+INKLING_THINKING_MARKER = "<|content_thinking|>"
+INKLING_TEXT_MARKER = "<|content_text|>"
+INKLING_INVOKE_TOOL_JSON_MARKER = "<|content_invoke_tool_json|>"
+INKLING_INVOKE_TOOL_TEXT_MARKER = "<|content_invoke_tool_text|>"
+INKLING_TOOL_ERROR_MARKER = "<|content_tool_error|>"
+INKLING_END_MESSAGE_TOKEN = "<|end_message|>"
+INKLING_END_SAMPLING_TOKEN = "<|content_model_end_sampling|>"
+INKLING_END_OF_TEXT_TOKEN = "<|endoftext|>"
+INKLING_DIRECT_GENERATION_PREFIX = f"{INKLING_MODEL_MARKER}{INKLING_TEXT_MARKER}"
+
+INKLING_MIN_DYNAMIC_IMAGE_PADS = 4
+INKLING_MAX_DYNAMIC_IMAGE_PADS = 1296
+INKLING_MIN_VISION_VISUAL_TOKENS = 1296
+INKLING_MIN_VISION_MAX_LENGTH = 4096
+
+TRUNCATED_HISTORY_PLACEHOLDER = (
+    "(previous attempt was truncated or did not produce a complete response)"
+)
+
+INKLING_REASONING_EFFORT_MAP: dict[str, float] = {
+    "none": 0.0,
+    "minimal": 0.1,
+    "low": 0.2,
+    "medium": 0.7,
+    "high": 0.9,
+    "xhigh": 0.99,
+    "max": 0.99,
+}
+INKLING_MAX_REASONING_EFFORT = 0.99
+_INKLING_EFFORT_PREFIX = "Thinking effort level:"
+
+INKLING_HF_TO_VLLM_PROJECTION_MAP: dict[str, tuple[str, str]] = {
+    ".self_attn.q_proj.linear.": (".attn.wq_du.", "wq_du"),
+    ".self_attn.k_proj.linear.": (".attn.wk_dv.", "wk_dv"),
+    ".self_attn.v_proj.linear.": (".attn.wv_dv.", "wv_dv"),
+    ".self_attn.o_proj.linear.": (".attn.wo_ud.", "wo_ud"),
+    ".self_attn.o_proj.gate_proj.": (".attn.gate_attn.", "gate_attn"),
+}
+
+INKLING_HF_SUFFIX_TO_VLLM_TARGET: dict[str, str] = {
+    ".self_attn.q_proj.linear": "wq_du",
+    ".self_attn.k_proj.linear": "wk_dv",
+    ".self_attn.v_proj.linear": "wv_dv",
+    ".self_attn.o_proj.linear": "wo_ud",
+    ".self_attn.o_proj.gate_proj": "gate_attn",
+}
+
+# PEFT >=0.19 minimizes adapter_config.json target_modules to shortest unique suffixes
+# on save_pretrained() (e.g. ["k_proj.linear", "gate_proj", "q_proj.linear", ...]).
+# Match these ONLY by exact equality so non-attention paths (e.g. "mlp.gate_proj")
+# and vision paths fail closed.
+INKLING_PEFT_MINIMIZED_TARGET_TO_VLLM_TARGET: dict[str, str] = {
+    "q_proj.linear": "wq_du",
+    "k_proj.linear": "wk_dv",
+    "v_proj.linear": "wv_dv",
+    "o_proj.linear": "wo_ud",
+    "o_proj.gate_proj": "gate_attn",
+    "gate_proj": "gate_attn",
+}
+
+VLLM_INKLING_TARGET_ORDER = ("wq_du", "wk_dv", "wv_dv", "wo_ud", "gate_attn")
+_VLLM_INKLING_TARGET_SET = set(VLLM_INKLING_TARGET_ORDER)
+
+_SYSTEM_TURN_MARKERS = (
+    "<|im_start|>system",
+    "<|message_system|>",
+    "<|start_header_id|>system<|end_header_id|>",
+    "[SYSTEM_PROMPT]",
+)
+_USER_TURN_MARKERS = (
+    "<|im_start|>user",
+    "<|message_user|>",
+    "<|start_header_id|>user<|end_header_id|>",
+    "[INST]",
+)
+
+_REMAP_MANIFEST_SCHEMA = 1
+_REMAP_FORMAT = "vllm-inkling2-loop-lora-v1"
+
+_ANY_CODE_FENCE_RE = re.compile(r"```(?:[^\n`]+)?\s*\n(.*?)```", re.DOTALL)
+_SPECIAL_TOKEN_RE = re.compile(r"<\|[^|]+\|>")
+_TOKEN_BLOCK_RE = re.compile(
+    r"(<\|message_model\|>|<\|content_thinking\|>|<\|content_text\|>|"
+    r"<\|content_invoke_tool_json\|>|<\|content_invoke_tool_text\|>|"
+    r"<\|content_tool_error\|>|<\|end_message\|>|<\|content_model_end_sampling\|>)"
+)
+
+
+def _config_attr(config: Any, name: str, default: Any = None) -> Any:
+    if config is None:
+        return default
+    if isinstance(config, Mapping):
+        return config.get(name, default)
+    return getattr(config, name, default)
+
+
+def _config_model_types(config: Any) -> tuple[str | None, str | None]:
+    top = _config_attr(config, "model_type")
+    text_config = _config_attr(config, "text_config")
+    text = _config_attr(text_config, "model_type") if text_config is not None else None
+    return (
+        str(top) if isinstance(top, str) else None,
+        str(text) if isinstance(text, str) else None,
+    )
+
+
+def is_inkling_model(config: Any) -> bool:
+    """Return True when a model or text config belongs to an Inkling2 family."""
+    top, text = _config_model_types(config)
+    return top in INKLING_MODEL_TYPES or text in INKLING_MODEL_TYPES
+
+
+def is_qwen35_model(config: Any) -> bool:
+    """Return True when a model or text config belongs to Qwen3.5/3.6/3.8 (dense or MoE)."""
+    top, text = _config_model_types(config)
+    return top in QWEN35_MODEL_TYPES or text in QWEN35_MODEL_TYPES
+
+
+def is_glm5_model(config: Any) -> bool:
+    """Return True when a model or text config belongs to the GLM-5 Next family."""
+    top, text = _config_model_types(config)
+    return top in GLM5_MODEL_TYPES or text in GLM5_MODEL_TYPES
+
+
+def resolve_attn_implementation(requested: str, config: Any) -> str:
+    """Resolve ``auto|sdpa|eager`` to the concrete attention backend for a model config."""
+    if requested not in ATTN_IMPLEMENTATIONS:
+        raise ValueError(
+            f"Unsupported attn_implementation {requested!r}; expected one of {ATTN_IMPLEMENTATIONS}"
+        )
+    if requested != "auto":
+        return requested
+    if is_inkling_model(config):
+        return "eager"
+    if _config_attr(config, "_supports_sdpa", True) is False:
+        return "eager"
+    text_config = _config_attr(config, "text_config")
+    if text_config is not None and _config_attr(text_config, "_supports_sdpa", True) is False:
+        return "eager"
+    return "sdpa"
+
+
+def _default_linear_predicate() -> Callable[[Any], bool]:
+    import torch
+
+    return lambda module: isinstance(module, torch.nn.Linear)
+
+
+def _match_language_linear_modules(
+    model: Any,
+    suffixes: tuple[str, ...],
+    linear_predicate: Callable[[Any], bool],
+) -> list[str]:
+    return [
+        name
+        for name, module in model.named_modules()
+        if linear_predicate(module)
+        and name.endswith(suffixes)
+        and "visual" not in name.lower()
+        and "vision" not in name.lower()
+    ]
+
+
+def select_lora_target_modules(
+    model: Any,
+    *,
+    preset: str = "auto",
+    config: Any | None = None,
+    linear_predicate: Callable[[Any], bool] | None = None,
+) -> tuple[list[str], str]:
+    """Select explicit language-attention linear modules while excluding vision towers."""
+    if preset not in LORA_TARGET_PRESETS:
+        raise ValueError(
+            f"Unsupported lora_targets preset {preset!r}; expected one of {LORA_TARGET_PRESETS}"
+        )
+    predicate = linear_predicate if linear_predicate is not None else _default_linear_predicate()
+    cfg = config if config is not None else getattr(model, "config", None)
+
+    if preset == "auto":
+        if is_inkling_model(cfg):
+            resolved = "inkling-attn"
+        elif is_qwen35_model(cfg):
+            resolved = "qwen35-attn-gdn"
+        elif is_glm5_model(cfg):
+            resolved = "glm5-attn-kda"
+        else:
+            resolved = "qwen-qv"
+    else:
+        resolved = preset
+    suffixes = LORA_PRESET_SUFFIXES[resolved]
+
+    matches = _match_language_linear_modules(model, suffixes, predicate)
+    if not matches and preset == "auto" and cfg is None:
+        inkling_matches = _match_language_linear_modules(
+            model, INKLING_ATTENTION_SUFFIXES, predicate
+        )
+        if inkling_matches:
+            return inkling_matches, "inkling-attn"
+    if not matches:
+        raise ValueError(
+            f"No supported language-attention LoRA modules found for preset {resolved!r}"
+        )
+    return matches, resolved
+
+
+def normalize_reasoning_effort(value: str | float | int | None) -> str | float | None:
+    """Validate optional reasoning_effort for Inkling's HF ``chat_template.jinja``."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("reasoning_effort cannot be a boolean")
+    if isinstance(value, (int, float)):
+        numeric = float(value)
+        if not math.isfinite(numeric) or not 0.0 <= numeric <= INKLING_MAX_REASONING_EFFORT:
+            raise ValueError(
+                f"Invalid reasoning_effort {value!r}; numeric effort must be finite and in "
+                f"[0.0, {INKLING_MAX_REASONING_EFFORT}]"
+            )
+        return numeric
+    if not isinstance(value, str):
+        raise ValueError(
+            "reasoning_effort must be a named preset or finite number in "
+            f"[0.0, {INKLING_MAX_REASONING_EFFORT}]"
+        )
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError("reasoning_effort cannot be empty; omit it or pass a preset / number")
+    lower = stripped.lower()
+    if lower in INKLING_REASONING_EFFORT_MAP:
+        return lower
+    try:
+        numeric = float(stripped)
+    except ValueError as exc:
+        presets = "|".join(INKLING_REASONING_EFFORT_MAP)
+        raise ValueError(
+            f"Invalid reasoning_effort {value!r}; expected one of ({presets}) or a finite "
+            f"number in [0.0, {INKLING_MAX_REASONING_EFFORT}]"
+        ) from exc
+    if not math.isfinite(numeric) or not 0.0 <= numeric <= INKLING_MAX_REASONING_EFFORT:
+        raise ValueError(
+            f"Invalid reasoning_effort {value!r}; numeric effort must be finite and in "
+            f"[0.0, {INKLING_MAX_REASONING_EFFORT}]"
+        )
+    return numeric
+
+
+def normalize_inkling_wire_effort(effort: str | float | int | None) -> str:
+    """Normalize Inkling reasoning effort into the wire string used in raw system prompts."""
+    if effort is None:
+        return "0.9"
+    if isinstance(effort, bool):
+        raise ValueError("reasoning_effort must be a string or float in [0.0, 0.99], not bool")
+    if isinstance(effort, str):
+        key = effort.strip().lower()
+        if key in INKLING_REASONING_EFFORT_MAP:
+            num = INKLING_REASONING_EFFORT_MAP[key]
+        else:
+            try:
+                num = float(effort.strip())
+            except ValueError as exc:
+                raise ValueError(f"Unknown Inkling reasoning_effort: {effort!r}") from exc
+    elif isinstance(effort, (int, float)):
+        num = float(effort)
+    else:
+        raise ValueError(f"Unsupported reasoning_effort type: {type(effort).__name__}")
+    if not math.isfinite(num) or not 0.0 <= num <= INKLING_MAX_REASONING_EFFORT:
+        raise ValueError(
+            f"reasoning_effort must be finite and in [0.0, {INKLING_MAX_REASONING_EFFORT}], "
+            f"got {num!r}"
+        )
+    if num == 0.0:
+        return "0"
+    return f"{num:g}"
+
+
+def is_thinking_enabled(
+    reasoning_effort: str | float | int | None, *, is_inkling: bool = False
+) -> bool:
+    """Return True when thinking is active."""
+    normalized = normalize_reasoning_effort(reasoning_effort)
+    if normalized is None:
+        return bool(is_inkling)
+    if isinstance(normalized, str):
+        return INKLING_REASONING_EFFORT_MAP[normalized] > 0.0
+    return normalized > 0.0
+
+
+def detect_template_system_turn(rendered_prompt: str) -> bool:
+    """Detect template-injected system turns across Qwen, Inkling, and Llama/Mistral."""
+    user_positions = [
+        rendered_prompt.find(marker) for marker in _USER_TURN_MARKERS if marker in rendered_prompt
+    ]
+    prefix = rendered_prompt[: min(user_positions)] if user_positions else rendered_prompt
+    return any(marker in prefix for marker in _SYSTEM_TURN_MARKERS)
+
+
+def _rendered_prompt_disables_thinking(rendered_prompt: str) -> bool | None:
+    user_positions = [
+        rendered_prompt.find(marker) for marker in _USER_TURN_MARKERS if marker in rendered_prompt
+    ]
+    prefix = rendered_prompt[: min(user_positions)] if user_positions else rendered_prompt
+    if _INKLING_EFFORT_PREFIX not in prefix:
+        return None
+    tail = prefix.split(_INKLING_EFFORT_PREFIX, 1)[1]
+    raw_level = tail.split(INKLING_END_MESSAGE_TOKEN, 1)[0].strip().lower()
+    if raw_level in INKLING_REASONING_EFFORT_MAP:
+        return INKLING_REASONING_EFFORT_MAP[raw_level] == 0.0
+    try:
+        numeric = float(raw_level)
+    except ValueError:
+        return None
+    return math.isfinite(numeric) and numeric == 0.0
+
+
+def _needs_inkling_direct_prefill(
+    rendered_prompt: str,
+    *,
+    is_inkling: bool,
+    reasoning_effort: str | float | None,
+    raw_completion: bool,
+) -> bool:
+    if raw_completion:
+        return False
+    inkling_formatted = is_inkling or (
+        INKLING_USER_MARKER in rendered_prompt and INKLING_END_MESSAGE_TOKEN in rendered_prompt
+    )
+    if not inkling_formatted:
+        return False
+    tail = rendered_prompt.rsplit(INKLING_END_MESSAGE_TOKEN, 1)[-1]
+    if INKLING_MODEL_MARKER in tail or INKLING_TEXT_MARKER in tail:
+        return False
+    prompt_disables = _rendered_prompt_disables_thinking(rendered_prompt)
+    if prompt_disables is not None:
+        return prompt_disables
+    return reasoning_effort is not None and not is_thinking_enabled(
+        reasoning_effort, is_inkling=True
+    )
+
+
+def render_chat_prompt(
+    processor: Any,
+    prompt_messages: list[dict[str, Any]],
+    *,
+    is_inkling: bool = False,
+    reasoning_effort: str | float | int | None = None,
+    raw_completion: bool = False,
+) -> str:
+    """Render a generation prompt, accounting for Inkling's lack of add_generation_prompt."""
+    effort = normalize_reasoning_effort(reasoning_effort)
+    template_kwargs: dict[str, Any] = {"tokenize": False, "add_generation_prompt": True}
+    if effort is not None:
+        template_kwargs["reasoning_effort"] = effort
+    rendered = processor.apply_chat_template(prompt_messages, **template_kwargs)
+    if _needs_inkling_direct_prefill(
+        rendered, is_inkling=is_inkling, reasoning_effort=effort, raw_completion=raw_completion
+    ):
+        rendered = rendered + INKLING_DIRECT_GENERATION_PREFIX
+    return rendered
+
+
+def render_sft_pair(
+    processor: Any,
+    prompt_messages: list[dict[str, Any]],
+    target_text: str,
+    *,
+    is_inkling: bool = False,
+    reasoning_effort: str | float | int | None = None,
+    raw_completion: bool = False,
+) -> tuple[str, str]:
+    """Render ``(prompt_text, full_text)`` for standard chat SFT or raw thinking-trace SFT."""
+    effort = normalize_reasoning_effort(reasoning_effort)
+    prompt_text = render_chat_prompt(
+        processor,
+        prompt_messages,
+        is_inkling=is_inkling,
+        reasoning_effort=effort,
+        raw_completion=raw_completion,
+    )
+    if raw_completion:
+        completion = target_text
+        inkling_formatted = is_inkling or (
+            INKLING_USER_MARKER in prompt_text and INKLING_END_MESSAGE_TOKEN in prompt_text
+        )
+        if inkling_formatted and not completion.endswith(INKLING_END_SAMPLING_TOKEN):
+            completion = completion + INKLING_END_SAMPLING_TOKEN
+        return prompt_text, prompt_text + completion
+
+    full_messages = [*prompt_messages, {"role": "assistant", "content": target_text}]
+    template_kwargs: dict[str, Any] = {"tokenize": False, "add_generation_prompt": False}
+    if effort is not None:
+        template_kwargs["reasoning_effort"] = effort
+    full_text = processor.apply_chat_template(full_messages, **template_kwargs)
+    return prompt_text, full_text
+
+
+def expected_image_token_count(
+    width: int, height: int, *, patch_size: int = INKLING_PATCH_SIZE
+) -> int:
+    """Number of ``<|unused_200054|>`` tokens emitted by Inkling image processing."""
+    if width <= 0 or height <= 0 or patch_size <= 0:
+        raise ValueError("image dimensions and patch_size must be positive")
+    return math.ceil(height / patch_size) * math.ceil(width / patch_size)
+
+
+def history_clean_text(
+    turn: Mapping[str, Any], *, placeholder: str = TRUNCATED_HISTORY_PLACEHOLDER
+) -> str:
+    """Extract clean assistant completion text from a multi-turn history entry."""
+    if (
+        turn.get("truncated")
+        or turn.get("truncated_in_thinking")
+        or turn.get("finish_reason") == "length"
+    ):
+        return placeholder
+    if turn.get("has_thinking") and not turn.get("has_content_text"):
+        return placeholder
+    text = str(turn.get("final_text") or turn.get("completion") or turn.get("code") or "").strip()
+    return text if text else placeholder
+
+
+def build_inkling_vllm_prompt(
+    user_prompt: str,
+    *,
+    reasoning_effort: str | float | int | None = "0.2",
+    include_image: bool = True,
+    prefill_direct_text: bool = False,
+) -> str:
+    """Build a raw vLLM prompt string without a seed ``<|unused_200054|>`` placeholder."""
+    effort_str = normalize_inkling_wire_effort(reasoning_effort)
+    parts = [
+        f"{INKLING_SYSTEM_MARKER}{INKLING_TEXT_MARKER}Thinking effort level: {effort_str}"
+        f"{INKLING_END_MESSAGE_TOKEN}"
+    ]
+    if include_image:
+        parts.append(f"{INKLING_USER_MARKER}{INKLING_IMAGE_MARKER}{INKLING_END_MESSAGE_TOKEN}")
+    parts.append(
+        f"{INKLING_USER_MARKER}{INKLING_TEXT_MARKER}{user_prompt}{INKLING_END_MESSAGE_TOKEN}"
+    )
+    if prefill_direct_text:
+        parts.append(f"{INKLING_MODEL_MARKER}{INKLING_TEXT_MARKER}")
+    return "".join(parts)
+
+
+def build_inkling_hf_prompt(
+    user_prompt: str,
+    *,
+    reasoning_effort: str | float | int | None = "0.2",
+    include_image: bool = True,
+    prefill_direct_text: bool = False,
+) -> str:
+    """Build the HF ``Inkling2Processor`` prompt string matching ``chat_template.jinja``."""
+    effort_str = normalize_inkling_wire_effort(reasoning_effort)
+    parts = [
+        f"{INKLING_SYSTEM_MARKER}{INKLING_TEXT_MARKER}Thinking effort level: {effort_str}"
+        f"{INKLING_END_MESSAGE_TOKEN}"
+    ]
+    if include_image:
+        parts.append(
+            f"{INKLING_USER_MARKER}{INKLING_IMAGE_MARKER}{INKLING_IMAGE_PAD_TOKEN}"
+            f"{INKLING_END_MESSAGE_TOKEN}"
+        )
+    parts.append(
+        f"{INKLING_USER_MARKER}{INKLING_TEXT_MARKER}{user_prompt}{INKLING_END_MESSAGE_TOKEN}"
+    )
+    if prefill_direct_text:
+        parts.append(f"{INKLING_MODEL_MARKER}{INKLING_TEXT_MARKER}")
+    return "".join(parts)
+
+
+def build_inkling_multiturn_vllm_prompt(
+    initial_prompt: str,
+    history: Sequence[Mapping[str, Any]] = (),
+    *,
+    reasoning_effort: str | float | int | None = "0.2",
+    include_initial_image: bool = True,
+) -> tuple[str, list[str]]:
+    """Build a dynamic visual-pad multi-turn vLLM prompt and extra image paths."""
+    parts = [
+        build_inkling_vllm_prompt(
+            initial_prompt,
+            reasoning_effort=reasoning_effort,
+            include_image=include_initial_image,
+            prefill_direct_text=False,
+        )
+    ]
+    extra_images: list[str] = []
+    for turn in history:
+        reply = history_clean_text(turn)
+        parts.append(
+            f"{INKLING_MODEL_MARKER}{INKLING_TEXT_MARKER}{reply}"
+            f"{INKLING_END_MESSAGE_TOKEN}{INKLING_END_SAMPLING_TOKEN}"
+        )
+        fb_img = turn.get("feedback_image")
+        if fb_img:
+            parts.append(f"{INKLING_USER_MARKER}{INKLING_IMAGE_MARKER}{INKLING_END_MESSAGE_TOKEN}")
+            extra_images.append(str(fb_img))
+        fb_text = str(turn["feedback_text"])
+        parts.append(
+            f"{INKLING_USER_MARKER}{INKLING_TEXT_MARKER}{fb_text}{INKLING_END_MESSAGE_TOKEN}"
+        )
+
+    rendered = "".join(parts)
+    if INKLING_IMAGE_PAD_TOKEN in rendered:
+        raise ValueError(
+            "Internal invariant violated: vLLM multi-turn prompt must never contain "
+            f"{INKLING_IMAGE_PAD_TOKEN!r}"
+        )
+    return rendered, extra_images
+
+
+def build_inkling_multiturn_hf_prompt(
+    initial_prompt: str,
+    history: Sequence[Mapping[str, Any]] = (),
+    *,
+    reasoning_effort: str | float | int | None = "0.2",
+    include_initial_image: bool = True,
+) -> tuple[str, list[str]]:
+    """Build the matching HF ``Inkling2Processor`` multi-turn prompt string."""
+    parts = [
+        build_inkling_hf_prompt(
+            initial_prompt,
+            reasoning_effort=reasoning_effort,
+            include_image=include_initial_image,
+            prefill_direct_text=False,
+        )
+    ]
+    extra_images: list[str] = []
+    for turn in history:
+        reply = history_clean_text(turn)
+        parts.append(
+            f"{INKLING_MODEL_MARKER}{INKLING_TEXT_MARKER}{reply}"
+            f"{INKLING_END_MESSAGE_TOKEN}{INKLING_END_SAMPLING_TOKEN}"
+        )
+        fb_img = turn.get("feedback_image")
+        if fb_img:
+            parts.append(
+                f"{INKLING_USER_MARKER}{INKLING_IMAGE_MARKER}{INKLING_IMAGE_PAD_TOKEN}"
+                f"{INKLING_END_MESSAGE_TOKEN}"
+            )
+            extra_images.append(str(fb_img))
+        fb_text = str(turn["feedback_text"])
+        parts.append(
+            f"{INKLING_USER_MARKER}{INKLING_TEXT_MARKER}{fb_text}{INKLING_END_MESSAGE_TOKEN}"
+        )
+    return "".join(parts), extra_images
+
+
+@dataclass(frozen=True)
+class ParsedThinkingTrace:
+    """Structured parse of a model completion containing optional thinking blocks."""
+
+    raw_text: str
+    thinking_blocks: tuple[str, ...]
+    text_blocks: tuple[str, ...]
+    thinking_text: str
+    final_text: str
+    code: str = ""
+    has_thinking: bool = False
+    has_content_text: bool = False
+    ended_cleanly: bool = False
+    truncated_in_thinking: bool = False
+
+
+def extract_code_block(text: str, *, languages: Sequence[str] | None = None) -> str:
+    """Extract the last fenced code block (optionally matching ``languages``), else raw text."""
+    if languages is None:
+        matches = _ANY_CODE_FENCE_RE.findall(text)
+    elif languages:
+        escaped = "|".join(re.escape(lang) for lang in languages)
+        pattern = re.compile(rf"```(?:{escaped})?\s*\n(.*?)```", re.DOTALL)
+        matches = pattern.findall(text)
+    else:
+        pattern = re.compile(r"```\s*\n(.*?)```", re.DOTALL)
+        matches = pattern.findall(text)
+    if matches:
+        return matches[-1].strip()
+    return text.strip()
+
+
+def extract_python_code(text: str) -> str:
+    """Extract Python code from a model text block (fenced or raw)."""
+    return extract_code_block(text, languages=("python", "py"))
+
+
+def parse_inkling_thinking_trace(
+    raw_text: str,
+    *,
+    prefilled_text: bool = False,
+    finish_reason: str | None = None,
+) -> ParsedThinkingTrace:
+    """Parse Inkling typed content blocks deterministically."""
+    state = "text" if prefilled_text else "idle"
+    buf: list[str] = []
+    thinking_blocks: list[str] = []
+    text_blocks: list[str] = []
+    saw_end_sampling = False
+    saw_thinking_marker = False
+    saw_text_marker = prefilled_text
+
+    def flush() -> None:
+        nonlocal buf
+        chunk = "".join(buf)
+        buf = []
+        if state == "thinking":
+            thinking_blocks.append(chunk.strip())
+        elif state == "text":
+            text_blocks.append(chunk.strip())
+
+    for part in _TOKEN_BLOCK_RE.split(raw_text):
+        if not part:
+            continue
+        if part == INKLING_MODEL_MARKER:
+            flush()
+            state = "header"
+        elif part == INKLING_THINKING_MARKER:
+            flush()
+            state = "thinking"
+            saw_thinking_marker = True
+        elif part == INKLING_TEXT_MARKER:
+            flush()
+            state = "text"
+            saw_text_marker = True
+        elif part in (
+            INKLING_INVOKE_TOOL_JSON_MARKER,
+            INKLING_INVOKE_TOOL_TEXT_MARKER,
+            INKLING_TOOL_ERROR_MARKER,
+        ):
+            flush()
+            state = "other"
+        elif part == INKLING_END_MESSAGE_TOKEN:
+            flush()
+            state = "idle"
+        elif part == INKLING_END_SAMPLING_TOKEN:
+            flush()
+            state = "done"
+            saw_end_sampling = True
+            break
+        else:
+            if state in ("thinking", "text"):
+                buf.append(part)
+            elif state == "idle" and not saw_thinking_marker and not saw_text_marker:
+                buf.append(part)
+
+    if buf:
+        if state == "thinking":
+            thinking_blocks.append("".join(buf).strip())
+        elif state == "text":
+            text_blocks.append("".join(buf).strip())
+        elif state == "idle":
+            cleaned = _SPECIAL_TOKEN_RE.sub("", "".join(buf)).strip()
+            if cleaned:
+                text_blocks.append(cleaned)
+
+    final_text = text_blocks[-1] if text_blocks else ""
+    thinking_text = "\n\n".join(b for b in thinking_blocks if b)
+    code = extract_code_block(final_text, languages=("python", "py")) if final_text else ""
+    truncated_in_thinking = saw_thinking_marker and not saw_text_marker
+    ended_cleanly = (
+        finish_reason != "length"
+        and (saw_end_sampling or finish_reason == "stop")
+        and not truncated_in_thinking
+        and bool(final_text)
+    )
+    return ParsedThinkingTrace(
+        raw_text=raw_text,
+        thinking_blocks=tuple(thinking_blocks),
+        text_blocks=tuple(text_blocks),
+        thinking_text=thinking_text,
+        final_text=final_text,
+        code=code,
+        has_thinking=saw_thinking_marker,
+        has_content_text=saw_text_marker,
+        ended_cleanly=ended_cleanly,
+        truncated_in_thinking=truncated_in_thinking,
+    )
+
+
+def extract_inkling_response(raw_text: str) -> dict[str, Any]:
+    """Parse direct or thinking-mode Inkling completions without losing thinking boundaries."""
+    if INKLING_TEXT_MARKER in raw_text:
+        before, after = raw_text.rsplit(INKLING_TEXT_MARKER, 1)
+        answer = after.split(INKLING_END_MESSAGE_TOKEN, 1)[0]
+        answer = answer.split(INKLING_END_SAMPLING_TOKEN, 1)[0].strip()
+        thinking: str | None = None
+        if INKLING_THINKING_MARKER in before:
+            thought = before.split(INKLING_THINKING_MARKER, 1)[1]
+            thought = thought.split(INKLING_END_MESSAGE_TOKEN, 1)[0]
+            thought = thought.split(INKLING_END_SAMPLING_TOKEN, 1)[0].strip()
+            thinking = thought
+        return {"text": answer, "thinking": thinking, "truncated_in_thinking": False}
+
+    if INKLING_THINKING_MARKER in raw_text:
+        thought = raw_text.split(INKLING_THINKING_MARKER, 1)[1]
+        thought = thought.split(INKLING_END_MESSAGE_TOKEN, 1)[0]
+        thought = thought.split(INKLING_END_SAMPLING_TOKEN, 1)[0].strip()
+        return {"text": "", "thinking": thought, "truncated_in_thinking": True}
+
+    answer = raw_text.split(INKLING_END_MESSAGE_TOKEN, 1)[0]
+    answer = answer.split(INKLING_END_SAMPLING_TOKEN, 1)[0].strip()
+    return {"text": answer, "thinking": None, "truncated_in_thinking": False}
+
+
+def validate_inkling_vision_budget(config: Any, *, vision: bool, max_length: int) -> dict[str, Any]:
+    """Validate sequence budget for Inkling vision runs where min_pixels/max_pixels are ignored."""
+    if not (vision and is_inkling_model(config)):
+        return {"image_pixel_budget_ignored": False}
+    if max_length <= INKLING_MIN_VISION_MAX_LENGTH:
+        raise ValueError(
+            "Inkling-2-Mini vision processing ignores min_pixels/max_pixels and produces "
+            f"{INKLING_MIN_VISION_VISUAL_TOKENS}+ visual tokens per image; "
+            f"--max-length={max_length} must be > {INKLING_MIN_VISION_MAX_LENGTH} "
+            "(recommended >= 8192 for direct mode, >= 10240 for thinking traces)"
+        )
+    return {
+        "image_pixel_budget_ignored": True,
+        "min_expected_visual_tokens": INKLING_MIN_VISION_VISUAL_TOKENS,
+    }
+
+
+def remap_inkling_lora_key(key: str) -> str:
+    """Remap one HF PEFT Inkling LoRA tensor key to vLLM's Inkling2Loop naming."""
+    if not isinstance(key, str) or not key:
+        raise ValueError("LoRA tensor key must be a nonempty string")
+    lower = key.lower()
+    if "visual" in lower or "vision" in lower:
+        raise ValueError(f"Vision LoRA key is not permitted in language adapter remap: {key!r}")
+    if ".model.language_model." not in key:
+        raise ValueError(f"Expected HF Inkling language_model prefix in LoRA key: {key!r}")
+
+    matched_pattern: str | None = None
+    matched_replacement: str | None = None
+    for hf_pattern, (vllm_pattern, _target_name) in INKLING_HF_TO_VLLM_PROJECTION_MAP.items():
+        if hf_pattern in key:
+            if matched_pattern is not None:
+                raise ValueError(f"Ambiguous Inkling projection pattern in LoRA key: {key!r}")
+            matched_pattern = hf_pattern
+            matched_replacement = vllm_pattern
+    if matched_pattern is None or matched_replacement is None:
+        raise ValueError(
+            f"Unsupported Inkling HF LoRA projection key (expected one of q/k/v/o/gate): {key!r}"
+        )
+    return key.replace(".model.language_model.", ".model.llm.").replace(
+        matched_pattern, matched_replacement
+    )
+
+
+def _vllm_target_from_vllm_key(key: str) -> str:
+    for target in VLLM_INKLING_TARGET_ORDER:
+        if f".attn.{target}." in key:
+            return target
+    raise ValueError(f"Unrecognized vLLM Inkling LoRA key: {key!r}")
+
+
+def remap_inkling_target_modules(target_modules: Sequence[str] | str) -> list[str]:
+    """Map HF Inkling target_modules list/string to deduplicated ordered vLLM target names."""
+    if isinstance(target_modules, str):
+        items = [target_modules]
+    elif isinstance(target_modules, Sequence):
+        items = list(target_modules)
+    else:
+        raise ValueError("adapter_config.json target_modules must be a sequence or string")
+    if not items:
+        raise ValueError("adapter_config.json target_modules cannot be empty")
+    found: set[str] = set()
+    for item in items:
+        if not isinstance(item, str) or not item:
+            raise ValueError(f"Invalid target_modules entry: {item!r}")
+        lower = item.lower()
+        if "visual" in lower or "vision" in lower:
+            raise ValueError(f"Vision target_modules entry is not permitted: {item!r}")
+        if item in _VLLM_INKLING_TARGET_SET:
+            found.add(item)
+            continue
+        if item in INKLING_PEFT_MINIMIZED_TARGET_TO_VLLM_TARGET:
+            found.add(INKLING_PEFT_MINIMIZED_TARGET_TO_VLLM_TARGET[item])
+            continue
+        mapped = None
+        for suffix, vllm_name in INKLING_HF_SUFFIX_TO_VLLM_TARGET.items():
+            if item.endswith(suffix) or item == suffix.lstrip("."):
+                mapped = vllm_name
+                break
+        if mapped is None:
+            raise ValueError(f"Unsupported Inkling HF target_modules entry: {item!r}")
+        found.add(mapped)
+    return [name for name in VLLM_INKLING_TARGET_ORDER if name in found]
+
+
+def remap_inkling_state_dict(weights: Mapping[str, Any]) -> dict[str, Any]:
+    """Remap an in-memory HF Inkling LoRA state dict to vLLM keys, verifying no collisions."""
+    if not weights:
+        raise ValueError("Cannot remap an empty LoRA state dict")
+    remapped: dict[str, Any] = {}
+    for key, value in weights.items():
+        new_key = remap_inkling_lora_key(key)
+        if new_key in remapped:
+            raise ValueError(f"Remapped vLLM LoRA key collision: {new_key!r}")
+        remapped[new_key] = value
+    if len(remapped) != len(weights):
+        raise RuntimeError("Remapped state dict tensor count does not match source tensor count")
+    return remapped
+
+
+def _parse_safetensors_bytes(raw: bytes) -> tuple[dict[str, Any], dict[str, str] | None, bytes]:
+    if len(raw) < 8:
+        raise ValueError("Invalid safetensors file: shorter than 8-byte header length prefix")
+    header_len = struct.unpack("<Q", raw[:8])[0]
+    if header_len == 0 or 8 + header_len > len(raw):
+        raise ValueError("Invalid safetensors header length")
+    try:
+        header = json.loads(raw[8 : 8 + header_len].decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("Invalid safetensors UTF-8 JSON header") from exc
+    if not isinstance(header, dict):
+        raise ValueError("Safetensors header must be a JSON object")
+
+    metadata = header.get("__metadata__")
+    if metadata is not None:
+        if not isinstance(metadata, dict) or any(
+            not isinstance(k, str) or not isinstance(v, str) for k, v in metadata.items()
+        ):
+            raise ValueError("Safetensors __metadata__ must be a string-to-string mapping")
+
+    payload = raw[8 + header_len :]
+    payload_len = len(payload)
+    tensors: dict[str, Any] = {}
+    spans: list[tuple[int, int, str]] = []
+    for name, entry in header.items():
+        if name == "__metadata__":
+            continue
+        if not isinstance(entry, dict):
+            raise ValueError(f"Invalid safetensors tensor descriptor for {name!r}")
+        dtype = entry.get("dtype")
+        shape = entry.get("shape")
+        offsets = entry.get("data_offsets")
+        if (
+            not isinstance(dtype, str)
+            or not isinstance(shape, list)
+            or any(type(dim) is not int or dim < 0 for dim in shape)
+            or not isinstance(offsets, list)
+            or len(offsets) != 2
+            or any(type(pos) is not int for pos in offsets)
+        ):
+            raise ValueError(f"Malformed safetensors entry for {name!r}")
+        start, end = offsets
+        if not (0 <= start <= end <= payload_len):
+            raise ValueError(f"Out-of-bounds safetensors data_offsets for {name!r}")
+        tensors[name] = entry
+        spans.append((start, end, name))
+
+    if not tensors:
+        raise ValueError("Safetensors file contains zero tensors")
+    spans.sort(key=lambda item: (item[0], item[1]))
+    prev_end = 0
+    for start, end, name in spans:
+        if start < prev_end:
+            raise ValueError(f"Overlapping safetensors data_offsets at {name!r}")
+        prev_end = max(prev_end, end)
+    return tensors, metadata, payload
+
+
+def _encode_safetensors_bytes(
+    tensors: Mapping[str, Any], metadata: Mapping[str, str] | None, payload: bytes
+) -> bytes:
+    header: dict[str, Any] = {}
+    if metadata is not None:
+        header["__metadata__"] = dict(metadata)
+    for name in sorted(tensors):
+        header[name] = tensors[name]
+    header_bytes = json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    pad = (8 - (len(header_bytes) % 8)) % 8
+    header_bytes += b" " * pad
+    return struct.pack("<Q", len(header_bytes)) + header_bytes + payload
+
+
+def remap_safetensors_bytes(raw: bytes) -> tuple[bytes, dict[str, Any]]:
+    """Re-key a safetensors payload from HF Inkling to vLLM with bit-identical tensor bytes."""
+    tensors, metadata, payload = _parse_safetensors_bytes(raw)
+    remapped = remap_inkling_state_dict(tensors)
+    targets_present = {_vllm_target_from_vllm_key(vllm_key) for vllm_key in remapped}
+    ordered_targets = [name for name in VLLM_INKLING_TARGET_ORDER if name in targets_present]
+    output_bytes = _encode_safetensors_bytes(remapped, metadata, payload)
+    info = {
+        "tensor_count": len(remapped),
+        "payload_bytes": len(payload),
+        "payload_sha256": hashlib.sha256(payload).hexdigest(),
+        "vllm_target_modules": ordered_targets,
+    }
+    return output_bytes, info
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def remap_hf_lora_to_vllm(
+    hf_dir: Path | str,
+    vllm_dir: Path | str,
+    *,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Export a vLLM-ready Inkling LoRA copy alongside a verified manifest."""
+    source_dir = Path(hf_dir)
+    dest_dir = Path(vllm_dir)
+    weights_path = source_dir / "adapter_model.safetensors"
+    config_path = source_dir / "adapter_config.json"
+    if not weights_path.is_file() or not config_path.is_file():
+        raise FileNotFoundError(
+            f"Expected adapter_model.safetensors and adapter_config.json in {source_dir}"
+        )
+    if (dest_dir.exists() or dest_dir.is_symlink()) and not overwrite:
+        raise FileExistsError(
+            f"vLLM adapter destination already exists: {dest_dir}; pass overwrite=True to replace"
+        )
+
+    source_weights_bytes = weights_path.read_bytes()
+    source_config_bytes = config_path.read_bytes()
+    cfg = json.loads(source_config_bytes.decode("utf-8"))
+    if not isinstance(cfg, dict):
+        raise ValueError("adapter_config.json must contain a JSON object")
+
+    vllm_weights_bytes, remap_info = remap_safetensors_bytes(source_weights_bytes)
+    expected_targets = remap_info["vllm_target_modules"]
+    if "target_modules" in cfg and cfg["target_modules"] is not None:
+        config_targets = remap_inkling_target_modules(cfg["target_modules"])
+        if set(config_targets) != set(expected_targets):
+            raise ValueError(
+                "adapter_config.json target_modules disagrees with tensor keys in "
+                f"adapter_model.safetensors: config={config_targets}, weights={expected_targets}"
+            )
+    vllm_cfg = dict(cfg)
+    vllm_cfg["target_modules"] = expected_targets
+    vllm_config_bytes = (json.dumps(vllm_cfg, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+    manifest = {
+        "schema_version": _REMAP_MANIFEST_SCHEMA,
+        "format": _REMAP_FORMAT,
+        "tensor_count": remap_info["tensor_count"],
+        "payload_bytes": remap_info["payload_bytes"],
+        "payload_sha256": remap_info["payload_sha256"],
+        "target_modules": expected_targets,
+        "source_files": {
+            "adapter_model.safetensors": {
+                "bytes": len(source_weights_bytes),
+                "sha256": _sha256_bytes(source_weights_bytes),
+            },
+            "adapter_config.json": {
+                "bytes": len(source_config_bytes),
+                "sha256": _sha256_bytes(source_config_bytes),
+            },
+        },
+        "output_files": {
+            "adapter_model.safetensors": {
+                "bytes": len(vllm_weights_bytes),
+                "sha256": _sha256_bytes(vllm_weights_bytes),
+            },
+            "adapter_config.json": {
+                "bytes": len(vllm_config_bytes),
+                "sha256": _sha256_bytes(vllm_config_bytes),
+            },
+        },
+    }
+    manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+    dest_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f".{dest_dir.name}.tmp-", dir=dest_dir.parent))
+    try:
+        (tmp_dir / "adapter_model.safetensors").write_bytes(vllm_weights_bytes)
+        (tmp_dir / "adapter_config.json").write_bytes(vllm_config_bytes)
+        (tmp_dir / "remap_manifest.json").write_bytes(manifest_bytes)
+        if dest_dir.exists() or dest_dir.is_symlink():
+            if not overwrite:
+                raise FileExistsError(f"vLLM adapter destination already exists: {dest_dir}")
+            if dest_dir.is_symlink() or dest_dir.is_file():
+                dest_dir.unlink()
+            else:
+                shutil.rmtree(dest_dir)
+        os.rename(tmp_dir, dest_dir)
+    finally:
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir)
+    return {
+        **manifest,
+        "manifest_sha256": _sha256_bytes(manifest_bytes),
+        "vllm_dir": str(dest_dir),
+    }
+
+
+def verify_vllm_adapter_remap(
+    vllm_dir: Path | str,
+    *,
+    expected_hf_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Verify a remapped vLLM Inkling adapter against its manifest and optional HF source."""
+    root = Path(vllm_dir)
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError(f"Remapped vLLM adapter must be a real directory: {root}")
+    manifest_path = root / "remap_manifest.json"
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        raise ValueError(f"Missing remap_manifest.json in {root}")
+    manifest_bytes = manifest_path.read_bytes()
+    manifest = json.loads(manifest_bytes.decode("utf-8"))
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("schema_version") != _REMAP_MANIFEST_SCHEMA
+        or manifest.get("format") != _REMAP_FORMAT
+    ):
+        raise ValueError("Unsupported or malformed vLLM remap manifest")
+
+    output_files = manifest.get("output_files")
+    expected_members = {"adapter_model.safetensors", "adapter_config.json"}
+    if not isinstance(output_files, dict) or set(output_files) != expected_members:
+        raise ValueError(
+            "Manifest output_files must cover adapter_model.safetensors and adapter_config.json"
+        )
+
+    raw_files: dict[str, bytes] = {}
+    for name in sorted(expected_members):
+        path = root / name
+        if not path.is_file() or path.is_symlink():
+            raise ValueError(f"Missing or non-regular remapped adapter file: {name}")
+        data = path.read_bytes()
+        entry = output_files[name]
+        if (
+            not isinstance(entry, dict)
+            or len(data) != entry.get("bytes")
+            or _sha256_bytes(data) != entry.get("sha256")
+        ):
+            raise ValueError(f"Remapped adapter integrity mismatch for {name}")
+        raw_files[name] = data
+
+    tensors, _metadata, payload = _parse_safetensors_bytes(raw_files["adapter_model.safetensors"])
+    if len(tensors) != manifest.get("tensor_count"):
+        raise ValueError("Remapped adapter tensor count disagrees with manifest")
+    if len(payload) != manifest.get("payload_bytes") or _sha256_bytes(payload) != manifest.get(
+        "payload_sha256"
+    ):
+        raise ValueError("Remapped adapter tensor payload digest disagrees with manifest")
+
+    found_targets: set[str] = set()
+    for key in tensors:
+        lower = key.lower()
+        if ".model.language_model." in key or ".model.llm." not in key:
+            raise ValueError(f"Unexpected non-vLLM key in remapped adapter: {key!r}")
+        if "visual" in lower or "vision" in lower:
+            raise ValueError(f"Unexpected vision key in remapped adapter: {key!r}")
+        found_targets.add(_vllm_target_from_vllm_key(key))
+
+    cfg = json.loads(raw_files["adapter_config.json"].decode("utf-8"))
+    ordered_found = [name for name in VLLM_INKLING_TARGET_ORDER if name in found_targets]
+    if (
+        cfg.get("target_modules") != ordered_found
+        or manifest.get("target_modules") != ordered_found
+    ):
+        raise ValueError("Remapped adapter target_modules disagrees with serialized tensor keys")
+
+    if expected_hf_dir is not None:
+        hf_root = Path(expected_hf_dir)
+        source_files = manifest.get("source_files", {})
+        for name in sorted(expected_members):
+            src_data = (hf_root / name).read_bytes()
+            entry = source_files.get(name, {})
+            if len(src_data) != entry.get("bytes") or _sha256_bytes(src_data) != entry.get(
+                "sha256"
+            ):
+                raise ValueError(f"Source HF adapter {name} disagrees with remap manifest")
+        src_tensors, _src_meta, src_payload = _parse_safetensors_bytes(
+            (hf_root / "adapter_model.safetensors").read_bytes()
+        )
+        if len(src_tensors) != len(tensors):
+            raise ValueError("HF and vLLM adapter tensor counts differ")
+        if _sha256_bytes(src_payload) != _sha256_bytes(payload):
+            raise ValueError("HF and vLLM adapter raw tensor payloads differ")
+        expected_vllm_keys = {remap_inkling_lora_key(key) for key in src_tensors}
+        if expected_vllm_keys != set(tensors):
+            raise ValueError("HF remapped key set does not match vLLM adapter keys")
+
+    return {
+        "verified": True,
+        "tensor_count": len(tensors),
+        "target_modules": ordered_found,
+        "payload_sha256": manifest["payload_sha256"],
+        "manifest_sha256": _sha256_bytes(manifest_bytes),
+    }
