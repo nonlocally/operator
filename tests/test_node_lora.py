@@ -1413,6 +1413,35 @@ def test_fsdp_sft_cli_and_dp8_global_token_mean_weighting_math(tmp_path):
         False,
     ]
 
+    # Modality-homogeneous waves keep vision and text items strictly separated
+    mixed = [
+        {"id": "t0", "has_image": False},
+        {"id": "v0", "has_image": True},
+        {"id": "t1", "has_image": False},
+    ]
+    mod_waves = fsdp_sft.plan_modality_waves(mixed, world_size=2)
+    assert len(mod_waves) == 2
+    assert all(len({bool(slot[0]["has_image"]) for slot in w}) == 1 for w in mod_waves)
+
+    parsed_v02 = fsdp_sft.arguments(
+        [
+            "--model",
+            "org/model-name",
+            "--output-dir",
+            str(tmp_path / "out_v02"),
+            "--lazy-encode",
+            "--pack-sequences",
+            "--loss-mode",
+            "full_document",
+            "--save-every",
+            "50",
+        ]
+    )
+    assert parsed_v02.lazy_encode is True
+    assert parsed_v02.pack_sequences is True
+    assert parsed_v02.loss_mode == "full_document"
+    assert parsed_v02.save_every == 50
+
 
 def test_fsdp_grpo_cli_dp6_wave_splitting_and_collective_barrier(tmp_path):
     parsed = fsdp_grpo.arguments(
