@@ -72,7 +72,12 @@ from nlop.node_lora.inkling2_patches import (
     select_inkling2_lora_targets,
     verify_inkling2_vllm_adapter,
 )
-from nlop.rl_lora.checkpoint import CheckpointError
+from nlop.rl_lora.checkpoint import (
+    CheckpointError,
+    _verify_sft_checkpoint_snapshot,
+    publish_sft_checkpoint,
+    verify_sft_checkpoint,
+)
 from nlop.rl_lora.r3 import assert_zero_lora_dropout
 from nlop.rl_lora.vllm_train import (
     _CORE_CHECKPOINT_FILES,
@@ -2248,6 +2253,304 @@ def load_fsdp_grpo_checkpoint(
         "vllm_adapter_dir": str(root / "adapter_vllm"),
         "ref_adapter_dir": str(root / "ref_adapter") if has_ref else None,
     }
+
+
+# ---------------------------------------------------------------------------
+# FSDP2 step-boundary SFT checkpointing (reuses atomic publish/verify core)
+# ---------------------------------------------------------------------------
+
+
+def inspect_fsdp_sft_checkpoint(
+    path: str | Path,
+    *,
+    expected_identity: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Verify SHA-256 manifest and metadata of an FSDP2 SFT checkpoint without loading tensors."""
+    return verify_sft_checkpoint(path, expected_identity=expected_identity)
+
+
+def save_fsdp_sft_checkpoint(
+    root: str | Path,
+    *,
+    step: int,
+    model: Any,
+    optimizer: Any,
+    scheduler: Any,
+    state: Mapping[str, Any],
+    identity: Mapping[str, Any],
+    rank: int = 0,
+    adapter_saver: Callable[[Any, Path], None] | None = None,
+    tensor_saver: Callable[[Any, Path], None] | None = None,
+    rng_capture: Callable[[], tuple[dict[str, Any], Any]] | None = None,
+) -> tuple[Path, dict[str, Any]]:
+    """Atomically save a rank-0 gathered FSDP2 SFT step-boundary checkpoint."""
+    root_path = Path(root).absolute()
+    state_dict = dict(state)
+    identity_dict = dict(identity)
+    if not identity_dict:
+        raise CheckpointError("Checkpoint identity must be a non-empty mapping")
+    if not state_dict:
+        raise CheckpointError("Checkpoint state must be a non-empty mapping")
+
+    for group in getattr(optimizer, "param_groups", []):
+        for param in group.get("params", []):
+            if getattr(param, "grad", None) is not None:
+                raise CheckpointError("Clear gradients before saving a step-boundary checkpoint")
+
+    gathered_opt = (
+        _gather_fsdp_optimizer_state_dict(optimizer, rank=rank)
+        if tensor_saver is None
+        else (optimizer.state_dict() if rank == 0 else {})
+    )
+    gathered_adapter: dict[str, Any] | None = None
+    if adapter_saver is None:
+        gathered_adapter = gather_peft_lora_state_dict(model, adapter_name="default", rank=rank)
+
+    meta: dict[str, Any] = {}
+
+    def _write_on_rank0() -> dict[str, Any]:
+        rng_json, rng_tensors = rng_capture() if rng_capture is not None else _capture_rng_rank()
+        rng_json_bytes = json_bytes(rng_json, error_cls=CheckpointError)
+
+        def _default_save_tensor(obj: Any, dst: Path) -> None:
+            import torch
+
+            torch.save(obj, dst)
+
+        save_tensor = tensor_saver or _default_save_tensor
+
+        root_path.mkdir(parents=True, exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix=".sft-stage-", dir=root_path))
+        try:
+            adapter_dst = stage / "adapter"
+            adapter_dst.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if adapter_saver is not None:
+                adapter_saver(model, adapter_dst)
+            else:
+                from safetensors.torch import save_file
+
+                assert gathered_adapter is not None
+                cfg = _normalize_config(model.peft_config["default"].to_dict())
+                cfg["target_modules"] = sorted(
+                    {
+                        k.rsplit(".lora_", 1)[0].removeprefix("base_model.model.")
+                        for k in gathered_adapter
+                        if ".lora_" in k
+                    }
+                )
+                cfg["inference_mode"] = True
+                save_file(gathered_adapter, str(adapter_dst / "adapter_model.safetensors"))
+                (adapter_dst / "adapter_config.json").write_bytes(
+                    json_bytes(cfg, error_cls=CheckpointError)
+                )
+
+            save_tensor(gathered_opt, stage / "optimizer.pt")
+            save_tensor(scheduler.state_dict(), stage / "scheduler.pt")
+            save_tensor(rng_tensors, stage / "rng.pt")
+
+            files: dict[str, bytes] = {
+                "adapter/adapter_config.json": (adapter_dst / "adapter_config.json").read_bytes(),
+                "adapter/adapter_model.safetensors": (
+                    adapter_dst / "adapter_model.safetensors"
+                ).read_bytes(),
+                "optimizer.pt": (stage / "optimizer.pt").read_bytes(),
+                "scheduler.pt": (stage / "scheduler.pt").read_bytes(),
+                "rng.pt": (stage / "rng.pt").read_bytes(),
+                "rng.json": rng_json_bytes,
+            }
+        finally:
+            if stage.exists():
+                shutil.rmtree(stage, ignore_errors=True)
+
+        ckpt_dir = publish_sft_checkpoint(
+            root_path,
+            step=step,
+            files=files,
+            identity=identity_dict,
+            state=state_dict,
+        )
+        manifest_bytes = (ckpt_dir / "manifest.json").read_bytes()
+        return {
+            "path": str(ckpt_dir),
+            "step": step,
+            "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+        }
+
+    written_meta = _run_rank0_and_broadcast_error(
+        _write_on_rank0, rank=rank, context="FSDP2 SFT checkpoint save"
+    )
+    if rank == 0 and isinstance(written_meta, dict):
+        meta = written_meta
+    return root_path / f"step_{step:06d}", meta
+
+
+def load_fsdp_sft_checkpoint(
+    path: str | Path,
+    *,
+    model: Any,
+    optimizer: Any,
+    scheduler: Any,
+    expected_identity: Mapping[str, Any],
+    device: Any | None = None,
+    adapter_loader: Callable[[Any, Path], None] | None = None,
+    tensor_loader: Callable[[bytes], Any] | None = None,
+    rng_restore: Callable[[Mapping[str, Any], Any], None] | None = None,
+) -> dict[str, Any]:
+    """Verify SHA-256 manifest + identity and restore FSDP2 SFT model, optimizer, scheduler, RNG."""
+    inspected, contents = _verify_sft_checkpoint_snapshot(path, expected_identity=expected_identity)
+    required = {
+        "adapter/adapter_config.json",
+        "adapter/adapter_model.safetensors",
+        "optimizer.pt",
+        "scheduler.pt",
+        "rng.pt",
+        "rng.json",
+    }
+    missing = required - set(contents)
+    if missing:
+        raise CheckpointError(f"FSDP2 SFT checkpoint missing required files: {sorted(missing)}")
+
+    rng_meta = json_object(contents["rng.json"], "rng.json", error_cls=CheckpointError)
+
+    def _default_load_tensor(raw: bytes) -> Any:
+        import torch
+
+        return torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
+
+    load_tensor = tensor_loader or _default_load_tensor
+    try:
+        opt_state = load_tensor(contents["optimizer.pt"])
+        sched_state = load_tensor(contents["scheduler.pt"])
+        rng_tensors = load_tensor(contents["rng.pt"])
+    except Exception as exc:  # noqa: BLE001
+        raise CheckpointError(
+            f"Cannot safely deserialize FSDP2 SFT checkpoint state: {exc}"
+        ) from exc
+
+    if not isinstance(sched_state, Mapping) or not sched_state:
+        raise CheckpointError("LR scheduler state must be a non-empty mapping")
+    prev_sched_state = copy.deepcopy(scheduler.state_dict())
+    if isinstance(prev_sched_state, Mapping) and "last_epoch" in prev_sched_state:
+        if "last_epoch" not in sched_state or type(sched_state["last_epoch"]) is not int:
+            raise CheckpointError("LR scheduler state missing integer 'last_epoch'")
+        if "lr_lambdas" in prev_sched_state and "lr_lambdas" not in sched_state:
+            raise CheckpointError("LambdaLR scheduler state missing 'lr_lambdas'")
+    if (
+        not isinstance(opt_state, Mapping)
+        or "state" not in opt_state
+        or "param_groups" not in opt_state
+    ):
+        raise CheckpointError("Malformed optimizer.pt state dict")
+
+    prepared_opt_state = (
+        _reshard_optimizer_state_dict_for_fsdp(optimizer, opt_state)
+        if tensor_loader is None
+        else opt_state
+    )
+
+    try:
+        opt_probe = copy.deepcopy(optimizer)
+    except Exception:  # noqa: BLE001
+        opt_probe = None
+
+    if opt_probe is not None:
+        try:
+            opt_probe.load_state_dict(copy.deepcopy(prepared_opt_state))
+            del opt_probe
+        except Exception as exc:  # noqa: BLE001
+            raise CheckpointError(
+                f"Optimizer state incompatible with current optimizer: {exc}"
+            ) from exc
+        prev_opt_state = copy.deepcopy(optimizer.state_dict())
+    else:
+        prev_opt_state = copy.deepcopy(optimizer.state_dict())
+        try:
+            optimizer.load_state_dict(copy.deepcopy(prepared_opt_state))
+        except Exception as exc:  # noqa: BLE001
+            optimizer.load_state_dict(prev_opt_state)
+            raise CheckpointError(
+                f"Optimizer state incompatible with current optimizer: {exc}"
+            ) from exc
+        optimizer.load_state_dict(copy.deepcopy(prev_opt_state))
+
+    prev_lrs = [group.get("lr") for group in getattr(optimizer, "param_groups", [])]
+    try:
+        scheduler.load_state_dict(copy.deepcopy(sched_state))
+    except Exception as exc:  # noqa: BLE001
+        scheduler.load_state_dict(copy.deepcopy(prev_sched_state))
+        for group, old_lr in zip(getattr(optimizer, "param_groups", []), prev_lrs, strict=True):
+            if old_lr is not None:
+                group["lr"] = old_lr
+        raise CheckpointError(
+            f"LR scheduler state incompatible with current scheduler: {exc}"
+        ) from exc
+    scheduler.load_state_dict(copy.deepcopy(prev_sched_state))
+    for group, old_lr in zip(getattr(optimizer, "param_groups", []), prev_lrs, strict=True):
+        if old_lr is not None:
+            group["lr"] = old_lr
+
+    validated_rng = _validate_rng_rank(rng_meta, rng_tensors) if rng_restore is None else None
+
+    def _snapshot_fsdp_model(mdl: Any) -> tuple[str, Any]:
+        if hasattr(mdl, "named_parameters"):
+            if adapter_loader is None:
+                params = [
+                    (param, _param_local_view(param).detach().clone())
+                    for name, param in mdl.named_parameters()
+                    if ".lora_" in name
+                ]
+            else:
+                params = [
+                    (param, _param_local_view(param).detach().clone())
+                    for _name, param in mdl.named_parameters()
+                ]
+            return ("params", params)
+        if isinstance(mdl, dict):
+            return ("dict", copy.deepcopy(mdl))
+        return ("none", None)
+
+    def _restore_fsdp_model(mdl: Any, snapshot: tuple[str, Any]) -> None:
+        kind, payload = snapshot
+        if kind == "params" and payload:
+            import torch
+
+            with torch.no_grad():
+                for param, saved_local in payload:
+                    _param_local_view(param).copy_(saved_local)
+        elif kind == "dict":
+            mdl.clear()
+            mdl.update(payload)
+
+    prev_model_snapshot = _snapshot_fsdp_model(model)
+    root = Path(path)
+
+    try:
+        if adapter_loader is not None:
+            adapter_loader(model, root / "adapter")
+        else:
+            load_adapter_into_fsdp2(model, root / "adapter", device=device, adapter_name="default")
+
+        optimizer.load_state_dict(copy.deepcopy(prepared_opt_state))
+        scheduler.load_state_dict(copy.deepcopy(sched_state))
+
+        if rng_restore is not None:
+            rng_restore(rng_meta, rng_tensors)
+        else:
+            assert validated_rng is not None
+            _apply_rng_rank(validated_rng, rng_tensors)
+
+        if hasattr(optimizer, "zero_grad"):
+            optimizer.zero_grad(set_to_none=True)
+    except Exception:
+        _restore_fsdp_model(model, prev_model_snapshot)
+        optimizer.load_state_dict(copy.deepcopy(prev_opt_state))
+        scheduler.load_state_dict(copy.deepcopy(prev_sched_state))
+        for group, old_lr in zip(getattr(optimizer, "param_groups", []), prev_lrs, strict=True):
+            if old_lr is not None:
+                group["lr"] = old_lr
+        raise
+
+    return inspected
 
 
 # ---------------------------------------------------------------------------

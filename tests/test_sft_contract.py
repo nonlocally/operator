@@ -608,3 +608,21 @@ def test_torch_completion_only_ce_loss_matches_full_masked_ce():
     }
     with pytest.raises(ValueError, match="-100"):
         train.completion_only_ce_loss(model, unmasked_batch, prompt_tokens)
+
+
+def test_load_rows_optional_images_and_steps_ceiling_v02(tmp_path):
+    (tmp_path / "a.png").write_bytes(b"img-a")
+    write_rows(
+        tmp_path,
+        [
+            row("t-vis", "train", "p1", image="a.png"),
+            row("t-txt", "train", "p2"),
+            row("e-txt", "eval", "p3"),
+        ],
+    )
+    tr, ev, _ = train.load_rows(tmp_path, vision=True, optional_images=True)
+    assert [r["has_image"] for r in tr] == [True, False]
+    assert tr[1]["image_path"] is None and ev[0]["image_path"] is None
+
+    parsed = train.arguments(cli_args(tmp_path) + ["--steps", "10000", "--save-every", "100"])
+    assert parsed.steps == 10000 and parsed.save_every == 100

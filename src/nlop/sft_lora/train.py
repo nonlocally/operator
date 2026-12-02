@@ -21,12 +21,16 @@ import math
 import os
 import random
 import re
+import signal
 import time
 from pathlib import Path
 from typing import Any
 
 from nlop.data import (
+    _DEFAULT_OWNED_OUTPUT_NAMES,
+    PackedSequenceStream,
     assistant_token_labels,
+    build_loss_labels,
     cuda_batch,
     load_rows,
     prepare_output_directory,
@@ -64,6 +68,12 @@ from nlop.model_families import (
     resolve_inkling_effort,
     resolve_model_family,
     verify_vllm_adapter_export,
+)
+from nlop.rl_lora.checkpoint import (
+    CheckpointError,
+    load_sft_checkpoint,
+    save_sft_checkpoint,
+    verify_sft_checkpoint,
 )
 from nlop.telemetry import OptionalWandbLogger, atomic_write_json
 
@@ -191,6 +201,34 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         help="Supervise full raw completions (e.g. thinking traces) after the prompt.",
     )
     parser.add_argument(
+        "--lazy-encode",
+        action="store_true",
+        help="Encode training rows lazily per step instead of materializing all rows in RAM.",
+    )
+    parser.add_argument(
+        "--pack-sequences",
+        action="store_true",
+        help="Pack text-only sequences up to --max-length with cross-document -100 boundaries.",
+    )
+    parser.add_argument(
+        "--loss-mode",
+        choices=("assistant", "full_document"),
+        default="assistant",
+        help="Token supervision mode ('assistant' masks prompt to -100; 'full_document' supervises all tokens).",
+    )
+    parser.add_argument(
+        "--save-every",
+        type=int,
+        default=0,
+        help="Save an atomic step-boundary checkpoint every N steps (0 disables periodic saves; SIGTERM still drains).",
+    )
+    parser.add_argument(
+        "--resume",
+        type=Path,
+        default=None,
+        help="Atomic step-boundary SFT checkpoint directory for full-state training resume.",
+    )
+    parser.add_argument(
         "--export-vllm-adapter",
         action="store_true",
         help="Export a verified vLLM-compatible adapter copy under output/adapter-vllm.",
@@ -216,8 +254,12 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     args.revision = args.revision.lower()
     if not 0 <= args.seed < 2**63:
         parser.error("--seed must be in 0..2**63-1")
-    if not 1 <= args.steps <= 1000:
-        parser.error("--steps must be between 1 and 1000 for this bounded experiment")
+    if not 1 <= args.steps <= 100_000:
+        parser.error("--steps must be between 1 and 100000")
+    if args.save_every < 0:
+        parser.error("--save-every must be >= 0")
+    if args.resume is not None and args.init_adapter is not None:
+        parser.error("--resume and --init-adapter are mutually exclusive")
     if not 128 <= args.max_length <= 32768:
         parser.error("--max-length must be between 128 and 32768")
     if not 1 <= args.batch_size <= 32 or not 1 <= args.eval_limit <= 256:
@@ -259,6 +301,7 @@ def encode(
     reasoning_effort: str | float | None = None,
     enable_thinking: bool | None = None,
     raw_completion: bool = False,
+    loss_mode: str = "assistant",
 ) -> dict[str, Any]:
     import torch
 
@@ -269,6 +312,7 @@ def encode(
     elif is_inkling:
         family = resolve_model_family("inkling2_loop")
 
+    row_has_image = bool(vision and row.get("image_path") is not None)
     history = row.get("resolved_history")
     if history is None:
         history = row.get("history") or []
@@ -281,8 +325,12 @@ def encode(
                 row["prompt"],
                 history,
                 reasoning_effort=eff,
-                include_initial_image=vision,
+                include_initial_image=row_has_image,
             )
+            if not vision and extra_image_paths:
+                raise ValueError(
+                    f"Non-vision row {row['id']} history cannot include 'feedback_image'"
+                )
             if raw_completion:
                 completion = row["target"]
                 if not completion.endswith(INKLING_END_SAMPLING_TOKEN):
@@ -297,7 +345,7 @@ def encode(
                 )
         else:
             first_content: Any = row["prompt"]
-            if vision:
+            if row_has_image:
                 first_content = [{"type": "image"}, {"type": "text", "text": row["prompt"]}]
             prompt_messages: list[dict[str, Any]] = [{"role": "user", "content": first_content}]
             for turn in history:
@@ -324,7 +372,7 @@ def encode(
             )
     else:
         content: Any = row["prompt"]
-        if vision:
+        if row_has_image:
             content = [{"type": "image"}, {"type": "text", "text": row["prompt"]}]
         prompt_messages = [{"role": "user", "content": content}]
         prompt_text, full_text = render_family_sft_pair(
@@ -337,11 +385,18 @@ def encode(
             raw_completion=raw_completion,
         )
 
+    image_paths: list[Any] = []
+    if row_has_image:
+        image_paths.append(row["image_path"])
+    if vision and extra_image_paths:
+        image_paths.extend(extra_image_paths)
+    has_any_image = bool(image_paths)
+
     images: list[Any] = []
-    if vision:
+    if has_any_image:
         from PIL import Image
 
-        for img_path in [row["image_path"], *extra_image_paths]:
+        for img_path in image_paths:
             with Image.open(img_path) as source:
                 images.append(source.convert("RGB"))
 
@@ -352,7 +407,7 @@ def encode(
             "padding": False,
             "truncation": False,
         }
-        if vision:
+        if has_any_image:
             kwargs["images"] = images
         else:
             # Chat templates already include all required special tokens.
@@ -368,20 +423,30 @@ def encode(
             "increase the limit or explicitly prepare a shorter prompt; no truncation applied"
         )
     try:
-        labels = assistant_token_labels(
-            prompt["input_ids"][0].tolist(), full["input_ids"][0].tolist()
+        labels = build_loss_labels(
+            prompt["input_ids"][0].tolist(),
+            full["input_ids"][0].tolist(),
+            loss_mode=loss_mode,
         )
     except ValueError as error:
         raise ValueError(f"{row['id']}: {error}") from error
-    if vision and any(
-        "pixel_values" not in batch or not batch["pixel_values"].numel() for batch in (prompt, full)
-    ):
-        raise ValueError(f"{row['id']}: vision processor omitted image tensors")
-    for key in ("pixel_values", "image_grid_thw"):
-        if key in prompt and (key not in full or not torch.equal(prompt[key], full[key])):
-            raise ValueError(f"{row['id']}: prompt and full image processing disagree: {key}")
+    if has_any_image:
+        if any(
+            "pixel_values" not in batch or not batch["pixel_values"].numel()
+            for batch in (prompt, full)
+        ):
+            raise ValueError(f"{row['id']}: vision processor omitted image tensors")
+        for key in ("pixel_values", "image_grid_thw"):
+            if key in prompt and (key not in full or not torch.equal(prompt[key], full[key])):
+                raise ValueError(f"{row['id']}: prompt and full image processing disagree: {key}")
+    else:
+        for key in ("pixel_values", "image_grid_thw"):
+            if key in prompt or key in full:
+                raise ValueError(f"{row['id']}: unexpected image tensor {key!r} for text-only row")
     full["labels"] = torch.tensor([labels], dtype=full["input_ids"].dtype)
     supervised = sum(token != -100 for token in labels[1:])
+    if supervised <= 0:
+        raise ValueError(f"{row['id']}: zero supervised completion tokens")
     return {
         "id": row["id"],
         "full": full,
@@ -389,6 +454,7 @@ def encode(
         "tokens": length,
         "prompt_tokens": prompt["input_ids"].shape[1],
         "supervised_tokens": supervised,
+        "has_image": has_any_image,
         "rendered_prompt_sha256": hashlib.sha256(prompt_text.encode()).hexdigest(),
         "template_added_system_turn": detect_template_system_turn(prompt_text),
         "prefilled_open_think": prompt_text.rstrip().endswith("<think>"),
@@ -510,7 +576,7 @@ def evaluate(
             loss = compute_sft_loss(
                 model,
                 cuda_batch(example["full"]),
-                prompt_tokens=example.get("prompt_tokens"),
+                prompt_tokens=(example.get("prompt_tokens") if completion_only_logits else None),
                 completion_only_logits=completion_only_logits,
             )
             if not torch.isfinite(loss):
@@ -605,7 +671,33 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
     )
 
     require_single_cuda_gpu(torch)
-    prepare_output_directory(args.output_dir)
+    resumed_precheck: dict[str, Any] | None = None
+    if args.resume is not None:
+        resumed_precheck = verify_sft_checkpoint(args.resume)
+        start_step_pre = int(resumed_precheck["state"].get("global_step", -1))
+        if start_step_pre < 0 or start_step_pre > args.steps:
+            raise CheckpointError(
+                f"Checkpoint global_step={start_step_pre} is out of range for --steps={args.steps}"
+            )
+        has_owned = any(
+            (args.output_dir / name).exists() or (args.output_dir / name).is_symlink()
+            for name in _DEFAULT_OWNED_OUTPUT_NAMES
+        )
+        if has_owned and not (args.output_dir / "checkpoints").is_dir():
+            raise FileExistsError(
+                "Output directory already contains non-checkpointed training evidence; "
+                "choose a new --output-dir"
+            )
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        if (args.output_dir / "checkpoints").exists() or (
+            args.output_dir / "checkpoints"
+        ).is_symlink():
+            raise FileExistsError(
+                "Output directory already contains checkpoints; pass --resume or choose a new --output-dir"
+            )
+        prepare_output_directory(args.output_dir)
+
     random.seed(args.seed)
     torch.manual_seed(args.seed)
     torch.cuda.manual_seed_all(args.seed)
@@ -622,12 +714,18 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
         attn_implementation = family.default_attn_implementation
     else:
         attn_implementation = resolve_attn_implementation(args.attn_implementation, config)
-    vision_budget = validate_inkling_vision_budget(
-        config, vision=vision, max_length=args.max_length
-    )
     rows, eval_rows, dataset_hash = load_rows(
-        args.data_dir, vision, raw_completion=args.raw_completion
+        args.data_dir,
+        vision,
+        raw_completion=args.raw_completion,
+        optional_images=vision,
     )
+    any_images = any(r.get("has_image") for r in rows) or any(r.get("has_image") for r in eval_rows)
+    vision_budget = validate_inkling_vision_budget(
+        config, vision=(vision and any_images), max_length=args.max_length
+    )
+    if args.pack_sequences and any(r.get("has_image") for r in rows):
+        raise ValueError("--pack-sequences only supports text-only training rows")
     eval_rows = sorted(eval_rows, key=lambda row: row["id"])[: args.eval_limit]
     img_proc_kwargs: dict[str, Any] = {}
     if vision:
@@ -647,20 +745,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
         processor = AutoTokenizer.from_pretrained(
             args.model, revision=args.revision, trust_remote_code=False
         )
-    train_data = [
-        encode(
-            row,
-            processor,
-            vision,
-            args.max_length,
-            is_inkling=inkling,
-            model_family=family,
-            reasoning_effort=args.reasoning_effort,
-            enable_thinking=args.enable_thinking,
-            raw_completion=args.raw_completion,
-        )
-        for row in rows
-    ]
+
     eval_data = [
         encode(
             row,
@@ -672,13 +757,32 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             reasoning_effort=args.reasoning_effort,
             enable_thinking=args.enable_thinking,
             raw_completion=args.raw_completion,
+            loss_mode=args.loss_mode,
         )
         for row in eval_rows
     ]
-    all_data = train_data + eval_data
+    lazy_mode = bool(args.lazy_encode or args.pack_sequences)
+    train_data: list[dict[str, Any]] = []
+    if not lazy_mode:
+        train_data = [
+            encode(
+                row,
+                processor,
+                vision,
+                args.max_length,
+                is_inkling=inkling,
+                model_family=family,
+                reasoning_effort=args.reasoning_effort,
+                enable_thinking=args.enable_thinking,
+                raw_completion=args.raw_completion,
+                loss_mode=args.loss_mode,
+            )
+            for row in rows
+        ]
+    observed_data = train_data + eval_data
     text_config = getattr(config, "text_config", config)
     context_limit = getattr(text_config, "max_position_embeddings", args.max_length)
-    if max(item["tokens"] for item in all_data) > context_limit:
+    if max(item["tokens"] for item in observed_data) > context_limit:
         raise ValueError(f"Prepared input exceeds the model context limit {context_limit}")
     if eval_data[0]["prompt"]["input_ids"].shape[1] + args.max_new_tokens > context_limit:
         raise ValueError("Generation prompt plus --max-new-tokens exceeds the model context limit")
@@ -693,7 +797,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
         {
             "task": (
                 "image-to-text-sft"
-                if vision
+                if (vision and any_images)
                 else ("text-sft" if args.data_dir else "synthetic-code-sft")
             ),
             "vision_model": vision,
@@ -705,22 +809,31 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             "image_resolution": args.image_resolution,
             "image_processor_kwargs": img_proc_kwargs,
             "dataset_sha256": dataset_hash,
-            "train_examples": len(train_data),
+            "train_examples": len(rows),
             "eval_examples": len(eval_data),
             "multiturn_train_examples": sum(bool(r.get("resolved_history")) for r in rows),
             "multiturn_eval_examples": sum(bool(r.get("resolved_history")) for r in eval_rows),
             "init_adapter": str(args.init_adapter) if args.init_adapter is not None else None,
+            "resume": str(args.resume) if args.resume is not None else None,
             "resume_kind": (
-                "adapter-warm-start; fresh optimizer/RNG/dataloader"
-                if args.init_adapter is not None
-                else "fresh-lora"
+                "full-checkpoint-resume"
+                if args.resume is not None
+                else (
+                    "adapter-warm-start; fresh optimizer/RNG/dataloader"
+                    if args.init_adapter is not None
+                    else "fresh-lora"
+                )
             ),
-            "max_observed_tokens": max(item["tokens"] for item in all_data),
+            "lazy_encode": bool(args.lazy_encode),
+            "pack_sequences": bool(args.pack_sequences),
+            "loss_mode": args.loss_mode,
+            "save_every": args.save_every,
+            "max_observed_tokens": max(item["tokens"] for item in observed_data),
             "template_added_system_turn": any(
-                item["template_added_system_turn"] for item in all_data
+                item["template_added_system_turn"] for item in observed_data
             ),
             "rendered_prompt_hashes": {
-                item["id"]: item["rendered_prompt_sha256"] for item in all_data
+                item["id"]: item["rendered_prompt_sha256"] for item in observed_data
             },
             "lora_rank": args.lora_rank,
             "lora_alpha": args.lora_alpha,
@@ -730,7 +843,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             "attention": attn_implementation,
             "attn_implementation": attn_implementation,
             "attn_implementation_requested": args.attn_implementation,
-            "assistant_only_loss": True,
+            "assistant_only_loss": args.loss_mode == "assistant",
             "raw_completion": args.raw_completion,
             "reasoning_effort": args.reasoning_effort,
             **vision_budget,
@@ -830,7 +943,9 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             )
             model.enable_input_require_grads()
         supports_logits_to_keep = model_supports_logits_to_keep(model)
-        if args.completion_only_logits == "on":
+        if args.pack_sequences or args.loss_mode == "full_document":
+            use_completion_only_logits = False
+        elif args.completion_only_logits == "on":
             if not supports_logits_to_keep:
                 raise ValueError(
                     "--completion-only-logits=on requested, but model.forward does not accept "
@@ -854,8 +969,24 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             raise RuntimeError(
                 "Trainable-parameter invariant failed: only language LoRA is permitted"
             )
-        initial = {
-            name: parameter.detach().float().cpu().clone() for name, parameter in trainable.items()
+        run_identity: dict[str, Any] = {
+            "workflow": "sft_lora",
+            "model": str(args.model),
+            "revision": args.revision,
+            "model_family": family.name if family is not None else "generic",
+            "dataset_sha256": dataset_hash,
+            "loss_mode": args.loss_mode,
+            "pack_sequences": bool(args.pack_sequences),
+            "max_length": int(args.max_length),
+            "batch_size": int(args.batch_size),
+            "lora_rank": int(args.lora_rank),
+            "lora_alpha": int(args.lora_alpha),
+            "lora_targets": list(target_modules),
+            "raw_completion": bool(args.raw_completion),
+            "reasoning_effort": args.reasoning_effort,
+            "enable_thinking": args.enable_thinking,
+            "seed": int(args.seed),
+            "world_size": 1,
         }
         trainable_config = {
             "trainable_parameters": sum(p.numel() for p in trainable.values()),
@@ -870,6 +1001,87 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             wb.run.config.update(trainable_config)
         run_config.update(trainable_config)
         write_json(args.output_dir / "config.json", run_config)
+
+        optimizer = torch.optim.AdamW(trainable.values(), lr=args.lr, weight_decay=0.0)
+        stream: PackedSequenceStream | None = None
+        if args.pack_sequences:
+            if args.data_dir is None:
+                syn_path = args.output_dir / ".synthetic_train.jsonl"
+                syn_path.write_text(
+                    "\n".join(json.dumps(r, sort_keys=True) for r in rows) + "\n",
+                    encoding="utf-8",
+                )
+                pack_paths = [syn_path]
+                pack_filter = None
+            else:
+                pack_paths = sorted(Path(args.data_dir).resolve(strict=True).glob("*.jsonl"))
+                pack_filter = lambda r: str(r.get("split", "")).strip().lower() == "train"  # noqa: E731
+
+            def _encode_raw_for_pack(raw_row: dict[str, Any]) -> dict[str, Any]:
+                row_copy = dict(raw_row)
+                if args.raw_completion:
+                    comp = row_copy.get("raw_completion")
+                    if comp is None:
+                        comp = row_copy.get("target")
+                    row_copy["target"] = comp
+                enc = encode(
+                    row_copy,
+                    processor,
+                    False,
+                    args.max_length,
+                    is_inkling=inkling,
+                    model_family=family,
+                    reasoning_effort=args.reasoning_effort,
+                    enable_thinking=args.enable_thinking,
+                    raw_completion=args.raw_completion,
+                    loss_mode=args.loss_mode,
+                )
+                if enc["tokens"] > context_limit:
+                    raise ValueError(
+                        f"Prepared input exceeds the model context limit {context_limit}"
+                    )
+                return {
+                    "id": str(row_copy["id"]),
+                    "input_ids": enc["full"]["input_ids"][0].tolist(),
+                    "labels": enc["full"]["labels"][0].tolist(),
+                }
+
+            stream = PackedSequenceStream(
+                pack_paths,
+                args.max_length,
+                seed=args.seed,
+                encode_fn=_encode_raw_for_pack,
+                row_filter=pack_filter,
+            )
+
+        start_step = 0
+        epoch = 0
+        order = list(range(len(rows)))
+        random.Random(args.seed).shuffle(order)
+        cursor = 0
+        input_tokens = supervised_tokens = 0
+        if args.resume is not None:
+            resumed = load_sft_checkpoint(
+                args.resume,
+                model=model,
+                optimizer=optimizer,
+                expected_identity=run_identity,
+            )
+            resumed_state = resumed["state"]
+            start_step = int(resumed_state["global_step"])
+            input_tokens = int(resumed_state.get("input_tokens", 0))
+            supervised_tokens = int(resumed_state.get("supervised_tokens", 0))
+            if stream is not None:
+                stream.load_state_dict(resumed_state["packed_stream_state"])
+            else:
+                epoch = int(resumed_state.get("epoch", 0))
+                cursor = int(resumed_state.get("cursor", 0))
+                order = list(range(len(rows)))
+                random.Random(args.seed + epoch).shuffle(order)
+
+        initial = {
+            name: parameter.detach().float().cpu().clone() for name, parameter in trainable.items()
+        }
         before = evaluate(model, eval_data, completion_only_logits=use_completion_only_logits)
         sample_before = generate(
             model,
@@ -880,67 +1092,162 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             model_family=family,
             enable_thinking=args.enable_thinking,
         )
-        wb.log({f"eval_before/{key}": value for key, value in before.items()}, step=0)
+        wb.log({f"eval_before/{key}": value for key, value in before.items()}, step=start_step)
         print(json.dumps({"event": "eval_before", **before}), flush=True)
 
-        optimizer = torch.optim.AdamW(trainable.values(), lr=args.lr, weight_decay=0.0)
-        order = list(range(len(train_data)))
-        rng = random.Random(args.seed)
-        rng.shuffle(order)
-        cursor = 0
         history: list[dict[str, Any]] = []
-        input_tokens = supervised_tokens = 0
+        saved_ckpts: list[str] = []
+        stop_requested = False
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+        def _on_sigterm(_signum: int, _frame: Any) -> None:
+            nonlocal stop_requested
+            stop_requested = True
+
+        signal.signal(signal.SIGTERM, _on_sigterm)
+        steps_completed = start_step
         torch.cuda.reset_peak_memory_stats()
         torch.cuda.synchronize()
         start = time.perf_counter()
-        model.train()
-        for step in range(1, args.steps + 1):
-            batch = []
-            for _ in range(args.batch_size):
-                if cursor == len(order):
-                    cursor = 0
-                    rng.shuffle(order)
-                batch.append(train_data[order[cursor]])
-                cursor += 1
-            weights = supervision_weights(batch)
-            optimizer.zero_grad(set_to_none=True)
-            weighted_loss = 0.0
-            for example, weight in zip(batch, weights, strict=True):
-                loss = compute_sft_loss(
-                    model,
-                    cuda_batch(example["full"]),
-                    prompt_tokens=example["prompt_tokens"],
-                    completion_only_logits=use_completion_only_logits,
+        try:
+            model.train()
+            for step in range(start_step + 1, args.steps + 1):
+                if stop_requested:
+                    break
+                batch: list[dict[str, Any]] = []
+                if stream is not None:
+                    packs = stream.take_packs(args.batch_size)
+                    for pack in packs:
+                        p_ids = pack["input_ids"]
+                        p_labels = pack["labels"]
+                        sup_count = sum(1 for tok in p_labels[1:] if tok != -100)
+                        if sup_count <= 0:
+                            raise ValueError(f"{pack['id']}: zero supervised tokens after packing")
+                        if len(p_ids) > context_limit:
+                            raise ValueError(
+                                f"Prepared packed input exceeds the model context limit {context_limit}"
+                            )
+                        batch.append(
+                            {
+                                "id": pack["id"],
+                                "full": {
+                                    "input_ids": torch.tensor([p_ids], dtype=torch.long),
+                                    "attention_mask": torch.ones((1, len(p_ids)), dtype=torch.long),
+                                    "labels": torch.tensor([p_labels], dtype=torch.long),
+                                },
+                                "tokens": len(p_ids),
+                                "prompt_tokens": None,
+                                "supervised_tokens": sup_count,
+                            }
+                        )
+                else:
+                    for _ in range(args.batch_size):
+                        if cursor >= len(order):
+                            epoch += 1
+                            order = list(range(len(rows)))
+                            random.Random(args.seed + epoch).shuffle(order)
+                            cursor = 0
+                        row_idx = order[cursor]
+                        cursor += 1
+                        if lazy_mode:
+                            enc_ex = encode(
+                                rows[row_idx],
+                                processor,
+                                vision,
+                                args.max_length,
+                                is_inkling=inkling,
+                                model_family=family,
+                                reasoning_effort=args.reasoning_effort,
+                                enable_thinking=args.enable_thinking,
+                                raw_completion=args.raw_completion,
+                                loss_mode=args.loss_mode,
+                            )
+                            enc_ex.pop("prompt", None)
+                            if enc_ex["tokens"] > context_limit:
+                                raise ValueError(
+                                    f"Prepared input exceeds the model context limit {context_limit}"
+                                )
+                            batch.append(enc_ex)
+                        else:
+                            batch.append(train_data[row_idx])
+
+                weights = supervision_weights(batch)
+                optimizer.zero_grad(set_to_none=True)
+                weighted_loss = 0.0
+                for example, weight in zip(batch, weights, strict=True):
+                    loss = compute_sft_loss(
+                        model,
+                        cuda_batch(example["full"]),
+                        prompt_tokens=(
+                            example.get("prompt_tokens") if use_completion_only_logits else None
+                        ),
+                        completion_only_logits=use_completion_only_logits,
+                    )
+                    if not torch.isfinite(loss):
+                        raise RuntimeError(f"Nonfinite training loss at step {step}")
+                    (loss * weight).backward()
+                    weighted_loss += float(loss.detach().item()) * weight
+                    input_tokens += example["tokens"]
+                    supervised_tokens += example["supervised_tokens"]
+                if lazy_mode:
+                    del batch
+                gradients = [p.grad for p in trainable.values() if p.grad is not None]
+                if not gradients or any(not torch.isfinite(grad).all() for grad in gradients):
+                    raise RuntimeError(f"Missing or nonfinite adapter gradients at step {step}")
+                grad_norm = torch.nn.utils.clip_grad_norm_(
+                    list(trainable.values()), 1.0, error_if_nonfinite=True
                 )
-                if not torch.isfinite(loss):
-                    raise RuntimeError(f"Nonfinite training loss at step {step}")
-                (loss * weight).backward()
-                weighted_loss += float(loss.detach().item()) * weight
-                input_tokens += example["tokens"]
-                supervised_tokens += example["supervised_tokens"]
-            gradients = [p.grad for p in trainable.values() if p.grad is not None]
-            if not gradients or any(not torch.isfinite(grad).all() for grad in gradients):
-                raise RuntimeError(f"Missing or nonfinite adapter gradients at step {step}")
-            grad_norm = torch.nn.utils.clip_grad_norm_(
-                list(trainable.values()), 1.0, error_if_nonfinite=True
-            )
-            if float(grad_norm) == 0:
-                raise RuntimeError(f"Zero adapter gradient at step {step}")
-            optimizer.step()
-            torch.cuda.synchronize()
-            elapsed = time.perf_counter() - start
-            item = {
-                "step": step,
-                "train/loss": weighted_loss,
-                "train/grad_norm": float(grad_norm),
-                "train/input_tokens_per_second": input_tokens / elapsed,
-                "train/supervised_tokens_per_second": supervised_tokens / elapsed,
-                "train/peak_memory_gib": torch.cuda.max_memory_allocated() / 2**30,
-            }
-            history.append(item)
-            wb.log({key: value for key, value in item.items() if key != "step"}, step=step)
-            print(json.dumps({"event": "train", **item}), flush=True)
-        train_seconds = time.perf_counter() - start
+                if float(grad_norm) == 0:
+                    raise RuntimeError(f"Zero adapter gradient at step {step}")
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
+                torch.cuda.synchronize()
+                steps_completed = step
+                elapsed = max(time.perf_counter() - start, 1e-6)
+                item = {
+                    "step": step,
+                    "train/loss": weighted_loss,
+                    "train/grad_norm": float(grad_norm),
+                    "train/input_tokens_per_second": input_tokens / elapsed,
+                    "train/supervised_tokens_per_second": supervised_tokens / elapsed,
+                    "train/peak_memory_gib": torch.cuda.max_memory_allocated() / 2**30,
+                }
+                history.append(item)
+                wb.log({key: value for key, value in item.items() if key != "step"}, step=step)
+                print(json.dumps({"event": "train", **item}), flush=True)
+
+                should_save_ckpt = (
+                    args.save_every > 0 and step % args.save_every == 0
+                ) or stop_requested
+                if should_save_ckpt:
+                    ckpt_state: dict[str, Any] = {
+                        "global_step": step,
+                        "epoch": epoch,
+                        "cursor": cursor,
+                        "input_tokens": input_tokens,
+                        "supervised_tokens": supervised_tokens,
+                    }
+                    if stream is not None:
+                        ckpt_state["packed_stream_state"] = stream.state_dict()
+                    ckpt_path = save_sft_checkpoint(
+                        args.output_dir / "checkpoints",
+                        step=step,
+                        model=model,
+                        optimizer=optimizer,
+                        identity=run_identity,
+                        state=ckpt_state,
+                    )
+                    saved_ckpts.append(str(ckpt_path))
+                    write_json(
+                        args.output_dir / "checkpoint-latest.json",
+                        {"path": str(ckpt_path), "step": step},
+                    )
+                if stop_requested:
+                    break
+        finally:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+
+        train_seconds = max(time.perf_counter() - start, 1e-6)
         delta_sq = 0.0
         changed = 0
         for name, parameter in trainable.items():
@@ -949,7 +1256,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             difference = parameter.detach().float().cpu() - initial[name]
             delta_sq += float(difference.double().square().sum())
             changed += int(torch.count_nonzero(difference))
-        if changed == 0 or delta_sq == 0:
+        if history and (changed == 0 or delta_sq == 0):
             raise RuntimeError("Optimizer completed without changing any LoRA weights")
         after = evaluate(model, eval_data, completion_only_logits=use_completion_only_logits)
         sample_after = generate(
@@ -1019,7 +1326,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             "note": "Generated output is not executed; syntax is not a functional verification score.",
         }
         metrics: dict[str, Any] = {
-            "status": "passed",
+            "status": "stopped_sigterm" if stop_requested else "passed",
             "run_id": run_id,
             "wandb_url": wandb_url,
             "wandb_enabled": wb.enabled,
@@ -1029,11 +1336,19 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             "attn_implementation": attn_implementation,
             "lora_target_preset": resolved_target_preset,
             "init_adapter": str(args.init_adapter) if args.init_adapter is not None else None,
+            "resume": str(args.resume) if args.resume is not None else None,
             "resume_kind": (
-                "adapter-warm-start; fresh optimizer/RNG/dataloader"
-                if args.init_adapter is not None
-                else "fresh-lora"
+                "full-checkpoint-resume"
+                if args.resume is not None
+                else (
+                    "adapter-warm-start; fresh optimizer/RNG/dataloader"
+                    if args.init_adapter is not None
+                    else "fresh-lora"
+                )
             ),
+            "lazy_encode": bool(args.lazy_encode),
+            "pack_sequences": bool(args.pack_sequences),
+            "loss_mode": args.loss_mode,
             "completion_only_logits_active": use_completion_only_logits,
             "dataset_sha256": dataset_hash,
             "eval_before": before,
@@ -1046,12 +1361,16 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             "adapter_reload_atol": 1e-5,
             "adapter_reload_rtol": 1e-5,
             "steps": args.steps,
+            "steps_completed": steps_completed,
+            "checkpoints": saved_ckpts,
             "train_seconds": train_seconds,
             "train_input_tokens": input_tokens,
             "train_supervised_tokens": supervised_tokens,
             "train_input_tokens_per_second": input_tokens / train_seconds,
             "train_supervised_tokens_per_second": supervised_tokens / train_seconds,
-            "train_peak_memory_gib": max(row["train/peak_memory_gib"] for row in history),
+            "train_peak_memory_gib": (
+                max(row["train/peak_memory_gib"] for row in history) if history else 0.0
+            ),
             **vllm_export_metrics,
             "history": history,
             "interpretation": "Infrastructure and adapter-update smoke test; no capability claim.",

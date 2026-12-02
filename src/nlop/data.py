@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import random
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -60,12 +61,13 @@ def resolve_relative_image(data_dir: Path, relative_str: Any, row_id: str) -> tu
 
 
 def load_rows(
-    data_dir: Path | None,
+    data_dir: Path | str | None,
     vision: bool,
     *,
     raw_completion: bool = False,
     prompt_only: bool = False,
     require_eval: bool = True,
+    optional_images: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
     """Load validated JSONL train/eval splits with dedup and symlink-safe image checks."""
     if data_dir is None:
@@ -135,10 +137,21 @@ def load_rows(
         split = "train" if split == "train" else "eval"
 
         image_hash = ""
+        raw_image = row.get("image")
         if vision:
             assert data_dir is not None
-            image_path, image_hash = resolve_relative_image(data_dir, row.get("image"), row["id"])
-            row["image_path"] = image_path
+            if optional_images and (raw_image is None or raw_image == ""):
+                row["image_path"] = None
+                row["has_image"] = False
+            else:
+                image_path, image_hash = resolve_relative_image(data_dir, raw_image, row["id"])
+                row["image_path"] = image_path
+                row["has_image"] = True
+        else:
+            if raw_image is not None and raw_image != "":
+                raise ValueError(f"Non-vision row {row['id']} cannot include 'image'")
+            row["image_path"] = None
+            row["has_image"] = False
 
         extra_image_hashes: list[str] = []
         raw_history = row.get("history")
@@ -178,6 +191,8 @@ def load_rows(
                     resolved_turn["feedback_image"] = None
                 resolved_history.append(resolved_turn)
             row["resolved_history"] = resolved_history
+            if extra_image_hashes:
+                row["has_image"] = True
 
         content = hashlib.sha256((row["prompt"] + "\0" + image_hash).encode("utf-8")).hexdigest()
         if content in content_splits and content_splits[content] != split:
@@ -195,6 +210,26 @@ def load_rows(
     if require_eval and not evaluation:
         raise ValueError("Need at least one train and one validation record")
     return train, evaluation, digest.hexdigest()
+
+
+def load_vlm_rows(
+    data_dir: Path | str | None,
+    *,
+    allow_images: bool = True,
+    optional_images: bool = True,
+    raw_completion: bool = False,
+    prompt_only: bool = False,
+    require_eval: bool = True,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+    """Load VLM or text-only JSONL splits with optional per-row images."""
+    return load_rows(
+        Path(data_dir) if data_dir is not None else None,
+        vision=allow_images,
+        raw_completion=raw_completion,
+        prompt_only=prompt_only,
+        require_eval=require_eval,
+        optional_images=optional_images if allow_images else False,
+    )
 
 
 def load_train_curriculum(
@@ -282,6 +317,247 @@ def assistant_token_labels(prompt_ids: Sequence[int], full_ids: Sequence[int]) -
     if len(prompt_list) >= len(full_list):
         raise ValueError("no supervised assistant tokens")
     return [-100] * len(prompt_list) + full_list[len(prompt_list) :]
+
+
+def build_loss_labels(
+    prompt_ids: Sequence[int],
+    full_ids: Sequence[int],
+    *,
+    loss_mode: str = "assistant",
+) -> list[int]:
+    """Build causal-LM target labels for ``assistant`` or ``full_document`` supervision."""
+    if loss_mode == "assistant":
+        return assistant_token_labels(prompt_ids, full_ids)
+    if loss_mode == "full_document":
+        full_list = list(full_ids)
+        if not full_list:
+            raise ValueError("full_ids cannot be empty")
+        prompt_list = list(prompt_ids)
+        if prompt_list and full_list[: len(prompt_list)] != prompt_list:
+            raise ValueError("full-token sequence does not have the exact prompt-token prefix")
+        return full_list
+    raise ValueError(
+        f"Unsupported loss_mode {loss_mode!r}; expected 'assistant' or 'full_document'"
+    )
+
+
+class PackedSequenceStream:
+    """Streaming, deterministic, resumable sequence packer over JSONL datasets.
+
+    Indexes lightweight byte offsets per line (never pre-tokenizing or loading all
+    epochs into RAM), shuffles per epoch deterministically with ``random.Random(seed + epoch)``,
+    packs multiple records up to ``max_length`` with ``segment_ids`` and ``doc_ids``,
+    and forces ``labels[i] = -100`` at every cross-document segment transition so the
+    final token of document ``k`` never predicts token ``0`` of document ``k + 1``.
+    """
+
+    def __init__(
+        self,
+        paths: Sequence[Path | str],
+        max_length: int,
+        seed: int = 42,
+        *,
+        eos_token_id: int | None = None,
+        encode_fn: Callable[[dict[str, Any]], Mapping[str, Any]] | None = None,
+        row_filter: Callable[[Mapping[str, Any]], bool] | None = None,
+    ) -> None:
+        if isinstance(paths, (str, bytes, Path)) or not isinstance(paths, Sequence) or not paths:
+            raise ValueError("PackedSequenceStream requires a non-empty sequence of JSONL paths")
+        if type(max_length) is not int or max_length < 1:
+            raise ValueError(f"max_length must be a positive int, got {max_length!r}")
+        if type(seed) is not int:
+            raise ValueError(f"seed must be an int, got {seed!r}")
+        if eos_token_id is not None and (type(eos_token_id) is not int or eos_token_id < 0):
+            raise ValueError(
+                f"eos_token_id must be a non-negative int or None, got {eos_token_id!r}"
+            )
+
+        self._paths: list[Path] = [Path(p).resolve(strict=True) for p in paths]
+        self._max_length = max_length
+        self._seed = seed
+        self._eos_token_id = eos_token_id
+        self._encode_fn = encode_fn
+        self._offsets: list[tuple[int, int]] = []
+
+        for file_idx, path in enumerate(self._paths):
+            if not path.is_file():
+                raise FileNotFoundError(f"PackedSequenceStream path is not a regular file: {path}")
+            with path.open("rb") as fh:
+                while True:
+                    offset = fh.tell()
+                    raw = fh.readline()
+                    if not raw:
+                        break
+                    if not raw.strip():
+                        continue
+                    if row_filter is not None:
+                        obj = json.loads(raw.decode("utf-8"))
+                        if not isinstance(obj, dict):
+                            raise ValueError(f"{path.name}: expected a JSON object row")
+                        if not row_filter(obj):
+                            continue
+                    self._offsets.append((file_idx, offset))
+
+        if not self._offsets:
+            raise ValueError("PackedSequenceStream found zero matching records")
+
+        self._epoch = 0
+        self._order = self._shuffled_order(self._epoch)
+        self._doc_cursor = 0
+        self._pending: dict[str, Any] | None = None
+        self._pack_counter = 0
+
+    def _shuffled_order(self, epoch: int) -> list[int]:
+        order = list(range(len(self._offsets)))
+        random.Random(self._seed + epoch).shuffle(order)
+        return order
+
+    def _validate_record(self, rec: Mapping[str, Any]) -> dict[str, Any]:
+        rec_id = rec.get("id")
+        if not isinstance(rec_id, str) or not rec_id.strip():
+            raise ValueError("PackedSequenceStream record requires non-empty string 'id'")
+        raw_ids = rec.get("input_ids")
+        raw_labels = rec.get("labels")
+        if not isinstance(raw_ids, Sequence) or isinstance(raw_ids, (str, bytes)):
+            raise ValueError(f"{rec_id}: 'input_ids' must be a sequence of ints")
+        if not isinstance(raw_labels, Sequence) or isinstance(raw_labels, (str, bytes)):
+            raise ValueError(f"{rec_id}: 'labels' must be a sequence of ints")
+        if len(raw_ids) == 0 or len(raw_ids) != len(raw_labels):
+            raise ValueError(
+                f"{rec_id}: 'input_ids' and 'labels' must be non-empty and equal length"
+            )
+        ids = [int(tok) for tok in raw_ids]
+        labels = [int(tok) for tok in raw_labels]
+        if self._eos_token_id is not None and ids[-1] != self._eos_token_id:
+            ids.append(self._eos_token_id)
+            labels.append(self._eos_token_id)
+        if len(ids) > self._max_length:
+            raise ValueError(
+                f"{rec_id}: {len(ids)} tokens exceeds max_length={self._max_length}; "
+                "no truncation applied"
+            )
+        return {"id": rec_id, "input_ids": ids, "labels": labels}
+
+    def _read_record(self, rec_idx: int) -> dict[str, Any]:
+        file_idx, offset = self._offsets[rec_idx]
+        with self._paths[file_idx].open("rb") as fh:
+            fh.seek(offset)
+            raw = fh.readline()
+        obj = json.loads(raw.decode("utf-8"))
+        if not isinstance(obj, dict):
+            raise ValueError(f"{self._paths[file_idx].name}: expected a JSON object row")
+        if self._encode_fn is not None:
+            obj = dict(self._encode_fn(obj))
+        return self._validate_record(obj)
+
+    def _next_record(self) -> dict[str, Any]:
+        if self._pending is not None:
+            rec = self._pending
+            self._pending = None
+            return rec
+        if self._doc_cursor >= len(self._order):
+            self._epoch += 1
+            self._order = self._shuffled_order(self._epoch)
+            self._doc_cursor = 0
+        rec_idx = self._order[self._doc_cursor]
+        self._doc_cursor += 1
+        return self._read_record(rec_idx)
+
+    def _next_pack(self) -> dict[str, Any]:
+        p_ids: list[int] = []
+        p_labels: list[int] = []
+        p_segs: list[int] = []
+        p_docs: list[str] = []
+
+        while True:
+            rec = self._next_record()
+            if p_ids and len(p_ids) + len(rec["input_ids"]) > self._max_length:
+                self._pending = rec
+                break
+            seg_id = len(p_docs)
+            rec_labels = list(rec["labels"])
+            # Force -100 at cross-document segment transition so doc k never predicts doc k+1[0].
+            if seg_id > 0:
+                rec_labels[0] = -100
+            p_ids.extend(rec["input_ids"])
+            p_labels.extend(rec_labels)
+            p_segs.extend([seg_id] * len(rec["input_ids"]))
+            p_docs.append(rec["id"])
+            if len(p_ids) >= self._max_length:
+                break
+
+        pack_id = f"pack-{self._pack_counter:06d}"
+        self._pack_counter += 1
+        supervised = sum(1 for tok in p_labels[1:] if tok != -100)
+        return {
+            "id": pack_id,
+            "input_ids": p_ids,
+            "labels": p_labels,
+            "segment_ids": p_segs,
+            "doc_ids": p_docs,
+            "supervised_tokens": supervised,
+        }
+
+    def take_packs(self, n: int) -> list[dict[str, Any]]:
+        """Yield the next ``n`` packed sequences deterministically."""
+        if type(n) is not int or n < 0:
+            raise ValueError(f"n must be a non-negative int, got {n!r}")
+        return [self._next_pack() for _ in range(n)]
+
+    def __iter__(self) -> PackedSequenceStream:
+        return self
+
+    def __next__(self) -> dict[str, Any]:
+        return self._next_pack()
+
+    def state_dict(self) -> dict[str, Any]:
+        """Return strictly JSON-serializable cursor state for exact bitwise resume."""
+        return {
+            "version": 1,
+            "seed": self._seed,
+            "max_length": self._max_length,
+            "eos_token_id": self._eos_token_id,
+            "num_records": len(self._offsets),
+            "epoch": self._epoch,
+            "doc_cursor": self._doc_cursor,
+            "pack_counter": self._pack_counter,
+            "pending": copy.deepcopy(self._pending),
+        }
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        """Restore exact epoch, shuffled order, doc_cursor, and pending buffer."""
+        if not isinstance(state, Mapping) or state.get("version") != 1:
+            raise ValueError("Invalid PackedSequenceStream state_dict version")
+        if state.get("seed") != self._seed:
+            raise ValueError("PackedSequenceStream state seed mismatch")
+        if state.get("max_length") != self._max_length:
+            raise ValueError("PackedSequenceStream state max_length mismatch")
+        if state.get("eos_token_id") != self._eos_token_id:
+            raise ValueError("PackedSequenceStream state eos_token_id mismatch")
+        if state.get("num_records") != len(self._offsets):
+            raise ValueError("PackedSequenceStream state num_records mismatch")
+        epoch = state.get("epoch")
+        doc_cursor = state.get("doc_cursor")
+        pack_counter = state.get("pack_counter")
+        if type(epoch) is not int or epoch < 0:
+            raise ValueError("Invalid PackedSequenceStream state epoch")
+        if type(doc_cursor) is not int or not 0 <= doc_cursor <= len(self._offsets):
+            raise ValueError("Invalid PackedSequenceStream state doc_cursor")
+        if type(pack_counter) is not int or pack_counter < 0:
+            raise ValueError("Invalid PackedSequenceStream state pack_counter")
+        pending = state.get("pending")
+        if pending is not None:
+            if not isinstance(pending, Mapping):
+                raise ValueError("Invalid PackedSequenceStream state pending record")
+            pending_validated = self._validate_record(pending)
+        else:
+            pending_validated = None
+
+        self._epoch = epoch
+        self._order = self._shuffled_order(epoch)
+        self._doc_cursor = doc_cursor
+        self._pack_counter = pack_counter
+        self._pending = pending_validated
 
 
 def supervision_weights(examples: Sequence[Mapping[str, Any]]) -> list[float]:
