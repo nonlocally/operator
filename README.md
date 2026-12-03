@@ -1,6 +1,31 @@
-# nonlocally/operator (`nlop`)
+<div align="center">
 
-**Single-node LoRA SFT and Online RL (GRPO) for large MoE models — from `0.8B` to `595B` on `1–8` GPUs.**
+<a href="https://nonlocally.com">
+  <img src="docs/assets/nonlocally-logo.svg" alt="nonlocally" width="240" />
+</a>
+
+<h1>operator (<code>nlop</code>)</h1>
+
+<p><strong>Single-node LoRA SFT and Online RL (GRPO) for large MoE models — from <code>0.8B</code> to <code>595B</code> on <code>1–8</code> GPUs.</strong></p>
+
+<p>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0000f3?style=flat-square" alt="License: MIT" /></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-v0.1.0-111827?style=flat-square" alt="Version: v0.1.0" /></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" /></a>
+  <a href="#pick-your-workflow"><img src="https://img.shields.io/badge/GPUs-1--8%20Single%20Node-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="1-8 GPUs Single Node" /></a>
+  <a href="#install"><img src="https://img.shields.io/badge/core%20deps-0%20(stdlib)-10B981?style=flat-square" alt="Core Deps: 0 (stdlib)" /></a>
+</p>
+
+<p>
+  <a href="#install">Install</a> &bull;
+  <a href="#quickstart">5-Min Quickstart</a> &bull;
+  <a href="#2-wrap-your-own-verifier-in-10-lines">Custom Verifier</a> &bull;
+  <a href="#pick-your-workflow">Workflows</a> &bull;
+  <a href="#benchmarks--verified-hardware-runs-single-node-nvidia-b200">Benchmarks</a> &bull;
+  <a href="#deep-dive-docs--examples">Docs</a>
+</p>
+
+</div>
 
 `nlop` (`nonlocally-operator`, MIT License) lets you run LoRA SFT/RFT and vLLM-backed Online Dr. GRPO on a single machine—without Ray clusters, silent MoE router drift between rollout and training, or broken reward pipelines.
 
