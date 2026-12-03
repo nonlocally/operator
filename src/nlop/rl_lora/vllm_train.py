@@ -55,6 +55,7 @@ import errno
 import hashlib
 import io
 import json
+import logging
 import math
 import os
 import random
@@ -128,6 +129,10 @@ TIS_MODES = ("clipped", "off")
 REWARD_BACKENDS = ("http", "spool", "in_process")
 PARITY_GATE_MODES = ("fail", "warn")
 CONTROL_FAULT_MODES = ("abort", "exclude")
+DEFAULT_STAGING_KEEP_LAST = 3
+
+_LOGGER = logging.getLogger(__name__)
+_STAGING_ADAPTER_DIR_RE = re.compile(r"^(hf|vllm)_v(\d+)$")
 
 _CORE_CHECKPOINT_FILES = {
     "adapter/adapter_config.json",
@@ -354,6 +359,16 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_false",
     )
     parser.add_argument("--export-vllm-adapter", action="store_true", default=True)
+    parser.add_argument(
+        "--staging-keep-last",
+        type=int,
+        default=DEFAULT_STAGING_KEEP_LAST,
+        help=(
+            "Keep only the newest N versioned hot-reload adapter directories under "
+            "<output_dir>/staging/ (0 disables pruning; prevents ~130 GB/run disk "
+            "bloat during multi-hundred-step RL)."
+        ),
+    )
     parser.add_argument("--save-every", type=int, default=10)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--sanity-probe", action="store_true")
@@ -440,6 +455,8 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("--stop-after must be in 1..steps")
     if args.warmup_steps < 0:
         parser.error("--warmup-steps must be >= 0")
+    if args.staging_keep_last < 0:
+        parser.error("--staging-keep-last must be >= 0")
 
     if args.lora_alpha is None:
         args.lora_alpha = args.lora_rank * 2
@@ -1073,6 +1090,87 @@ def save_named_hf_adapter(model: Any, dest_dir: Path, *, adapter_name: str = "de
     save_file(state_dict, str(dest / "adapter_model.safetensors"))
     (dest / "adapter_config.json").write_bytes(_json_bytes(cfg))
     return dest
+
+
+def prune_staging_adapters(
+    staging_dir: Path,
+    *,
+    keep_last: int,
+    protected: set[Path] | None = None,
+) -> list[Path]:
+    """Prune superseded versioned staging adapter directories under ``staging_dir``.
+
+    Matches versioned hot-reload adapter subdirectories created by RL trainers
+    (``hf_vNNNNNN`` and ``vllm_vNNNNNN``), keeping the newest ``keep_last``
+    versions of each prefix plus any explicitly ``protected`` paths.
+
+    When ``keep_last <= 0``, pruning is disabled and ``[]`` is returned.
+    Removal errors (``OSError``) are logged as warnings and skipped so transient
+    filesystem or NFS hiccups never crash a live RL training step.
+    """
+    if isinstance(keep_last, bool):
+        raise TypeError(f"keep_last must be an integer, got bool ({keep_last!r})")
+    if keep_last <= 0:
+        return []
+
+    staging_root = Path(staging_dir)
+    if not staging_root.is_dir():
+        return []
+
+    protected_paths: set[Path] = set()
+    if protected:
+        for item in protected:
+            p = Path(item)
+            protected_paths.add(p)
+            with contextlib.suppress(OSError):
+                protected_paths.add(p.resolve())
+
+    try:
+        entries = list(staging_root.iterdir())
+    except OSError as exc:
+        _LOGGER.warning("Failed to list staging adapter directory %s: %s", staging_root, exc)
+        return []
+
+    grouped: dict[str, list[tuple[int, str, Path]]] = {}
+    for entry in entries:
+        match = _STAGING_ADAPTER_DIR_RE.fullmatch(entry.name)
+        if match is None:
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+        except OSError as exc:
+            _LOGGER.warning("Failed to inspect staging entry %s: %s", entry, exc)
+            continue
+        prefix = match.group(1)
+        version = int(match.group(2))
+        grouped.setdefault(prefix, []).append((version, entry.name, entry))
+
+    prune_candidates: list[tuple[int, str, str, Path]] = []
+    for prefix, items in grouped.items():
+        items.sort(key=lambda rec: (rec[0], rec[1]))
+        if len(items) <= keep_last:
+            continue
+        for version, name, path in items[:-keep_last]:
+            prune_candidates.append((version, prefix, name, path))
+
+    prune_candidates.sort(key=lambda rec: (rec[0], rec[1], rec[2]))
+
+    removed: list[Path] = []
+    for _version, _prefix, _name, candidate in prune_candidates:
+        candidate_keys = {candidate}
+        with contextlib.suppress(OSError):
+            candidate_keys.add(candidate.resolve())
+        if candidate_keys & protected_paths:
+            continue
+        try:
+            shutil.rmtree(candidate, ignore_errors=False)
+        except OSError as exc:
+            _LOGGER.warning("Failed to prune staging adapter directory %s: %s", candidate, exc)
+            continue
+        removed.append(candidate)
+
+    return removed
 
 
 def _json_bytes(value: Any) -> bytes:
@@ -2736,7 +2834,12 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
         project=args.wandb_project,
         entity=args.wandb_entity,
         name=args.wandb_run_name or args.run_name,
-        config={**run_identity, "run_name": args.run_name, "vllm_health": vllm_health},
+        config={
+            **run_identity,
+            "run_name": args.run_name,
+            "staging_keep_last": args.staging_keep_last,
+            "vllm_health": vllm_health,
+        },
     )
 
     atomic_write_json(
@@ -2748,6 +2851,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             "attn_implementation": attn_implementation,
             "resolved_fp8_mode": resolved_fp8_mode,
             "image_processor_kwargs": img_proc_kwargs,
+            "staging_keep_last": args.staging_keep_last,
             "load_seconds": round(load_s, 2),
             "resumed_from": str(args.resume) if args.resume else None,
             "vllm_health": vllm_health,
@@ -2854,6 +2958,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
     consecutive_control_faults = 0
     probe_report: dict[str, Any] | None = None
     vllm_v0_path = active_vllm_dir
+    last_loaded_vllm_dir: Path | None = None
     t_run0 = time.perf_counter()
     torch.cuda.reset_peak_memory_stats()
 
@@ -2901,6 +3006,15 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 f"{args.vllm_url.rstrip('/')}/generate", vllm_req, timeout=args.vllm_timeout
             )
             t_roll = float(vllm_resp["elapsed_seconds"])
+            last_loaded_vllm_dir = active_vllm_dir
+            protected_after_rollout: set[Path] = {active_vllm_dir}
+            if args.sanity_probe and int(cursor_state["policy_version"]) < 1:
+                protected_after_rollout.add(vllm_v0_path)
+            prune_staging_adapters(
+                staging_dir,
+                keep_last=args.staging_keep_last,
+                protected=protected_after_rollout,
+            )
 
             # 2. Canonical reward scoring (never routing truncated prose; abort-never-zero)
             t_sc0 = time.perf_counter()
@@ -2993,6 +3107,15 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                         raise RuntimeError(
                             f"Hot LoRA reload did not change vLLM logprobs: {probe_report}"
                         )
+
+                protected_after_export: set[Path] = {active_vllm_dir}
+                if last_loaded_vllm_dir is not None:
+                    protected_after_export.add(last_loaded_vllm_dir)
+                prune_staging_adapters(
+                    staging_dir,
+                    keep_last=args.staging_keep_last,
+                    protected=protected_after_export,
+                )
 
             cursor_state["global_step"] = global_step
             cursor_state["evaluator_identity"] = identity_box["evaluator_identity"]
@@ -3116,6 +3239,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
         "token_norm": args.resolved_token_norm,
         "r3_mode": effective_r3_mode,
         "tis_mode": args.tis_mode,
+        "staging_keep_last": args.staging_keep_last,
         "steps_completed": len(history),
         "global_step": cursor_state["global_step"],
         "policy_version": cursor_state["policy_version"],

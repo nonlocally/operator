@@ -96,6 +96,7 @@ from nlop.rl_lora.vllm_backend import (
 from nlop.rl_lora.vllm_train import (
     ADVANTAGE_NORM_MODES,
     CONTROL_FAULT_MODES,
+    DEFAULT_STAGING_KEEP_LAST,
     PARITY_GATE_MODES,
     R3_MODES,
     REWARD_BACKENDS,
@@ -106,6 +107,7 @@ from nlop.rl_lora.vllm_train import (
     completion_logprobs_fast,
     cosine_warmup_lr_multiplier,
     dr_grpo_sequence_loss,
+    prune_staging_adapters,
     resolve_token_norm,
 )
 from nlop.telemetry import OptionalWandbLogger, append_jsonl, atomic_write_json
@@ -252,6 +254,16 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--no-gradient-checkpointing", dest="gradient_checkpointing", action="store_false"
     )
     parser.add_argument("--export-vllm-adapter", action="store_true", default=True)
+    parser.add_argument(
+        "--staging-keep-last",
+        type=int,
+        default=DEFAULT_STAGING_KEEP_LAST,
+        help=(
+            "Keep only the newest N versioned hot-reload adapter directories under "
+            "<output_dir>/staging/ (0 disables pruning; prevents ~130 GB/run disk "
+            "bloat during multi-hundred-step RL)."
+        ),
+    )
     parser.add_argument("--save-every", type=int, default=10)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--sanity-probe", action="store_true")
@@ -329,6 +341,8 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("--stop-after must be in 1..steps")
     if args.warmup_steps < 0:
         parser.error("--warmup-steps must be >= 0")
+    if args.staging_keep_last < 0:
+        parser.error("--staging-keep-last must be >= 0")
 
     if args.lora_alpha is None:
         args.lora_alpha = args.lora_rank * 2
@@ -1108,13 +1122,23 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                     vllm_client.unload_lora_adapter(vllm_v0_name)
                 vllm_client.load_lora_adapter(vllm_v0_name, active_vllm_dir, load_inplace=False)
                 active_adapter_name = vllm_v0_name
+                prune_staging_adapters(
+                    staging_dir,
+                    keep_last=args.staging_keep_last,
+                    protected={active_vllm_dir},
+                )
 
                 reward_backend = build_reward_backend(args)
                 wb = OptionalWandbLogger.create(
                     project=args.wandb_project,
                     entity=args.wandb_entity,
                     name=args.wandb_run_name or args.run_name,
-                    config={**run_identity, "run_name": args.run_name, "vllm_health": vllm_health},
+                    config={
+                        **run_identity,
+                        "run_name": args.run_name,
+                        "staging_keep_last": args.staging_keep_last,
+                        "vllm_health": vllm_health,
+                    },
                 )
                 atomic_write_json(
                     output_dir / "config.json",
@@ -1136,6 +1160,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                             else 0.0
                         ),
                         "image_processor_kwargs": img_proc_kwargs,
+                        "staging_keep_last": args.staging_keep_last,
                         "load_seconds": round(load_s, 2),
                         "load_stats": built["load_stats"],
                         "resumed_from": str(args.resume) if args.resume else None,
@@ -1686,6 +1711,11 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                             )
                         active_adapter_name = new_adapter_name
                         active_vllm_dir = vllm_cur
+                        prune_staging_adapters(
+                            staging_dir,
+                            keep_last=args.staging_keep_last,
+                            protected={active_vllm_dir},
+                        )
                     except BaseException as exc:
                         sync_status = {
                             "status": "error",
@@ -1864,6 +1894,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 "model": str(args.model),
                 "model_family": family.name,
                 "world_size": world_size,
+                "staging_keep_last": args.staging_keep_last,
                 "steps_completed": int(cursor_state["global_step"]),
                 "optimizer_steps": int(cursor_state["optimizer_steps"]),
                 "policy_version": int(cursor_state["policy_version"]),
