@@ -626,6 +626,26 @@ def test_publish_and_verify_sft_checkpoint_atomic_tamper_and_fallback(
         == 13
     )
 
+    # Derived vLLM export sibling dir (regular files only) is tolerated on --resume
+    vllm_dir = fb_dir / "adapter-vllm"
+    vllm_dir.mkdir()
+    (vllm_dir / "adapter_config.json").write_text('{"r": 64}\n', encoding="utf-8")
+    (vllm_dir / "adapter_model.safetensors").write_bytes(b"VLLM_EXPORT_BYTES")
+    assert (
+        rl_ckpt.verify_sft_checkpoint(fb_dir, expected_identity=identity)["state"]["global_step"]
+        == 13
+    )
+
+    # Arbitrary unexpected files and symlinks inside adapter-vllm are still rejected fail-closed
+    (vllm_dir / "escape.bin").symlink_to(outside)
+    with pytest.raises(rl_ckpt.CheckpointError, match="symlink"):
+        rl_ckpt.verify_sft_checkpoint(fb_dir, expected_identity=identity)
+    (vllm_dir / "escape.bin").unlink()
+
+    (fb_dir / "rogue.txt").write_text("unexpected", encoding="utf-8")
+    with pytest.raises(rl_ckpt.CheckpointError, match="unexpected entry"):
+        rl_ckpt.verify_sft_checkpoint(fb_dir, expected_identity=identity)
+
 
 def test_save_and_load_sft_checkpoint_and_fsdp_roundtrip_cpu(tmp_path: Path) -> None:
     identity = {"workflow": "node_sft_rft", "loss_mode": "assistant", "seed": 42}

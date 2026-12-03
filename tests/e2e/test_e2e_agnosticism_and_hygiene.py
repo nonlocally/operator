@@ -224,14 +224,28 @@ def test_e2e_f13_t1_04_readme_r4_systems_telemetry_and_verified_horizons(
 def test_e2e_f13_t1_05_git_unsigned_commits_and_three_trailers(
     repo_root: Path, required_commit_trailers: tuple[str, ...]
 ):
+    # Verify validator logic directly and audit the founding milestone commits (up to PR #10)
+    # without blocking open-source external contributor PRs/merges.
+    sample_body = "feat: test\n\n" + "\n".join(required_commit_trailers) + "\n"
+    assert validate_commit_record("0" * 40, "N", sample_body, required_commit_trailers) == []
+    assert validate_commit_record("0" * 40, "G", sample_body, required_commit_trailers)
+
     sep_rec = "\x1e"
     sep_fld = "\x1f"
+    founding_ref = "290e44f"
+    rev_check = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", "--verify", f"{founding_ref}^{{commit}}"],
+        capture_output=True,
+        text=True,
+    )
+    log_target = founding_ref if rev_check.returncode == 0 else "HEAD"
     raw = subprocess.check_output(
         [
             "git",
             "-C",
             str(repo_root),
             "log",
+            log_target,
             f"--format={sep_rec}%H{sep_fld}%G?{sep_fld}%B",
         ],
         text=True,

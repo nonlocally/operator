@@ -56,7 +56,10 @@ def resolve_relative_image(data_dir: Path, relative_str: Any, row_id: str) -> tu
         raise ValueError(f"Image must be a relative path: {row_id}")
     image_path = (data_dir / relative).resolve(strict=True)
     if not image_path.is_relative_to(data_dir):
-        raise ValueError(f"Image escapes data directory: {row_id}")
+        raise ValueError(
+            f"Image escapes data directory: {row_id} "
+            "(copy or hardlink images inside --data-dir instead of using external symlinks)"
+        )
     return image_path, hashlib.sha256(image_path.read_bytes()).hexdigest()
 
 
@@ -80,7 +83,10 @@ def load_rows(
         data_dir = Path(data_dir).resolve(strict=True)
         files = sorted(data_dir.glob("*.jsonl"))
         if not files:
-            raise ValueError(f"No root-level *.jsonl files in {data_dir}")
+            raise ValueError(
+                f"No root-level *.jsonl files in {data_dir} "
+                "(expected root-level JSONL files such as train.jsonl / eval.jsonl)"
+            )
         rows = []
         for path in files:
             for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):

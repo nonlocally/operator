@@ -115,21 +115,55 @@ python -I -S -c "import sys, operator; sys.path.insert(0, 'src'); import nlop; a
 
 ## Quickstart
 
-Inspect workflow contracts without a GPU or ML dependencies:
+### 1. Zero-GPU Verification (30 Seconds)
+
+Inspect workflow contracts and run both built-in `RewardServer` self-tests without a GPU or ML dependencies:
 
 ```bash
 nlop-workflows --list
 nlop-workflows --workflow node_online_grpo --json
-```
 
-Run both zero-friction CPU `RewardServer` example self-tests:
-
-```bash
 python examples/math_verifiable/reward_server.py --self-test
 python examples/code_sandbox/reward_server.py --self-test
 ```
 
-Serve a custom scorer with `nlop.RewardServer` (minimal ~10-line integration):
+### 2. 5-Minute 1-GPU Quickstart (Public Model, `>=16 GB` VRAM)
+
+Run a real 1-GPU LoRA SFT smoke run on `Qwen/Qwen2.5-0.5B-Instruct` using `nlop-sft`'s built-in synthetic arithmetic-to-code dataset (no external dataset download required), then run 1-GPU verifiable RL against `examples/math_verifiable`:
+
+```bash
+# Step 1 (1 GPU, ~1 min): 20-step LoRA SFT with automatic reload parity check
+nlop-sft \
+  --model Qwen/Qwen2.5-0.5B-Instruct \
+  --revision 7ae557604adf67be50417f59c2c2f167def9a775 \
+  --run-name quickstart-sft \
+  --output-dir runs/quickstart-sft \
+  --steps 20 --lora-rank 16 --save-every 10
+
+# Optional: add --wandb-entity <org> --wandb-project <proj> to stream metrics to W&B.
+# To resume from a saved step checkpoint, pass --resume runs/quickstart-sft/checkpoints/step_000010
+# (note: --resume and --init-adapter are mutually exclusive).
+
+# Step 2 (Terminal 1, CPU): start the verifiable math RewardServer with control probes
+python -m examples.math_verifiable.reward_server --host 127.0.0.1 --port 8788
+
+# Step 3 (Terminal 2, 1 GPU): run 1-GPU verifiable policy-gradient RL against the RewardServer
+nlop-rl \
+  --model Qwen/Qwen2.5-0.5B-Instruct \
+  --revision 7ae557604adf67be50417f59c2c2f167def9a775 \
+  --data-dir examples/math_verifiable \
+  --run-name quickstart-math-rl \
+  --output-dir runs/quickstart-math-rl \
+  --reward-backend http --reward-url http://127.0.0.1:8788 \
+  --steps 10 --group-size 4 --lora-rank 16
+```
+
+> **Practical Tips (`nlop-sft` / `nlop-rl-vllm` / `nlop-node-grpo`):**
+> - **Data layout:** `--data-dir` loads all root-level `*.jsonl` files (`split: "train"` and `split: "eval"` required unless `--prompt-only`). Relative image paths must stay inside `--data-dir` (use copies or hardlinks rather than symlinks pointing outside `--data-dir`).
+> - **LoRA rank & W&B:** `nlop-sft` accepts `--lora-rank` in `1..128` (`--lora-alpha` defaults to `2 * rank`). Install `[train]` for optional `wandb` logging.
+> - **Disk hygiene on long online GRPO runs:** `nlop-rl-vllm` and `nlop-node-grpo` default to `--staging-keep-last 3`, automatically pruning superseded hot-reload adapter directories under `staging/` so multi-hundred-step RL runs stay bounded on disk.
+
+### 3. Build a Custom `RewardServer` (~10 Lines)
 
 ```python
 from nlop import ControlProbe, RewardCandidateResult, RewardServer
@@ -150,7 +184,7 @@ with RewardServer(score_fn, controls=probes, host="127.0.0.1", port=8787) as srv
     srv.serve()
 ```
 
-Launch a split-node single-node Online Dr. GRPO run (`TP4+FSDP4`) against the built-in verifiable math `RewardServer`:
+### 4. Multi-GPU Single-Node Online Dr. GRPO (`TP4+FSDP4`, 8 GPUs)
 
 ```bash
 # Terminal 1 (CPU): start verifiable math RewardServer with control probes
@@ -163,7 +197,8 @@ torchrun --standalone --nproc_per_node=4 -m nlop.node_lora.fsdp_grpo \
   --curriculum-jsonl examples/math_verifiable/sample_tasks.jsonl \
   --output-dir runs/math-grpo --vllm-url http://127.0.0.1:8000 \
   --reward-backend http --reward-url http://127.0.0.1:8788 \
-  --r3-mode replay --tis-mode clipped --parity-gate fail --on-control-fault abort
+  --r3-mode replay --tis-mode clipped --parity-gate fail --on-control-fault abort \
+  --staging-keep-last 3
 ```
 
 ---

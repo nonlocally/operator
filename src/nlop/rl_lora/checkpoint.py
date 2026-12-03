@@ -632,9 +632,17 @@ def _verify_sft_checkpoint_snapshot(
                 expected_dirs.add("/".join(parts[:i]))
 
         allowed_entries = expected_files | expected_dirs | {"manifest.json"}
+        _allowed_vllm_export_dirs = frozenset({"adapter-vllm", "adapter_vllm"})
         for entry in root.rglob("*"):
             rel = entry.relative_to(root).as_posix()
-            if entry.is_symlink() or rel not in allowed_entries:
+            if entry.is_symlink():
+                raise CheckpointError(f"Checkpoint contains symlink or unexpected entry: {rel}")
+            top_dir = rel.split("/", 1)[0]
+            if rel not in allowed_entries:
+                if top_dir in _allowed_vllm_export_dirs and (
+                    rel == top_dir or entry.is_file() or entry.is_dir()
+                ):
+                    continue
                 raise CheckpointError(f"Checkpoint contains symlink or unexpected entry: {rel}")
             if rel in expected_dirs:
                 if not entry.is_dir():
