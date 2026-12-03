@@ -1,8 +1,8 @@
 # nonlocally/operator (`nlop`)
 
-**Single-node frontier MoE post-training and exact-parity Online RL — from `0.8B` to `595B` on `1–8` GPUs.**
+**Single-node LoRA SFT and Online RL (GRPO) for large MoE models — from `0.8B` to `595B` on `1–8` GPUs.**
 
-`nlop` (`nonlocally-operator` v0.1.0, MIT License) is a domain- and paper-agnostic ML systems library for LoRA SFT/RFT and Online Dr. GRPO across any verifiable domain (math, code, multimodal reasoning, science, robotics). It removes multi-node orchestration overhead, prevents silent MoE router-flip drift between inference and learner engines, and enforces fail-closed reward verification so infrastructure faults never become silent `0.0` rewards.
+`nlop` (`nonlocally-operator` v0.1.0, MIT License) is a lightweight ML systems library for LoRA SFT/RFT and Online Dr. GRPO on dense and MoE models across verifiable domains (math, code, multimodal reasoning, science, robotics). It removes multi-node orchestration overhead, prevents silent MoE router-flip drift between vLLM rollouts and PyTorch training, and enforces fail-closed reward verification so infrastructure faults never become silent `0.0` rewards.
 
 ---
 
@@ -12,7 +12,7 @@
    - Distribution name `nonlocally-operator` (`requires-python >=3.11`) declares `dependencies = []`.
    - Top-level `import nlop` uses PEP-562 lazy exports (`src/nlop/__init__.py`) and pure-stdlib core modules—never pulling `torch`, `transformers`, `peft`, `safetensors`, `numpy`, `PIL`, `wandb`, or `vllm` at import time or during CLI `--help` / `nlop-workflows` inspection.
    - Package name `nlop` is strictly disjoint from Python's stdlib `import operator`.
-2. **Exact-Parity Cross-Engine MoE RL**:
+2. **Router-Matched, Parity-Gated Online MoE RL**:
    - `CheckpointSafeR3` supports unified `sigmoid` and `softmax` top-$k$ router replay, `>256` experts (`uint16` routed-expert codecs), and a LIFO backward stack for `use_reentrant=False` gradient checkpointing.
    - Dr. GRPO (`r - group_mean`, fixed `B * G` denominator, `T = 1.0` Schulman K3 reference KL) pairs with Truncated Importance Sampling (`tis_clipped_pg`) and a fail-closed cross-engine K3 KL parity gate that refuses to train on drifted inference-vs-learner logprobs.
 3. **Single-Node 8-GPU FSDP2 + Packed-Expert Stack**:

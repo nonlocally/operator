@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "nonlocally-operator"
 version = "0.1.0"
-description = "Domain-agnostic single-node frontier MoE post-training and exact-parity Online RL systems library"
+description = "Single-node LoRA SFT and Online RL (GRPO) for large MoE models"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
