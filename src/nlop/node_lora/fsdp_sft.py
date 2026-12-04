@@ -40,11 +40,18 @@ from nlop.data import (
     _DEFAULT_OWNED_OUTPUT_NAMES,
     PackedSequenceStream,
     build_loss_labels,
+    extract_row_system_prompt,
+    extract_row_tool_declarations,
     load_rows,
     prepare_output_directory,
 )
 from nlop.inkling import (
     ATTN_IMPLEMENTATIONS,
+    INKLING_END_MESSAGE_TOKEN,
+    INKLING_END_SAMPLING_TOKEN,
+    INKLING_MODEL_MARKER,
+    INKLING_TEXT_MARKER,
+    build_inkling_multiturn_hf_prompt,
     history_clean_text,
 )
 from nlop.inkling import (
@@ -58,6 +65,7 @@ from nlop.model_families import (
     build_image_processor_kwargs,
     detect_model_family,
     render_family_sft_pair,
+    resolve_inkling_effort,
     resolve_model_family,
 )
 from nlop.node_lora.fsdp_loader import (
@@ -470,49 +478,131 @@ def encode_node_sft_example(
     history = row.get("resolved_history")
     if history is None:
         history = row.get("history") or []
+    system_prompt = extract_row_system_prompt(row, row_id=str(row.get("id", "")))
+    tool_declarations = extract_row_tool_declarations(row, row_id=str(row.get("id", "")))
     extra_image_paths: list[str] = []
 
-    first_content: Any = (
-        [{"type": "image"}, {"type": "text", "text": row["prompt"]}]
-        if row_has_image
-        else row["prompt"]
-    )
-    prompt_messages: list[dict[str, Any]] = [{"role": "user", "content": first_content}]
-    for turn in history:
-        prompt_messages.append({"role": "assistant", "content": history_clean_text(turn)})
-        fb_img = turn.get("feedback_image")
-        if fb_img and not vision:
+    if family.is_inkling and (
+        history or system_prompt is not None or tool_declarations is not None
+    ):
+        eff = resolve_inkling_effort(reasoning_effort, enable_thinking=enable_thinking)
+        prompt_text, extra_image_paths = build_inkling_multiturn_hf_prompt(
+            str(row["prompt"]),
+            history,
+            reasoning_effort=eff,
+            include_initial_image=row_has_image,
+            system_prompt=system_prompt,
+            tool_declarations=tool_declarations,
+        )
+        if not vision and extra_image_paths:
             raise ValueError(f"Non-vision row {row['id']} history cannot include 'feedback_image'")
-        if vision and fb_img:
-            extra_image_paths.append(str(fb_img))
-            user_content: Any = [
-                {"type": "image"},
-                {"type": "text", "text": str(turn["feedback_text"])},
-            ]
+        if raw_completion:
+            completion = str(row["target"])
+            if not completion.endswith(INKLING_END_SAMPLING_TOKEN):
+                completion = completion + INKLING_END_SAMPLING_TOKEN
+            full_text = prompt_text + completion
         else:
-            user_content = str(turn["feedback_text"])
-        prompt_messages.append({"role": "user", "content": user_content})
-
-    if family.name == "glm5_next":
-        prompt_text, full_text = render_glm5_sft_pair(
-            processor,
-            prompt_messages,
-            str(row["target"]),
-            reasoning_effort=reasoning_effort,
-            raw_completion=raw_completion,
-            clear_thinking=True,
-        )
+            full_text = (
+                prompt_text
+                + f"{INKLING_MODEL_MARKER}{INKLING_TEXT_MARKER}"
+                + str(row["target"])
+                + f"{INKLING_END_MESSAGE_TOKEN}{INKLING_END_SAMPLING_TOKEN}"
+            )
     else:
-        prompt_text, full_text = render_family_sft_pair(
-            family,
-            processor,
-            prompt_messages,
-            str(row["target"]),
-            reasoning_effort=reasoning_effort,
-            enable_thinking=enable_thinking,
-            raw_completion=raw_completion,
-            preserve_thinking=False if (history and family.supports_preserve_thinking) else None,
+        first_content: Any = (
+            [{"type": "image"}, {"type": "text", "text": row["prompt"]}]
+            if row_has_image
+            else row["prompt"]
         )
+        prompt_messages: list[dict[str, Any]] = []
+        if system_prompt is not None:
+            prompt_messages.append({"role": "system", "content": system_prompt})
+        prompt_messages.append({"role": "user", "content": first_content})
+        for turn in history:
+            if turn.get("tool_call") is not None or turn.get("tool_result") is not None:
+                tool_call = turn["tool_call"]
+                if isinstance(tool_call, Mapping):
+                    t_name = str(tool_call.get("name") or turn.get("tool_name") or "")
+                    t_args = (
+                        tool_call["args"] if "args" in tool_call else tool_call.get("arguments", {})
+                    )
+                    prompt_messages.append(
+                        {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "type": "function",
+                                    "function": {"name": t_name, "arguments": t_args},
+                                }
+                            ],
+                        }
+                    )
+                else:
+                    t_name = str(turn.get("tool_name") or "")
+                    prompt_messages.append({"role": "assistant", "content": str(tool_call)})
+                t_res = turn["tool_result"]
+                t_res_str = t_res if isinstance(t_res, str) else json.dumps(t_res, sort_keys=True)
+                prompt_messages.append({"role": "tool", "name": t_name, "content": t_res_str})
+                fb_img = turn.get("feedback_image")
+                if fb_img and not vision:
+                    raise ValueError(
+                        f"Non-vision row {row['id']} history cannot include 'feedback_image'"
+                    )
+                fb_text = turn.get("feedback_text")
+                if vision and fb_img:
+                    extra_image_paths.append(str(fb_img))
+                    prompt_messages.append(
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "image"},
+                                {"type": "text", "text": str(fb_text or "")},
+                            ],
+                        }
+                    )
+                elif fb_text:
+                    prompt_messages.append({"role": "user", "content": str(fb_text)})
+            else:
+                prompt_messages.append({"role": "assistant", "content": history_clean_text(turn)})
+                fb_img = turn.get("feedback_image")
+                if fb_img and not vision:
+                    raise ValueError(
+                        f"Non-vision row {row['id']} history cannot include 'feedback_image'"
+                    )
+                if vision and fb_img:
+                    extra_image_paths.append(str(fb_img))
+                    user_content: Any = [
+                        {"type": "image"},
+                        {"type": "text", "text": str(turn["feedback_text"])},
+                    ]
+                else:
+                    user_content = str(turn["feedback_text"])
+                prompt_messages.append({"role": "user", "content": user_content})
+
+        if family.name == "glm5_next":
+            prompt_text, full_text = render_glm5_sft_pair(
+                processor,
+                prompt_messages,
+                str(row["target"]),
+                reasoning_effort=reasoning_effort,
+                raw_completion=raw_completion,
+                clear_thinking=True,
+            )
+        else:
+            prompt_text, full_text = render_family_sft_pair(
+                family,
+                processor,
+                prompt_messages,
+                str(row["target"]),
+                reasoning_effort=reasoning_effort,
+                enable_thinking=enable_thinking,
+                raw_completion=raw_completion,
+                preserve_thinking=False
+                if (history and family.supports_preserve_thinking)
+                else None,
+                tools=tool_declarations,
+            )
 
     image_paths: list[Any] = []
     if row_has_image:

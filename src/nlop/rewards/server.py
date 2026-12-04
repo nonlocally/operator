@@ -6,6 +6,7 @@ import argparse
 import fcntl
 import hmac
 import importlib
+import inspect
 import ipaddress
 import math
 import os
@@ -39,6 +40,8 @@ from nlop.rewards.protocol import (
     is_loopback_host,
     is_safe_id,
     normalize_score_request,
+    normalize_tool_request,
+    normalize_tool_response,
     parse_strict_json,
 )
 from nlop.telemetry import atomic_write_bytes
@@ -199,6 +202,7 @@ class _RewardService:
         scorer: Any,
         *,
         controls: Sequence[ControlProbe] | None = None,
+        tool_executor: Any | None = None,
         evaluator_name: str = "nlop-reward",
         evaluator_version: str = "0.1.0",
         fault_policy: str = FAULT_POLICY_ABORT_NEVER_ZERO,
@@ -225,6 +229,13 @@ class _RewardService:
         if not self._batch_mode and not callable(scorer) and not has_score_method:
             raise RewardConfigError("scorer must be callable or provide score_batch()/score()")
 
+        if tool_executor is not None:
+            has_exec_method = callable(getattr(tool_executor, "execute_tool", None))
+            if not callable(tool_executor) and not has_exec_method:
+                raise RewardConfigError(
+                    "tool_executor must be callable or provide execute_tool(...)"
+                )
+
         raw_controls = getattr(scorer, "controls", ()) if controls is None else controls
         resolved_controls = tuple(raw_controls)
         seen_names: set[str] = set()
@@ -238,6 +249,7 @@ class _RewardService:
             seen_names.add(probe.name)
 
         self.scorer = scorer
+        self.tool_executor = tool_executor
         self.controls: tuple[ControlProbe, ...] = resolved_controls
         self.evaluator_name = evaluator_name
         self.evaluator_version = evaluator_version
@@ -275,6 +287,63 @@ class _RewardService:
     @property
     def evaluator_identity(self) -> str:
         return self._pinned_identity
+
+    @property
+    def has_tool_executor(self) -> bool:
+        return self.tool_executor is not None
+
+    def _invoke_tool_executor(self, normalized: dict[str, Any]) -> Any:
+        exec_fn = getattr(self.tool_executor, "execute_tool", None)
+        if not callable(exec_fn):
+            exec_fn = self.tool_executor
+        try:
+            sig = inspect.signature(exec_fn)
+            params = list(sig.parameters.values())
+        except (TypeError, ValueError):
+            return exec_fn(normalized)
+        param_names = {p.name for p in params}
+        if {"tool_name", "args"}.issubset(param_names):
+            call_kwargs: dict[str, Any] = {
+                "tool_name": normalized["tool_name"],
+                "args": normalized["args"],
+            }
+            if "task_id" in param_names or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params
+            ):
+                call_kwargs["task_id"] = normalized["task_id"]
+            if "turn" in param_names or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params
+            ):
+                call_kwargs["turn"] = normalized["turn"]
+            return exec_fn(**call_kwargs)
+        return exec_fn(normalized)
+
+    def execute_tool(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        if self.tool_executor is None:
+            raise RewardConfigError("Tool execution is disabled on this RewardServer")
+        try:
+            normalized = normalize_tool_request(request)
+        except (RewardRequestError, RewardConfigError):
+            with self._lock:
+                self._request_errors += 1
+            raise
+        with self._lock:
+            try:
+                raw_out = self._invoke_tool_executor(normalized)
+                return normalize_tool_response(raw_out)
+            except (RewardRequestError, RewardConfigError):
+                self._request_errors += 1
+                raise
+            except RewardMeasurementFault:
+                self._measurement_faults += 1
+                raise
+            except Exception as exc:
+                self._measurement_faults += 1
+                raise RewardMeasurementFault(
+                    "tool",
+                    f"Unhandled tool executor error ({type(exc).__name__}): {exc}",
+                    details={"exception_type": type(exc).__name__},
+                ) from exc
 
     def _audit(self, prefix: str, request_id: Any, payload: Mapping[str, Any]) -> None:
         if self.audit_dir is None:
@@ -499,7 +568,11 @@ def dispatch_http_request(
             },
         )
 
-    if route not in ("/score", "/v1/score"):
+    is_score_route = route in ("/score", "/v1/score")
+    is_tool_route = route in ("/execute_tool", "/v1/execute_tool") and bool(
+        getattr(svc, "has_tool_executor", False)
+    )
+    if not is_score_route and not is_tool_route:
         return reply(
             404,
             {
@@ -538,6 +611,8 @@ def dispatch_http_request(
         return reply(*_fault_response(exc, None))
 
     try:
+        if is_tool_route:
+            return reply(200, svc.execute_tool(payload))
         return reply(200, svc.score(payload))
     except Exception as exc:  # noqa: BLE001
         return reply(*_fault_response(exc, payload if isinstance(payload, Mapping) else None))
@@ -833,6 +908,7 @@ class RewardServer:
         scorer: Any,
         *,
         controls: Sequence[ControlProbe] | None = None,
+        tool_executor: Any | None = None,
         host: str = "127.0.0.1",
         port: int = 0,
         auth_token: str | None = None,
@@ -851,6 +927,7 @@ class RewardServer:
         self._service = _RewardService(
             scorer,
             controls=controls,
+            tool_executor=tool_executor,
             evaluator_name=evaluator_name,
             evaluator_version=evaluator_version,
             fault_policy=fault_policy,
@@ -865,6 +942,10 @@ class RewardServer:
         return self._service.evaluator_identity
 
     @property
+    def has_tool_executor(self) -> bool:
+        return self._service.has_tool_executor
+
+    @property
     def url(self) -> str:
         host, port = self._httpd.server_address[:2] if self._httpd else (self.host, self.port)
         formatted = f"[{host}]" if ":" in str(host) and not str(host).startswith("[") else host
@@ -875,6 +956,9 @@ class RewardServer:
 
     def score(self, request: Mapping[str, Any]) -> dict[str, Any]:
         return self._service.score(request)
+
+    def execute_tool(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        return self._service.execute_tool(request)
 
     def start(self) -> tuple[str, int]:
         if self._httpd is None:
@@ -956,6 +1040,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional import spec 'module:attr' returning a sequence of ControlProbe objects.",
     )
+    parser.add_argument(
+        "--tool-executor",
+        default=None,
+        help="Optional import spec 'module:attr' enabling POST /execute_tool (disabled when unset).",
+    )
     parser.add_argument("--mode", choices=("http", "spool"), default="http")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8787)
@@ -985,10 +1074,12 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     scorer = _load_symbol(args.scorer)
     controls = _load_symbol(args.controls) if args.controls else None
+    tool_executor = _load_symbol(args.tool_executor) if args.tool_executor else None
 
     with RewardServer(
         scorer,
         controls=controls,
+        tool_executor=tool_executor,
         host=args.host,
         port=args.port,
         auth_token=auth_token,

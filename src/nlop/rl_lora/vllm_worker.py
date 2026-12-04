@@ -319,12 +319,33 @@ class VLLMGRPOEngine:
             sp_kwargs["routed_experts_prompt_start"] = 0
         if seed is not None:
             sp_kwargs["seed"] = int(seed)
-        sp = self._make_sampling_params(sp_kwargs)
-        lora_req = self._make_lora_request(adapter_name, policy_version, adapter_dir)
-
         tasks = list(req["tasks"])
         if not tasks:
             raise ValueError("tasks must be a non-empty list")
+
+        task_max_tokens: list[int] = []
+        has_per_task_max = False
+        for task in tasks:
+            raw_mt = task.get("max_tokens")
+            if raw_mt is not None:
+                if isinstance(raw_mt, bool) or not isinstance(raw_mt, int) or raw_mt < 1:
+                    raise ValueError(
+                        f"Task {task.get('task_id')} max_tokens must be a positive int"
+                    )
+                task_max_tokens.append(int(raw_mt))
+                if int(raw_mt) != contract.max_tokens:
+                    has_per_task_max = True
+            else:
+                task_max_tokens.append(contract.max_tokens)
+
+        if has_per_task_max:
+            sp: Any = [
+                self._make_sampling_params({**sp_kwargs, "max_tokens": mt})
+                for mt in task_max_tokens
+            ]
+        else:
+            sp = self._make_sampling_params(sp_kwargs)
+        lora_req = self._make_lora_request(adapter_name, policy_version, adapter_dir)
 
         vllm_inputs: list[dict[str, Any]] = []
         rendered_prompts: list[str] = []
@@ -340,26 +361,44 @@ class VLLMGRPOEngine:
                     f"exceeding engine limit_mm_images={self.limit_mm_images}"
                 )
 
-            if "prompt" in task and task["prompt"] is not None:
-                prompt_str = str(task["prompt"])
-                if self.family.is_inkling:
-                    _validate_vllm_prompt_no_seed_pad(prompt_str)
+            raw_prompt_ids = task.get("prompt_token_ids")
+            if raw_prompt_ids is not None and not image_paths:
+                if (
+                    not isinstance(raw_prompt_ids, Sequence)
+                    or isinstance(raw_prompt_ids, (str, bytes))
+                    or not raw_prompt_ids
+                ):
+                    raise VLLMRolloutError(
+                        f"Task {task.get('task_id')} prompt_token_ids must be a non-empty list"
+                    )
+                prompt_str = str(task.get("prompt") or "")
+                entry: dict[str, Any] = {"prompt_token_ids": [int(tok) for tok in raw_prompt_ids]}
             else:
-                prompt_str = self.family.build_vllm_prompt(
-                    str(task["prompt_text"]),
-                    reasoning_effort=reasoning_effort,
-                    enable_thinking=enable_thinking,
-                    include_image=bool(image_paths),
-                    prefill_direct_text=False,
-                )
+                if "prompt" in task and task["prompt"] is not None:
+                    prompt_str = str(task["prompt"])
+                    if self.family.is_inkling:
+                        _validate_vllm_prompt_no_seed_pad(prompt_str)
+                else:
+                    prompt_str = self.family.build_vllm_prompt(
+                        str(task["prompt_text"]),
+                        reasoning_effort=reasoning_effort,
+                        enable_thinking=enable_thinking,
+                        include_image=bool(image_paths),
+                        prefill_direct_text=False,
+                        system_prompt=task.get("system_prompt"),
+                        tool_declarations=(
+                            task.get("tool_declarations")
+                            if task.get("tool_declarations") is not None
+                            else task.get("tools")
+                        ),
+                    )
+                entry = {"prompt": prompt_str}
+                if image_paths:
+                    loaded_imgs = [self._get_image(path) for path in image_paths]
+                    entry["multi_modal_data"] = {
+                        "image": loaded_imgs[0] if len(loaded_imgs) == 1 else loaded_imgs
+                    }
             rendered_prompts.append(prompt_str)
-
-            entry: dict[str, Any] = {"prompt": prompt_str}
-            if image_paths:
-                loaded_imgs = [self._get_image(path) for path in image_paths]
-                entry["multi_modal_data"] = {
-                    "image": loaded_imgs[0] if len(loaded_imgs) == 1 else loaded_imgs
-                }
             vllm_inputs.append(entry)
 
         with self._lock:
@@ -403,11 +442,12 @@ class VLLMGRPOEngine:
                 prefilled_open = None
 
             cands: list[dict[str, Any]] = []
+            cur_max_tokens = task_max_tokens[t_idx]
             for c_idx, out in enumerate(req_out.outputs):
                 tok_ids = [int(tok) for tok in out.token_ids]
                 total_out_tokens += len(tok_ids)
                 eos_observed, truncated_flag = _validate_completion_tokens(
-                    tok_ids, contract.stop_token_ids, contract.max_tokens, out.finish_reason
+                    tok_ids, contract.stop_token_ids, cur_max_tokens, out.finish_reason
                 )
                 old_logprobs = (
                     _extract_offline_output_logprobs(out, tok_ids) if want_logprobs else None

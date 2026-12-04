@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Bounded single-GPU LoRA SFT / Thinking-RFT trainer with optional W&B logging.
 
-JSONL contract: ``{id, prompt, target, split, image?, history?, raw_completion?}``.
+JSONL contract: ``{id, prompt, target, split, image?, history?, system_prompt?, tools?, tool_declarations?, raw_completion?}``.
 Images are local paths relative to ``--data-dir``. The prompt is passed verbatim
 to the model's native chat template (or Inkling wire renderer). Only assistant
 tokens receive loss. Source prompts, targets, and images are never uploaded by
@@ -32,6 +32,8 @@ from nlop.data import (
     assistant_token_labels,
     build_loss_labels,
     cuda_batch,
+    extract_row_system_prompt,
+    extract_row_tool_declarations,
     load_rows,
     prepare_output_directory,
     supervision_weights,
@@ -316,39 +318,88 @@ def encode(
     history = row.get("resolved_history")
     if history is None:
         history = row.get("history") or []
+    system_prompt = extract_row_system_prompt(row, row_id=str(row.get("id", "")))
+    tool_declarations = extract_row_tool_declarations(row, row_id=str(row.get("id", "")))
     extra_image_paths: list[str] = []
 
-    if history:
-        if is_inkling:
-            eff = resolve_inkling_effort(reasoning_effort, enable_thinking=enable_thinking)
-            prompt_text, extra_image_paths = build_inkling_multiturn_hf_prompt(
-                row["prompt"],
-                history,
-                reasoning_effort=eff,
-                include_initial_image=row_has_image,
-            )
-            if not vision and extra_image_paths:
-                raise ValueError(
-                    f"Non-vision row {row['id']} history cannot include 'feedback_image'"
-                )
-            if raw_completion:
-                completion = row["target"]
-                if not completion.endswith(INKLING_END_SAMPLING_TOKEN):
-                    completion = completion + INKLING_END_SAMPLING_TOKEN
-                full_text = prompt_text + completion
-            else:
-                full_text = (
-                    prompt_text
-                    + f"{INKLING_MODEL_MARKER}{INKLING_TEXT_MARKER}"
-                    + row["target"]
-                    + f"{INKLING_END_MESSAGE_TOKEN}{INKLING_END_SAMPLING_TOKEN}"
-                )
+    if is_inkling and (history or system_prompt is not None or tool_declarations is not None):
+        eff = resolve_inkling_effort(reasoning_effort, enable_thinking=enable_thinking)
+        prompt_text, extra_image_paths = build_inkling_multiturn_hf_prompt(
+            row["prompt"],
+            history,
+            reasoning_effort=eff,
+            include_initial_image=row_has_image,
+            system_prompt=system_prompt,
+            tool_declarations=tool_declarations,
+        )
+        if not vision and extra_image_paths:
+            raise ValueError(f"Non-vision row {row['id']} history cannot include 'feedback_image'")
+        if raw_completion:
+            completion = row["target"]
+            if not completion.endswith(INKLING_END_SAMPLING_TOKEN):
+                completion = completion + INKLING_END_SAMPLING_TOKEN
+            full_text = prompt_text + completion
         else:
-            first_content: Any = row["prompt"]
-            if row_has_image:
-                first_content = [{"type": "image"}, {"type": "text", "text": row["prompt"]}]
-            prompt_messages: list[dict[str, Any]] = [{"role": "user", "content": first_content}]
-            for turn in history:
+            full_text = (
+                prompt_text
+                + f"{INKLING_MODEL_MARKER}{INKLING_TEXT_MARKER}"
+                + row["target"]
+                + f"{INKLING_END_MESSAGE_TOKEN}{INKLING_END_SAMPLING_TOKEN}"
+            )
+    elif history:
+        first_content: Any = row["prompt"]
+        if row_has_image:
+            first_content = [{"type": "image"}, {"type": "text", "text": row["prompt"]}]
+        prompt_messages: list[dict[str, Any]] = []
+        if system_prompt is not None:
+            prompt_messages.append({"role": "system", "content": system_prompt})
+        prompt_messages.append({"role": "user", "content": first_content})
+        for turn in history:
+            if turn.get("tool_call") is not None or turn.get("tool_result") is not None:
+                tool_call = turn["tool_call"]
+                if isinstance(tool_call, dict):
+                    t_name = str(tool_call.get("name") or turn.get("tool_name") or "")
+                    t_args = (
+                        tool_call["args"] if "args" in tool_call else tool_call.get("arguments", {})
+                    )
+                    prompt_messages.append(
+                        {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "type": "function",
+                                    "function": {"name": t_name, "arguments": t_args},
+                                }
+                            ],
+                        }
+                    )
+                else:
+                    t_name = str(turn.get("tool_name") or "")
+                    prompt_messages.append({"role": "assistant", "content": str(tool_call)})
+                t_res = turn["tool_result"]
+                t_res_str = t_res if isinstance(t_res, str) else json.dumps(t_res, sort_keys=True)
+                prompt_messages.append({"role": "tool", "name": t_name, "content": t_res_str})
+                fb_img = turn.get("feedback_image")
+                if fb_img and not vision:
+                    raise ValueError(
+                        f"Non-vision row {row['id']} history cannot include 'feedback_image'"
+                    )
+                fb_text = turn.get("feedback_text")
+                if vision and fb_img:
+                    extra_image_paths.append(str(fb_img))
+                    prompt_messages.append(
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "image"},
+                                {"type": "text", "text": str(fb_text or "")},
+                            ],
+                        }
+                    )
+                elif fb_text:
+                    prompt_messages.append({"role": "user", "content": str(fb_text)})
+            else:
                 prompt_messages.append({"role": "assistant", "content": history_clean_text(turn)})
                 fb_img = turn.get("feedback_image")
                 if vision and fb_img:
@@ -360,21 +411,6 @@ def encode(
                 else:
                     user_content = str(turn["feedback_text"])
                 prompt_messages.append({"role": "user", "content": user_content})
-            prompt_text, full_text = render_family_sft_pair(
-                family,
-                processor,
-                prompt_messages,
-                row["target"],
-                reasoning_effort=reasoning_effort,
-                enable_thinking=enable_thinking,
-                raw_completion=raw_completion,
-                preserve_thinking=False if (family and family.supports_preserve_thinking) else None,
-            )
-    else:
-        content: Any = row["prompt"]
-        if row_has_image:
-            content = [{"type": "image"}, {"type": "text", "text": row["prompt"]}]
-        prompt_messages = [{"role": "user", "content": content}]
         prompt_text, full_text = render_family_sft_pair(
             family,
             processor,
@@ -383,6 +419,26 @@ def encode(
             reasoning_effort=reasoning_effort,
             enable_thinking=enable_thinking,
             raw_completion=raw_completion,
+            preserve_thinking=False if (family and family.supports_preserve_thinking) else None,
+            tools=tool_declarations,
+        )
+    else:
+        content: Any = row["prompt"]
+        if row_has_image:
+            content = [{"type": "image"}, {"type": "text", "text": row["prompt"]}]
+        prompt_messages = []
+        if system_prompt is not None:
+            prompt_messages.append({"role": "system", "content": system_prompt})
+        prompt_messages.append({"role": "user", "content": content})
+        prompt_text, full_text = render_family_sft_pair(
+            family,
+            processor,
+            prompt_messages,
+            row["target"],
+            reasoning_effort=reasoning_effort,
+            enable_thinking=enable_thinking,
+            raw_completion=raw_completion,
+            tools=tool_declarations,
         )
 
     image_paths: list[Any] = []

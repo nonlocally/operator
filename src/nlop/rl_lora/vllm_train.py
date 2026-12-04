@@ -66,16 +66,25 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from nlop.data import cuda_batch, load_train_curriculum, select_step_rows
+from nlop.data import (
+    cuda_batch,
+    extract_row_system_prompt,
+    extract_row_tool_declarations,
+    load_train_curriculum,
+    select_step_rows,
+)
 from nlop.inkling import (
     ATTN_IMPLEMENTATIONS,
     INKLING_ATTENTION_SUFFIXES,
     LORA_TARGET_PRESETS,
+    format_inkling_tool_result,
+    parse_inkling_tool_call,
     resolve_attn_implementation,
     select_lora_target_modules,
 )
@@ -104,6 +113,12 @@ from nlop.rewards import (
     RewardSourceError,
     build_reward_backend,
     is_sha256_hex,
+)
+from nlop.rewards.protocol import (
+    is_loopback_host,
+    normalize_tool_request,
+    normalize_tool_response,
+    parse_strict_json,
 )
 from nlop.rl_lora.checkpoint import CheckpointError, _fsync, _normalize
 from nlop.rl_lora.r3 import CheckpointSafeR3, assert_zero_lora_dropout
@@ -399,6 +414,39 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--max-consecutive-control-faults", type=int, default=2)
 
+    # Bounded multi-turn tool execution (default --max-turns 1 = unchanged single-turn RL)
+    parser.add_argument(
+        "--max-turns",
+        type=int,
+        default=1,
+        help="Maximum assistant turns per rollout (1 = single-turn RL; >1 enables tool rollouts).",
+    )
+    parser.add_argument(
+        "--tool-server-url",
+        default=None,
+        help=(
+            "Optional HTTP base URL serving POST /execute_tool for multi-turn tool RL "
+            "(defaults to --reward-url when --max-turns > 1 and --reward-backend http)."
+        ),
+    )
+    parser.add_argument(
+        "--tool-timeout",
+        type=float,
+        default=60.0,
+        help="HTTP timeout in seconds per /execute_tool call.",
+    )
+    parser.add_argument(
+        "--tool-auth-token-env",
+        default=None,
+        help="Optional env var holding Bearer token for --tool-server-url.",
+    )
+    parser.add_argument(
+        "--tool-allow-non-loopback",
+        action="store_true",
+        default=False,
+        help="Explicitly permit non-loopback HTTP tool server URLs.",
+    )
+
     # Optional W&B logging (gracefully disabled when --wandb-project is unset)
     parser.add_argument(
         "--wandb-project",
@@ -445,6 +493,7 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ("max_length", 128, 65536),
         ("lora_rank", 1, 128),
         ("save_every", 1, 100_000),
+        ("max_turns", 1, 64),
         ("seed", 0, 2**63 - 1),
     ):
         val = getattr(args, name)
@@ -475,6 +524,7 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ("clip_epsilon", 0.0, 0.99, False),
         ("max_grad_norm", 0.0, 100.0, False),
         ("reward_timeout", 0.0, 7200.0, False),
+        ("tool_timeout", 0.0, 3600.0, False),
     ):
         val = getattr(args, name)
         valid_low = val >= low if allow_zero else val > low
@@ -489,6 +539,27 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("--top-k must be >= -1")
     if args.max_tokens > args.max_length:
         parser.error("--max-tokens must be <= --max-length")
+
+    if args.max_turns > 1:
+        eff_tool_url = args.tool_server_url or (
+            args.reward_url if args.reward_backend == "http" else None
+        )
+        if not eff_tool_url:
+            parser.error(
+                "--max-turns > 1 requires --tool-server-url "
+                "(or --reward-backend http with a server exposing /execute_tool)"
+            )
+        parsed_tool = urllib.parse.urlparse(eff_tool_url)
+        if parsed_tool.scheme not in ("http", "https") or not parsed_tool.hostname:
+            parser.error(f"Invalid --tool-server-url: {eff_tool_url!r}")
+        allow_non_loopback = bool(args.tool_allow_non_loopback) or (
+            args.tool_server_url is None and bool(args.reward_allow_non_loopback)
+        )
+        if not allow_non_loopback and not is_loopback_host(parsed_tool.hostname):
+            parser.error(
+                f"Refusing non-loopback tool server URL {eff_tool_url!r} "
+                "without --tool-allow-non-loopback"
+            )
 
     try:
         normalized_effort = normalize_inkling_effort(args.reasoning_effort)
@@ -636,24 +707,48 @@ def classify_rollout_candidate(
         final_text = str(cand.get("final_text") or cand.get("completion") or cand.get("code") or "")
         code = str(cand.get("code") or "")
 
+    tool_done_stop = cand.get("stop_reason") == "tool_done"
     truncated = bool(
         cand.get("truncated", False)
         or finish_reason == "length"
         or truncated_in_thinking
-        or (has_thinking and not has_content_text)
+        or (has_thinking and not has_content_text and not tool_done_stop)
     )
     clean_text = "" if truncated else final_text
+    if tool_done_stop and not truncated and not clean_text:
+        clean_text = str(cand.get("final_text") or cand.get("completion") or "")
     return {
         **dict(cand),
         "has_thinking": has_thinking,
         "has_content_text": has_content_text,
         "truncated_in_thinking": truncated_in_thinking,
-        "ended_cleanly": ended_cleanly and not truncated,
+        "ended_cleanly": (ended_cleanly or tool_done_stop) and not truncated,
         "truncated": truncated,
         "final_text": clean_text,
         "completion": clean_text,
         "code": "" if truncated else code,
     }
+
+
+def _normalize_assistant_mask_list(
+    assistant_mask: Sequence[int | float | bool] | None, n_tok: int
+) -> tuple[list[float], int]:
+    if assistant_mask is None:
+        return [1.0] * n_tok, n_tok
+    if isinstance(assistant_mask, (str, bytes)) or len(assistant_mask) != n_tok:
+        raise ValueError("assistant_mask must be a 1D sequence matching logprob length")
+    mask_vals: list[float] = []
+    n_active = 0
+    for m_raw in assistant_mask:
+        m_val = 1.0 if m_raw is True else (0.0 if m_raw is False else float(m_raw))
+        if not math.isfinite(m_val) or m_val not in (0.0, 1.0):
+            raise ValueError("assistant_mask must contain only finite zero/one values")
+        if m_val == 1.0:
+            n_active += 1
+        mask_vals.append(m_val)
+    if n_active < 1:
+        raise ValueError("assistant_mask requires at least one active assistant token")
+    return mask_vals, n_active
 
 
 def dr_grpo_sequence_loss_reference(
@@ -671,6 +766,7 @@ def dr_grpo_sequence_loss_reference(
     token_norm: str = "fixed_budget",
     max_tokens: int = 8192,
     batch_denom: int = 16,
+    assistant_mask: Sequence[int | float | bool] | None = None,
 ) -> dict[str, float]:
     """Pure-Python float64 reference for one candidate's Dr. GRPO + TIS + T=1.0 K3-KL loss.
 
@@ -682,9 +778,12 @@ def dr_grpo_sequence_loss_reference(
       - Reference KL ALWAYS uses unscaled ``T=1.0`` logprobs (``ref_logprobs_t1`` vs
         ``new_logprobs_t1``):
           * ``k3_t = exp(clamp(ref_t1 - new_t1, -20, 20)) - clamp(ref_t1 - new_t1, -20, 20) - 1``
+      - Optional ``assistant_mask`` (``1`` on assistant tokens, ``0`` on environment-injected
+        tool output tokens) zeros masked positions BEFORE ``exp()`` so environment tokens
+        contribute exact zero PG, TIS, and KL loss/gradients.
       - Token denominator:
           * ``fixed_budget`` (Dr. GRPO): ``token_denom = max_tokens``
-          * ``seq_mean`` (standard GRPO): ``token_denom = len(tokens)``
+          * ``seq_mean`` (standard GRPO): ``token_denom = active_assistant_tokens``
       - Batch denominator is ALWAYS fixed ``batch_denom = B * G`` (never ``n_active``).
     """
     if tis_mode not in TIS_MODES:
@@ -715,24 +814,29 @@ def dr_grpo_sequence_loss_reference(
     ):
         raise ValueError("All per-token logprob sequences must be nonempty and equal length")
 
+    mask_vals, n_active = _normalize_assistant_mask_list(assistant_mask, n_tok)
+
     adv = float(advantage)
-    token_denom = float(max_tokens) if token_norm == "fixed_budget" else float(n_tok)
+    token_denom = float(max_tokens) if token_norm == "fixed_budget" else float(n_active)
 
     pg_sum = 0.0
     kl_sum = 0.0
     tis_w_sum = 0.0
     tis_clip_sum = 0.0
-    for n_t, o_t, b_t, n1, r1 in zip(
+    for n_t, o_t, b_t, n1, r1, m_val in zip(
         new_logprobs_temp,
         learner_old_logprobs_temp,
         behavior_logprobs,
         new_logprobs_t1,
         ref_logprobs_t1,
+        mask_vals,
         strict=True,
     ):
         vals = (float(n_t), float(o_t), float(b_t), float(n1), float(r1))
         if any(not math.isfinite(v) for v in vals):
             raise ValueError("Non-finite logprob encountered")
+        if m_val == 0.0:
+            continue
         n_tf, o_tf, b_tf, n1f, r1f = vals
         try:
             ratio = math.exp(n_tf - o_tf)
@@ -761,7 +865,7 @@ def dr_grpo_sequence_loss_reference(
 
     pg_loss = -pg_sum / token_denom
     kl_loss = kl_sum / token_denom
-    kl_per_token = kl_sum / float(n_tok)
+    kl_per_token = kl_sum / float(n_active)
     unscaled_total = pg_loss + float(kl_coef) * kl_loss
     scaled_total = unscaled_total / float(batch_denom)
     return {
@@ -770,9 +874,9 @@ def dr_grpo_sequence_loss_reference(
         "kl_ref_k3": kl_per_token,
         "total_loss": unscaled_total,
         "scaled_loss": scaled_total,
-        "tis_weight_mean": tis_w_sum / float(n_tok),
-        "tis_clipped_fraction": tis_clip_sum / float(n_tok),
-        "token_count": float(n_tok),
+        "tis_weight_mean": tis_w_sum / float(n_active),
+        "tis_clipped_fraction": tis_clip_sum / float(n_active),
+        "token_count": float(n_active),
         "token_denom": token_denom,
         "batch_denom": float(batch_denom),
     }
@@ -793,12 +897,14 @@ def dr_grpo_sequence_loss(
     token_norm: str = "fixed_budget",
     max_tokens: int = 8192,
     batch_denom: int = 16,
+    assistant_mask: Any | None = None,
 ) -> tuple[Any, dict[str, float]]:
     """Differentiable PyTorch single-sequence Dr. GRPO + TIS + T=1.0 K3-KL objective.
 
     Gradients flow ONLY through ``new_logprobs_temp`` (for PG) and ``new_logprobs_t1``
-    (for ``T=1.0`` reference KL). Returns ``(scaled_loss_tensor, metrics_dict)`` where
-    ``scaled_loss_tensor`` is already divided by the fixed ``batch_denom = B * G``.
+    (for ``T=1.0`` reference KL) at positions where ``assistant_mask == 1``.
+    Returns ``(scaled_loss_tensor, metrics_dict)`` where ``scaled_loss_tensor`` is
+    already divided by the fixed ``batch_denom = B * G``.
     """
     import torch
 
@@ -846,30 +952,59 @@ def dr_grpo_sequence_loss(
         if not bool(torch.isfinite(tensor).all()):
             raise ValueError(f"{name} contains non-finite values")
 
-    token_denom = float(max_tokens) if token_norm == "fixed_budget" else float(n_tok)
-    ratio = (cur_temp - old_temp).exp()
+    if assistant_mask is None:
+        mask = torch.ones_like(cur_temp)
+        active = torch.ones(n_tok, dtype=torch.bool, device=cur_temp.device)
+        n_active = float(n_tok)
+    else:
+        if isinstance(assistant_mask, torch.Tensor):
+            if assistant_mask.is_complex():
+                raise TypeError("assistant_mask must be a real-valued or boolean tensor")
+            mask = assistant_mask.detach().to(device=cur_temp.device, dtype=torch.float32)
+        else:
+            mask_vals, _ = _normalize_assistant_mask_list(assistant_mask, n_tok)
+            mask = torch.tensor(mask_vals, dtype=torch.float32, device=cur_temp.device)
+        if mask.shape != cur_temp.shape:
+            raise ValueError("assistant_mask shape must match logprob shape [T]")
+        if not bool(torch.isfinite(mask).all()) or not bool(((mask == 0) | (mask == 1)).all()):
+            raise ValueError("assistant_mask must contain only finite zero/one values")
+        active = mask.bool()
+        n_active = float(mask.sum().item())
+        if n_active < 1.0:
+            raise ValueError("assistant_mask requires at least one active assistant token")
+
+    zeros = torch.zeros_like(cur_temp)
+    token_denom = float(max_tokens) if token_norm == "fixed_budget" else n_active
+    log_ratio = torch.where(active, cur_temp - old_temp, zeros)
+    ratio = log_ratio.exp()
     if not bool(torch.isfinite(ratio).all()):
         raise ValueError("importance ratios overflowed; log probabilities are incompatible")
     if tis_mode == "clipped":
-        rho = (old_temp - beh).exp()
+        log_rho = torch.where(active, old_temp - beh, zeros)
+        rho = log_rho.exp()
         if not bool(torch.isfinite(rho).all()):
             raise ValueError("importance ratios overflowed; log probabilities are incompatible")
-        tis_w = rho.clamp(max=float(tis_cap)).detach()
-        tis_clip_frac = float((rho > float(tis_cap)).float().mean().item())
+        tis_w = torch.where(active, rho.clamp(max=float(tis_cap)), zeros).detach()
+        tis_w_mean = float((tis_w.sum() / n_active).detach().cpu().item())
+        tis_clip_frac = float(
+            (((rho > float(tis_cap)) & active).float().sum() / n_active).detach().cpu().item()
+        )
     else:
-        tis_w = torch.ones_like(cur_temp)
+        tis_w = mask.detach()
+        tis_w_mean = 1.0
         tis_clip_frac = 0.0
 
     adv = float(advantage)
     unclipped = ratio * adv
     clipped = ratio.clamp(1.0 - float(clip_epsilon), 1.0 + float(clip_epsilon)) * adv
-    pg_loss = -(tis_w * torch.minimum(unclipped, clipped)).sum() / token_denom
+    pg_tokens = torch.where(active, tis_w * torch.minimum(unclipped, clipped), zeros)
+    pg_loss = -pg_tokens.sum() / token_denom
 
-    # Reference KL ALWAYS at T=1.0
-    log_ref_ratio = (ref_t1 - cur_t1).clamp(-20.0, 20.0)
-    kl_tokens = log_ref_ratio.exp() - log_ref_ratio - 1.0
+    # Reference KL ALWAYS at T=1.0, strictly masked to assistant tokens
+    log_ref_ratio = torch.where(active, (ref_t1 - cur_t1).clamp(-20.0, 20.0), zeros)
+    kl_tokens = torch.where(active, log_ref_ratio.exp() - log_ref_ratio - 1.0, zeros)
     kl_loss = kl_tokens.sum() / token_denom
-    kl_per_token = kl_tokens.mean()
+    kl_per_token = kl_tokens.sum() / n_active
 
     total_loss = pg_loss + float(kl_coef) * kl_loss
     scaled_loss = total_loss / float(batch_denom)
@@ -882,9 +1017,9 @@ def dr_grpo_sequence_loss(
         "kl_ref_k3": float(kl_per_token.detach().cpu().item()),
         "total_loss": float(total_loss.detach().cpu().item()),
         "scaled_loss": float(scaled_loss.detach().cpu().item()),
-        "tis_weight_mean": float(tis_w.mean().detach().cpu().item()),
+        "tis_weight_mean": tis_w_mean,
         "tis_clipped_fraction": tis_clip_frac,
-        "token_count": float(n_tok),
+        "token_count": n_active,
         "token_denom": token_denom,
         "batch_denom": float(batch_denom),
     }
@@ -896,6 +1031,28 @@ def dr_grpo_sequence_loss(
 # ---------------------------------------------------------------------------
 
 
+def _gather_logprobs_t1_chunk(logits_chunk: Any, target_chunk: Any) -> Any:
+    """Compute exact fp32 T=1.0 target logprobs on a sequence slice."""
+    import torch
+
+    lf = logits_chunk.float()
+    tgt = lf.gather(-1, target_chunk[:, None]).squeeze(-1)
+    return tgt - torch.logsumexp(lf, dim=-1)
+
+
+def _gather_logprobs_temp_chunk(
+    logits_chunk: Any, target_chunk: Any, temp: float
+) -> tuple[Any, Any]:
+    """Compute exact fp32 (T-scaled, T=1.0) target logprobs on a sequence slice."""
+    import torch
+
+    lf = logits_chunk.float()
+    tgt = lf.gather(-1, target_chunk[:, None]).squeeze(-1)
+    lp_t1 = tgt - torch.logsumexp(lf, dim=-1)
+    lp_temp = (tgt / temp) - torch.logsumexp(lf / temp, dim=-1)
+    return lp_temp, lp_t1
+
+
 def completion_logprobs_fast(
     model: Any,
     prompt: Mapping[str, Any],
@@ -903,6 +1060,7 @@ def completion_logprobs_fast(
     *,
     temperature: float = 1.0,
     device_transfer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    chunk_size: int = 512,
 ) -> tuple[Any, Any]:
     """Compute exact completion logprobs with ``logits_to_keep`` on ``[P + C - 1]`` inputs.
 
@@ -910,6 +1068,10 @@ def completion_logprobs_fast(
       - ``lp_t1`` is ALWAYS unscaled (``T = 1.0``), used for exact ``kl_ref``.
       - ``lp_temp`` equals ``lp_t1`` when ``temperature == 1.0`` and ``(logits / T).log_softmax``
         otherwise, matching vLLM ``processed_logprobs`` for TIS.
+
+    Chunks fp32 log-softmax across the sequence dimension (with activation checkpointing
+    when gradients are enabled) to avoid materializing multiple full-sequence ``[C, V]``
+    fp32 tensors on long single- or multi-turn rollouts.
     """
     import torch
 
@@ -942,15 +1104,52 @@ def completion_logprobs_fast(
     if int(logits.shape[0]) != n_tok:
         raise RuntimeError(f"Expected {n_tok} completion logits, got {logits.shape[0]}")
 
-    logits_f = logits.float()
-    target_ids = torch.tensor(list(tokens), dtype=torch.long, device=logits_f.device)
-    lp_t1 = logits_f.log_softmax(-1).gather(-1, target_ids[:, None]).squeeze(-1)
-    if float(temperature) == 1.0:
+    target_ids = torch.tensor(list(tokens), dtype=torch.long, device=logits.device)
+    if n_tok <= chunk_size:
+        if temp == 1.0:
+            lp_t1 = _gather_logprobs_t1_chunk(logits, target_ids)
+            return lp_t1, lp_t1
+        return _gather_logprobs_temp_chunk(logits, target_ids, temp)
+
+    use_ckpt = bool(torch.is_grad_enabled() and getattr(logits, "requires_grad", False))
+    if temp == 1.0:
+        lp_t1_chunks = []
+        for start in range(0, n_tok, chunk_size):
+            end = min(start + chunk_size, n_tok)
+            c_logits = logits[start:end]
+            c_targets = target_ids[start:end]
+            if use_ckpt:
+                c_lp = torch.utils.checkpoint.checkpoint(
+                    _gather_logprobs_t1_chunk,
+                    c_logits,
+                    c_targets,
+                    use_reentrant=False,
+                )
+            else:
+                c_lp = _gather_logprobs_t1_chunk(c_logits, c_targets)
+            lp_t1_chunks.append(c_lp)
+        lp_t1 = torch.cat(lp_t1_chunks, dim=0)
         return lp_t1, lp_t1
-    lp_temp = (
-        (logits_f / float(temperature)).log_softmax(-1).gather(-1, target_ids[:, None]).squeeze(-1)
-    )
-    return lp_temp, lp_t1
+
+    lp_temp_chunks = []
+    lp_t1_chunks = []
+    for start in range(0, n_tok, chunk_size):
+        end = min(start + chunk_size, n_tok)
+        c_logits = logits[start:end]
+        c_targets = target_ids[start:end]
+        if use_ckpt:
+            c_lp_temp, c_lp_t1 = torch.utils.checkpoint.checkpoint(
+                _gather_logprobs_temp_chunk,
+                c_logits,
+                c_targets,
+                temp,
+                use_reentrant=False,
+            )
+        else:
+            c_lp_temp, c_lp_t1 = _gather_logprobs_temp_chunk(c_logits, c_targets, temp)
+        lp_temp_chunks.append(c_lp_temp)
+        lp_t1_chunks.append(c_lp_t1)
+    return torch.cat(lp_temp_chunks, dim=0), torch.cat(lp_t1_chunks, dim=0)
 
 
 def compute_reference_logprobs(
@@ -1778,18 +1977,29 @@ def score_task_candidates(
             to_score.append((idx, cand))
 
     if to_score:
-        reward_cands = [
-            RewardCandidate(
-                candidate_id=str(c["candidate_id"]),
-                completion=str(c.get("final_text") or c.get("completion") or c.get("code") or ""),
-                task_id=str(task_id),
-                prompt=c.get("prompt") if isinstance(c.get("prompt"), str) else prompt_text,
-                metadata=(
-                    c.get("metadata") if isinstance(c.get("metadata"), Mapping) else task_metadata
-                ),
+        reward_cands: list[RewardCandidate] = []
+        for _, c in to_score:
+            base_meta = (
+                c.get("metadata") if isinstance(c.get("metadata"), Mapping) else task_metadata
             )
-            for _, c in to_score
-        ]
+            meta_dict: dict[str, Any] = dict(base_meta) if isinstance(base_meta, Mapping) else {}
+            if "turns" in c and c["turns"] is not None:
+                meta_dict.setdefault("turns", c["turns"])
+                meta_dict.setdefault("num_turns", c.get("num_turns"))
+                meta_dict.setdefault("tool_calls_executed", c.get("tool_calls_executed"))
+                if c.get("stop_reason") is not None:
+                    meta_dict.setdefault("stop_reason", c["stop_reason"])
+            reward_cands.append(
+                RewardCandidate(
+                    candidate_id=str(c["candidate_id"]),
+                    completion=str(
+                        c.get("final_text") or c.get("completion") or c.get("code") or ""
+                    ),
+                    task_id=str(task_id),
+                    prompt=c.get("prompt") if isinstance(c.get("prompt"), str) else prompt_text,
+                    metadata=meta_dict or None,
+                )
+            )
         batch_res: RewardBatchResult = reward_backend.score_batch(
             reward_cands,
             task_id=str(task_id),
@@ -1904,6 +2114,8 @@ def build_vllm_rollout_request(
                         enable_thinking=enable_thinking,
                         include_image=bool(p.get("image_path")),
                         prefill_direct_text=False,
+                        system_prompt=p.get("system_prompt"),
+                        tool_declarations=p.get("tool_declarations"),
                     )
                 ),
                 "prompt_text": p["prompt_text"],
@@ -1912,6 +2124,589 @@ def build_vllm_rollout_request(
             }
             for p in step_prompts
         ],
+    }
+
+
+class ToolHTTPClient:
+    """Loopback-guarded pure-stdlib HTTP JSON client for ``POST /execute_tool``."""
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        timeout: float = 60.0,
+        auth_token: str | None = None,
+        allow_non_loopback: bool = False,
+        transport: Callable[[str, str, dict[str, str], bytes, float], tuple[int, bytes]]
+        | None = None,
+    ) -> None:
+        parsed = urllib.parse.urlparse(base_url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"Invalid tool server URL: {base_url!r}")
+        if not allow_non_loopback and not is_loopback_host(parsed.hostname):
+            raise ValueError(
+                f"Refusing non-loopback tool server URL {base_url!r} without allow_non_loopback=True"
+            )
+        if isinstance(timeout, bool) or not math.isfinite(float(timeout)) or float(timeout) <= 0.0:
+            raise ValueError("tool timeout must be finite and positive")
+        self.base_url = base_url.rstrip("/")
+        self.timeout = float(timeout)
+        self.auth_token = auth_token
+        self._transport = transport
+
+    def _post_raw(self, url: str, headers: dict[str, str], body: bytes) -> tuple[int, bytes]:
+        if self._transport is not None:
+            return self._transport("POST", url, headers, body, self.timeout)
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return int(resp.status), resp.read()
+        except urllib.error.HTTPError as exc:
+            payload = exc.read() if exc.fp is not None else b""
+            return int(exc.code), payload
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise RewardMeasurementFault(
+                "tool", f"Tool server transport error for POST {url}: {exc}"
+            ) from exc
+
+    def execute_tool(
+        self,
+        *,
+        tool_name: str,
+        args: Mapping[str, Any],
+        task_id: str,
+        turn: int,
+    ) -> dict[str, Any]:
+        payload = normalize_tool_request(
+            {
+                "tool_name": tool_name,
+                "args": dict(args),
+                "task_id": task_id,
+                "turn": int(turn),
+            }
+        )
+        body = json.dumps(payload, sort_keys=True, allow_nan=False).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if self.auth_token:
+            headers["Authorization"] = f"Bearer {self.auth_token}"
+        url = f"{self.base_url}/execute_tool"
+        status, raw = self._post_raw(url, headers, body)
+        if status < 200 or status >= 300:
+            snippet = raw.decode("utf-8", errors="replace")[:500]
+            raise RewardMeasurementFault(
+                "tool",
+                f"Tool server POST {url} failed with HTTP {status}: {snippet}",
+                http_status=status,
+            )
+        parsed = parse_strict_json(raw)
+        return normalize_tool_response(parsed)
+
+
+def merge_multiturn_routed_experts(
+    segments: Sequence[tuple[int, int, Any]],
+) -> Any:
+    """Splice per-turn ``[P_t + G_t - 1, V, topk]`` routed-experts arrays into one trajectory array.
+
+    Preserves each turn's exact decode routing for assistant tokens while using turn ``t + 1``'s
+    prefill routing for the intervening tool-output tokens so ``CheckpointSafeR3`` matches vLLM's
+    exact expert choices across all turns without length drift.
+    """
+    if not segments:
+        raise ValueError("merge_multiturn_routed_experts requires at least one turn segment")
+    if len(segments) == 1:
+        p0, g0, arr0 = segments[0]
+        expected0 = p0 + g0 - 1
+        actual0 = int(arr0.shape[0]) if hasattr(arr0, "shape") else len(arr0)
+        if actual0 != expected0:
+            raise ValueError(
+                f"Turn 0 routed_experts length mismatch: expected {expected0}, got {actual0}"
+            )
+        return arr0
+
+    for idx, (p_t, g_t, arr_t) in enumerate(segments):
+        expected_len = p_t + g_t - 1
+        actual_len = int(arr_t.shape[0]) if hasattr(arr_t, "shape") else len(arr_t)
+        if actual_len != expected_len:
+            raise ValueError(
+                f"Turn {idx} routed_experts length mismatch: expected {expected_len}, got {actual_len}"
+            )
+        if idx > 0:
+            prev_p, prev_g, _ = segments[idx - 1]
+            if p_t < prev_p + prev_g:
+                raise ValueError(
+                    f"Turn {idx} prompt length ({p_t}) precedes end of turn {idx - 1} ({prev_p + prev_g})"
+                )
+
+    last_arr = segments[-1][2]
+    if hasattr(last_arr, "copy") and hasattr(last_arr, "shape"):
+        merged = last_arr.copy()
+        p0, g0, arr0 = segments[0]
+        end0 = p0 + g0 - 1
+        merged[:end0] = arr0
+        for idx in range(1, len(segments) - 1):
+            prev_p, prev_g, _ = segments[idx - 1]
+            p_t, g_t, arr_t = segments[idx]
+            prev_end = prev_p + prev_g - 1
+            cur_end = p_t + g_t - 1
+            merged[prev_end:cur_end] = arr_t[prev_end:cur_end]
+        return merged
+
+    # Pure-Python nested-list fallback for CPU tests without NumPy
+    merged_list = copy.deepcopy(list(last_arr))
+    p0, g0, arr0 = segments[0]
+    end0 = p0 + g0 - 1
+    merged_list[:end0] = copy.deepcopy(list(arr0))
+    for idx in range(1, len(segments) - 1):
+        prev_p, prev_g, _ = segments[idx - 1]
+        p_t, g_t, arr_t = segments[idx]
+        prev_end = prev_p + prev_g - 1
+        cur_end = p_t + g_t - 1
+        merged_list[prev_end:cur_end] = copy.deepcopy(list(arr_t[prev_end:cur_end]))
+    return merged_list
+
+
+def _invoke_tool_callback(
+    tool_executor: Any,
+    *,
+    tool_name: str,
+    args: Mapping[str, Any],
+    task_id: str,
+    turn: int,
+) -> dict[str, Any]:
+    if hasattr(tool_executor, "execute_tool") and callable(tool_executor.execute_tool):
+        raw = tool_executor.execute_tool(tool_name=tool_name, args=args, task_id=task_id, turn=turn)
+    elif callable(tool_executor):
+        raw = tool_executor(tool_name=tool_name, args=args, task_id=task_id, turn=turn)
+    else:
+        raise TypeError("tool_executor must be callable or expose execute_tool(...)")
+    return normalize_tool_response(raw)
+
+
+def run_multiturn_rollout_step(
+    *,
+    generate_fn: Callable[[dict[str, Any]], dict[str, Any]],
+    tool_executor: Any | None,
+    tokenize_fn: Callable[[str], Sequence[int]] | None,
+    global_step: int,
+    policy_version: int,
+    active_vllm_dir: str | Path | None,
+    step_prompts: Sequence[Mapping[str, Any]],
+    reasoning_effort: str,
+    group_size: int,
+    seed: int,
+    r3_mode: str,
+    step_ipc_dir: Path,
+    temperature: float,
+    top_p: float,
+    top_k: int,
+    max_tokens: int,
+    max_length: int,
+    max_turns: int = 1,
+    family: ModelFamilyAdapter | str | None = None,
+    enable_thinking: bool | None = None,
+    load_routed_fn: Callable[[str], Any] | None = None,
+    save_routed_fn: Callable[[str, Any], None] | None = None,
+) -> dict[str, Any]:
+    """Execute single-turn (``max_turns == 1``) or bounded multi-turn tool rollouts.
+
+    When ``max_turns == 1``, executes the exact single-turn ``/generate`` path unchanged.
+    When ``max_turns > 1``, parses native Inkling tool calls (``<|content_invoke_tool_json|>``),
+    invokes ``tool_executor``, tokenizes ``<|message_tool|>{name}<|content_text|>{output}<|end_message|>``
+    with ``assistant_mask = 0``, concatenates assistant tokens across turns with ``assistant_mask = 1``
+    and exact behavior logprobs, and splices per-turn routed experts for ``CheckpointSafeR3``.
+    """
+    if max_turns < 1:
+        raise ValueError("max_turns must be >= 1")
+    if max_turns == 1:
+        vllm_req = build_vllm_rollout_request(
+            global_step=global_step,
+            policy_version=policy_version,
+            active_vllm_dir=active_vllm_dir,
+            step_prompts=step_prompts,
+            reasoning_effort=reasoning_effort,
+            group_size=group_size,
+            seed=seed,
+            r3_mode=r3_mode,
+            step_ipc_dir=step_ipc_dir,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            max_tokens=max_tokens,
+            family=family,
+            enable_thinking=enable_thinking,
+        )
+        return generate_fn(vllm_req)
+
+    if tool_executor is None:
+        raise ValueError("run_multiturn_rollout_step with max_turns > 1 requires tool_executor")
+    if tokenize_fn is None:
+        raise ValueError("run_multiturn_rollout_step with max_turns > 1 requires tokenize_fn")
+
+    adapter = (
+        resolve_model_family(family)
+        if family is not None
+        else resolve_model_family("inkling2_loop")
+    )
+    want_routed = r3_mode == "replay" and adapter.is_moe
+    if want_routed and (load_routed_fn is None or save_routed_fn is None):
+        import numpy as np
+
+        if load_routed_fn is None:
+            load_routed_fn = lambda p: np.load(p)  # noqa: E731
+        if save_routed_fn is None:
+            save_routed_fn = lambda p, arr: np.save(p, arr)  # noqa: E731
+
+    # Turn 0: batched B x G generation identical in structure to single-turn, with include_raw_text=True
+    turn0_req = build_vllm_rollout_request(
+        global_step=global_step,
+        policy_version=policy_version,
+        active_vllm_dir=active_vllm_dir,
+        step_prompts=step_prompts,
+        reasoning_effort=reasoning_effort,
+        group_size=group_size,
+        seed=seed,
+        r3_mode=r3_mode,
+        step_ipc_dir=step_ipc_dir,
+        temperature=temperature,
+        top_p=top_p,
+        top_k=top_k,
+        max_tokens=max_tokens,
+        family=adapter,
+        enable_thinking=enable_thinking,
+    )
+    turn0_req["include_raw_text"] = True
+    for task_entry, prompt_info in zip(turn0_req["tasks"], step_prompts, strict=True):
+        p_ids_known = prompt_info.get("prompt_ids")
+        if p_ids_known is not None:
+            rem0 = max_length - len(p_ids_known)
+            if rem0 < 1:
+                raise ValueError(
+                    f"Task {prompt_info['id']} prompt length ({len(p_ids_known)}) >= max_length ({max_length})"
+                )
+            if rem0 < max_tokens:
+                task_entry["max_tokens"] = rem0
+
+    resp0 = generate_fn(turn0_req)
+    total_elapsed = float(resp0.get("elapsed_seconds", 0.0))
+    total_out_tokens = int(resp0.get("total_output_tokens", 0))
+
+    v_tasks0 = resp0["tasks"]
+    if len(v_tasks0) != len(step_prompts):
+        raise RuntimeError(
+            f"Turn 0 task count mismatch: expected {len(step_prompts)}, got {len(v_tasks0)}"
+        )
+
+    # Per-(task_idx, cand_idx) rollout trajectories
+    trajs: list[list[dict[str, Any]]] = []
+    for t_idx, (prompt_info, req_task, v_task) in enumerate(
+        zip(step_prompts, turn0_req["tasks"], v_tasks0, strict=True)
+    ):
+        init_prompt_ids = v_task.get("prompt_token_ids") or prompt_info.get("prompt_ids")
+        if not init_prompt_ids:
+            raise RuntimeError(
+                f"Task {prompt_info['id']} missing prompt_token_ids for multi-turn RL"
+            )
+        init_prompt_ids = [int(tok) for tok in init_prompt_ids]
+        if prompt_info.get("prompt_ids") is not None:
+            verify_prompt_token_alignment(init_prompt_ids, prompt_info["prompt_ids"])
+
+        task_trajs: list[dict[str, Any]] = []
+        for c_idx, cand0 in enumerate(v_task["candidates"]):
+            toks0 = [int(tok) for tok in cand0["token_ids"]]
+            lps0 = [float(lp) for lp in cand0["old_logprobs"]]
+            raw0 = str(cand0.get("raw_text") or "")
+            routed_segs: list[tuple[int, int, str]] = []
+            if want_routed and cand0.get("routed_experts_path"):
+                routed_segs.append(
+                    (len(init_prompt_ids), len(toks0), str(cand0["routed_experts_path"]))
+                )
+            task_trajs.append(
+                {
+                    "task_idx": t_idx,
+                    "cand_idx": c_idx,
+                    "task_id": str(prompt_info["id"]),
+                    "candidate_id": str(cand0["candidate_id"]),
+                    "image_path": prompt_info.get("image_path"),
+                    "initial_prompt_ids": list(init_prompt_ids),
+                    "cur_prompt_ids": list(init_prompt_ids) + list(toks0),
+                    "cur_vllm_prompt": str(req_task["prompt"]) + raw0,
+                    "rollout_token_ids": list(toks0),
+                    "assistant_mask": [1] * len(toks0),
+                    "old_logprobs": list(lps0),
+                    "routed_segments": routed_segs,
+                    "last_turn_cand": dict(cand0),
+                    "full_raw_chunks": [raw0],
+                    "turns": [
+                        {
+                            "turn": 0,
+                            "token_count": len(toks0),
+                            "finish_reason": cand0.get("finish_reason"),
+                            "raw_text": raw0,
+                            "tool_call": None,
+                            "tool_response": None,
+                        }
+                    ],
+                    "tool_calls_executed": 0,
+                    "stop_reason": None,
+                    "active": True,
+                    "next_max_tokens": max_tokens,
+                }
+            )
+        trajs.append(task_trajs)
+
+    # Iterate tool execution + follow-up assistant turns up to max_turns
+    for turn in range(max_turns):
+        continuations: list[dict[str, Any]] = []
+        for task_trajs in trajs:
+            for traj in task_trajs:
+                if not traj["active"]:
+                    continue
+                last_cand = traj["last_turn_cand"]
+                last_raw = str(last_cand.get("raw_text") or "")
+                finish_reason = last_cand.get("finish_reason")
+                if finish_reason == "length" or last_cand.get("truncated_in_thinking"):
+                    traj["active"] = False
+                    traj["stop_reason"] = "length"
+                    continue
+
+                call = parse_inkling_tool_call(last_raw)
+                if call is None:
+                    traj["active"] = False
+                    traj["stop_reason"] = "final_answer"
+                    continue
+                if not call.complete:
+                    traj["active"] = False
+                    traj["stop_reason"] = "truncated_tool_call"
+                    continue
+
+                traj["turns"][-1]["tool_call"] = {
+                    "name": call.name,
+                    "args": call.args if call.valid_json else {},
+                    "raw_args": call.raw_args,
+                    "valid_json": call.valid_json,
+                }
+                if turn + 1 >= max_turns:
+                    traj["active"] = False
+                    traj["stop_reason"] = "max_turns"
+                    continue
+
+                if not call.valid_json:
+                    tool_resp = {
+                        "ok": False,
+                        "output": f"Invalid tool JSON arguments: {call.parse_error}",
+                        "done": False,
+                    }
+                else:
+                    tool_resp = _invoke_tool_callback(
+                        tool_executor,
+                        tool_name=call.name,
+                        args=call.args,
+                        task_id=traj["task_id"],
+                        turn=turn,
+                    )
+                traj["turns"][-1]["tool_response"] = dict(tool_resp)
+                traj["tool_calls_executed"] += 1
+
+                tool_msg = format_inkling_tool_result(
+                    call.name,
+                    tool_resp["output"],
+                    is_error=False,
+                )
+                traj["full_raw_chunks"].append(tool_msg)
+
+                if tool_resp["done"]:
+                    traj["active"] = False
+                    traj["stop_reason"] = "tool_done"
+                    if not traj["last_turn_cand"].get("final_text"):
+                        traj["last_turn_cand"]["final_text"] = tool_resp["output"]
+                        traj["last_turn_cand"]["completion"] = tool_resp["output"]
+                    continue
+
+                tool_token_ids = [int(tok) for tok in tokenize_fn(tool_msg)]
+                if not tool_token_ids:
+                    raise RuntimeError(
+                        f"Tokenizer produced zero tokens for tool output of {call.name!r}"
+                    )
+                next_prompt_len = (
+                    len(traj["initial_prompt_ids"])
+                    + len(traj["rollout_token_ids"])
+                    + len(tool_token_ids)
+                )
+                if next_prompt_len >= max_length:
+                    traj["active"] = False
+                    traj["stop_reason"] = "max_length"
+                    continue
+
+                traj["rollout_token_ids"].extend(tool_token_ids)
+                traj["assistant_mask"].extend([0] * len(tool_token_ids))
+                traj["old_logprobs"].extend([0.0] * len(tool_token_ids))
+                traj["cur_prompt_ids"] = traj["initial_prompt_ids"] + traj["rollout_token_ids"]
+                traj["cur_vllm_prompt"] = traj["cur_vllm_prompt"] + tool_msg
+                traj["next_max_tokens"] = min(max_tokens, max_length - next_prompt_len)
+                continuations.append(traj)
+
+        if not continuations or turn + 1 >= max_turns:
+            break
+
+        next_turn = turn + 1
+        turn_ipc_dir = step_ipc_dir / f"turn_{next_turn:02d}"
+        cont_tasks: list[dict[str, Any]] = []
+        for traj in continuations:
+            entry: dict[str, Any] = {
+                "task_id": f"{traj['candidate_id']}::turn{next_turn}",
+                "prompt": traj["cur_vllm_prompt"],
+                "prompt_text": traj["cur_vllm_prompt"],
+                "image_path": traj["image_path"],
+                "expected_prompt_token_ids": list(traj["cur_prompt_ids"]),
+                "max_tokens": int(traj["next_max_tokens"]),
+            }
+            if not traj["image_path"]:
+                entry["prompt_token_ids"] = list(traj["cur_prompt_ids"])
+            cont_tasks.append(entry)
+
+        turn_req: dict[str, Any] = {
+            "step": int(global_step),
+            "policy_version": int(policy_version),
+            "model_family": adapter.name,
+            "vllm_adapter_dir": str(active_vllm_dir) if active_vllm_dir is not None else None,
+            "adapter_name": f"policy-v{int(policy_version):06d}",
+            "reasoning_effort": str(reasoning_effort),
+            "enable_thinking": enable_thinking,
+            "group_size": 1,
+            "seed": int(seed) + int(global_step) * 97 + next_turn * 1009,
+            "return_routed_experts": want_routed,
+            "return_prompt_token_ids": True,
+            "include_raw_text": True,
+            "routed_ipc_dir": str(turn_ipc_dir) if want_routed else None,
+            "sampling": {
+                "temperature": float(temperature),
+                "top_p": float(top_p),
+                "top_k": int(top_k),
+                "max_tokens": int(max_tokens),
+                "stop_token_ids": list(adapter.stop_token_ids),
+            },
+            "tasks": cont_tasks,
+        }
+        turn_resp = generate_fn(turn_req)
+        total_elapsed += float(turn_resp.get("elapsed_seconds", 0.0))
+        total_out_tokens += int(turn_resp.get("total_output_tokens", 0))
+
+        v_cont_tasks = turn_resp["tasks"]
+        if len(v_cont_tasks) != len(continuations):
+            raise RuntimeError(
+                f"Turn {next_turn} continuation count mismatch: "
+                f"expected {len(continuations)}, got {len(v_cont_tasks)}"
+            )
+        for traj, v_cont in zip(continuations, v_cont_tasks, strict=True):
+            if v_cont.get("prompt_token_ids") is not None:
+                verify_prompt_token_alignment(v_cont["prompt_token_ids"], traj["cur_prompt_ids"])
+            cand_t = v_cont["candidates"][0]
+            toks_t = [int(tok) for tok in cand_t["token_ids"]]
+            lps_t = [float(lp) for lp in cand_t["old_logprobs"]]
+            raw_t = str(cand_t.get("raw_text") or "")
+            prompt_len_t = len(traj["cur_prompt_ids"])
+
+            traj["rollout_token_ids"].extend(toks_t)
+            traj["assistant_mask"].extend([1] * len(toks_t))
+            traj["old_logprobs"].extend(lps_t)
+            traj["cur_prompt_ids"] = traj["initial_prompt_ids"] + traj["rollout_token_ids"]
+            traj["cur_vllm_prompt"] = traj["cur_vllm_prompt"] + raw_t
+            traj["full_raw_chunks"].append(raw_t)
+            traj["last_turn_cand"] = dict(cand_t)
+            if want_routed and cand_t.get("routed_experts_path"):
+                traj["routed_segments"].append(
+                    (prompt_len_t, len(toks_t), str(cand_t["routed_experts_path"]))
+                )
+            traj["turns"].append(
+                {
+                    "turn": next_turn,
+                    "token_count": len(toks_t),
+                    "finish_reason": cand_t.get("finish_reason"),
+                    "raw_text": raw_t,
+                    "tool_call": None,
+                    "tool_response": None,
+                }
+            )
+
+    # Assemble final canonical task/candidate response matching single-turn schema
+    final_tasks: list[dict[str, Any]] = []
+    for t_idx, (prompt_info, task_trajs) in enumerate(zip(step_prompts, trajs, strict=True)):
+        final_cands: list[dict[str, Any]] = []
+        for c_idx, traj in enumerate(task_trajs):
+            last_cand = traj["last_turn_cand"]
+            routed_path_out: str | None = last_cand.get("routed_experts_path")
+            routed_shape_out = last_cand.get("routed_experts_shape")
+            if want_routed and len(traj["routed_segments"]) > 1:
+                assert load_routed_fn is not None and save_routed_fn is not None
+                loaded_segs = [
+                    (p_len, g_len, load_routed_fn(r_path))
+                    for p_len, g_len, r_path in traj["routed_segments"]
+                ]
+                merged_arr = merge_multiturn_routed_experts(loaded_segs)
+                expected_merged_len = (
+                    len(traj["initial_prompt_ids"]) + len(traj["rollout_token_ids"]) - 1
+                )
+                actual_merged_len = (
+                    int(merged_arr.shape[0]) if hasattr(merged_arr, "shape") else len(merged_arr)
+                )
+                if actual_merged_len != expected_merged_len:
+                    raise RuntimeError(
+                        f"Merged routed_experts length mismatch for {traj['candidate_id']}: "
+                        f"expected {expected_merged_len}, got {actual_merged_len}"
+                    )
+                step_ipc_dir.mkdir(parents=True, exist_ok=True)
+                merged_path = step_ipc_dir / f"s{global_step:04d}_t{t_idx}_c{c_idx}_merged.npy"
+                save_routed_fn(str(merged_path), merged_arr)
+                routed_path_out = str(merged_path)
+                routed_shape_out = (
+                    [int(x) for x in merged_arr.shape]
+                    if hasattr(merged_arr, "shape")
+                    else [actual_merged_len]
+                )
+
+            asst_mask = list(traj["assistant_mask"])
+            truncated_out = bool(last_cand.get("truncated", False)) or (
+                traj["stop_reason"] == "truncated_tool_call"
+            )
+            final_cands.append(
+                {
+                    **last_cand,
+                    "candidate_id": traj["candidate_id"],
+                    "policy_version": int(policy_version),
+                    "truncated": truncated_out,
+                    "token_ids": list(traj["rollout_token_ids"]),
+                    "token_count": len(traj["rollout_token_ids"]),
+                    "assistant_token_count": sum(asst_mask),
+                    "assistant_mask": asst_mask,
+                    "completion_mask": asst_mask,
+                    "old_logprobs": list(traj["old_logprobs"]),
+                    "num_turns": len(traj["turns"]),
+                    "tool_calls_executed": int(traj["tool_calls_executed"]),
+                    "turns": traj["turns"],
+                    "stop_reason": traj["stop_reason"],
+                    "full_raw_text": "".join(traj["full_raw_chunks"]),
+                    "routed_experts_path": routed_path_out,
+                    "routed_experts_shape": routed_shape_out,
+                }
+            )
+        final_tasks.append(
+            {
+                "task_id": str(prompt_info["id"]),
+                "prompt_token_count": len(task_trajs[0]["initial_prompt_ids"]),
+                "prompt_token_ids": list(task_trajs[0]["initial_prompt_ids"]),
+                "candidates": final_cands,
+            }
+        )
+
+    return {
+        "status": "ok",
+        "step": int(global_step),
+        "policy_version": int(policy_version),
+        "adapter_name": resp0.get("adapter_name"),
+        "elapsed_seconds": round(total_elapsed, 3),
+        "total_output_tokens": total_out_tokens,
+        "throughput_tok_per_s": round(total_out_tokens / max(total_elapsed, 1e-6), 1),
+        "tasks": final_tasks,
     }
 
 
@@ -1978,7 +2773,7 @@ def build_training_identity(
     if resolved_family not in ("", "auto"):
         if resolve_model_family(resolved_family).is_inkling:
             resolved_effort = normalize_vllm_effort(args.reasoning_effort)
-    return {
+    identity: dict[str, Any] = {
         "workflow": "online_grpo",
         "model": str(args.model),
         "model_family": resolved_family,
@@ -2015,6 +2810,10 @@ def build_training_identity(
         "precision": str(args.precision),
         "seed": int(args.seed),
     }
+    max_turns_val = int(getattr(args, "max_turns", 1))
+    if max_turns_val > 1:
+        identity["max_turns"] = max_turns_val
+    return identity
 
 
 def validate_resume_precheck(
@@ -2316,6 +3115,9 @@ def backward_and_step_batch(
                 continue
             tok_ids = vc["token_ids"]
             beh_lps = vc["old_logprobs"]
+            assistant_mask = vc.get("assistant_mask")
+            if assistant_mask is None and vc.get("completion_mask") is not None:
+                assistant_mask = vc.get("completion_mask")
             snap = None
             if r3_mode == "replay" and r3 is not None:
                 routed = load_routed_fn(vc["routed_experts_path"])
@@ -2380,7 +3182,10 @@ def backward_and_step_batch(
                 )
 
             diag = cross_engine_parity_diagnostics(
-                beh_lps, learner_old_lp_temp.float().cpu().tolist(), off_policy_cfg
+                beh_lps,
+                learner_old_lp_temp.float().cpu().tolist(),
+                off_policy_cfg,
+                mask=assistant_mask,
             )
             if not diag["passed"]:
                 all_parity_passed = False
@@ -2409,6 +3214,7 @@ def backward_and_step_batch(
                 token_norm=token_norm,
                 max_tokens=max_tokens,
                 batch_denom=batch_denom,
+                assistant_mask=assistant_mask,
             )
 
             if r3_mode == "replay" and r3 is not None and gradient_checkpointing:
@@ -2830,6 +3636,26 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
     )
     validate_vllm_worker_health(vllm_health, family=family, effective_r3_mode=effective_r3_mode)
     reward_backend = build_reward_backend(args)
+    tool_client: ToolHTTPClient | None = None
+    if int(getattr(args, "max_turns", 1)) > 1:
+        eff_tool_url = args.tool_server_url or args.reward_url
+        token_env = args.tool_auth_token_env or (
+            args.reward_auth_token_env if args.tool_server_url is None else None
+        )
+        tool_auth_token: str | None = None
+        if token_env:
+            tool_auth_token = os.environ.get(token_env)
+            if not tool_auth_token:
+                raise RuntimeError(f"Tool auth token env var {token_env!r} is unset or empty")
+        allow_non_loopback = bool(args.tool_allow_non_loopback) or (
+            args.tool_server_url is None and bool(args.reward_allow_non_loopback)
+        )
+        tool_client = ToolHTTPClient(
+            eff_tool_url,
+            timeout=args.tool_timeout,
+            auth_token=tool_auth_token,
+            allow_non_loopback=allow_non_loopback,
+        )
     wb = OptionalWandbLogger.create(
         project=args.wandb_project,
         entity=args.wandb_entity,
@@ -2894,6 +3720,8 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 raise ValueError(
                     f"Row {tid!r} includes an image, but model config has no vision_config"
                 )
+            row_sys_prompt = extract_row_system_prompt(row, row_id=tid)
+            row_tool_decls = extract_row_tool_declarations(row, row_id=tid)
             hf_prompt, vllm_prompt = build_family_hf_prompt_for_rl(
                 family,
                 processor=processor,
@@ -2901,6 +3729,8 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 include_image=has_img,
                 reasoning_effort=args.reasoning_effort,
                 enable_thinking=args.enable_thinking,
+                system_prompt=row_sys_prompt,
+                tool_declarations=row_tool_decls,
             )
             proc_kwargs: dict[str, Any] = {
                 "text": [hf_prompt],
@@ -2929,6 +3759,8 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 "id": tid,
                 "level": row.get("level"),
                 "prompt_text": str(row["prompt"]),
+                "system_prompt": row_sys_prompt,
+                "tool_declarations": row_tool_decls,
                 "metadata": cand_meta or None,
                 "vllm_prompt": vllm_prompt,
                 "prefilled_open": (
@@ -2985,26 +3817,63 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             step_ipc_dir = ipc_dir / f"step_{global_step:06d}"
 
             # 1. Rollout vLLM worker call with exact prompt token-ID alignment verification
-            vllm_req = build_vllm_rollout_request(
-                global_step=global_step,
-                policy_version=cursor_state["policy_version"],
-                active_vllm_dir=active_vllm_dir,
-                step_prompts=step_prompts,
-                reasoning_effort=args.reasoning_effort,
-                group_size=args.group_size,
-                seed=args.seed,
-                r3_mode=effective_r3_mode,
-                step_ipc_dir=step_ipc_dir,
-                temperature=args.temperature,
-                top_p=args.top_p,
-                top_k=args.top_k,
-                max_tokens=args.max_tokens,
-                family=family,
-                enable_thinking=args.enable_thinking,
-            )
-            vllm_resp = http_json(
-                f"{args.vllm_url.rstrip('/')}/generate", vllm_req, timeout=args.vllm_timeout
-            )
+            if int(getattr(args, "max_turns", 1)) > 1:
+
+                def _tokenize_tool_text(text: str) -> list[int]:
+                    tok = getattr(processor, "tokenizer", processor)
+                    encoded = tok(text, add_special_tokens=False)
+                    ids = encoded["input_ids"]
+                    if ids and isinstance(ids[0], list):
+                        ids = ids[0]
+                    return [int(x) for x in ids]
+
+                vllm_resp = run_multiturn_rollout_step(
+                    generate_fn=lambda req_body: http_json(
+                        f"{args.vllm_url.rstrip('/')}/generate",
+                        req_body,
+                        timeout=args.vllm_timeout,
+                    ),
+                    tool_executor=tool_client,
+                    tokenize_fn=_tokenize_tool_text,
+                    global_step=global_step,
+                    policy_version=cursor_state["policy_version"],
+                    active_vllm_dir=active_vllm_dir,
+                    step_prompts=step_prompts,
+                    reasoning_effort=args.reasoning_effort,
+                    group_size=args.group_size,
+                    seed=args.seed,
+                    r3_mode=effective_r3_mode,
+                    step_ipc_dir=step_ipc_dir,
+                    temperature=args.temperature,
+                    top_p=args.top_p,
+                    top_k=args.top_k,
+                    max_tokens=args.max_tokens,
+                    max_length=args.max_length,
+                    max_turns=int(args.max_turns),
+                    family=family,
+                    enable_thinking=args.enable_thinking,
+                )
+            else:
+                vllm_req = build_vllm_rollout_request(
+                    global_step=global_step,
+                    policy_version=cursor_state["policy_version"],
+                    active_vllm_dir=active_vllm_dir,
+                    step_prompts=step_prompts,
+                    reasoning_effort=args.reasoning_effort,
+                    group_size=args.group_size,
+                    seed=args.seed,
+                    r3_mode=effective_r3_mode,
+                    step_ipc_dir=step_ipc_dir,
+                    temperature=args.temperature,
+                    top_p=args.top_p,
+                    top_k=args.top_k,
+                    max_tokens=args.max_tokens,
+                    family=family,
+                    enable_thinking=args.enable_thinking,
+                )
+                vllm_resp = http_json(
+                    f"{args.vllm_url.rstrip('/')}/generate", vllm_req, timeout=args.vllm_timeout
+                )
             t_roll = float(vllm_resp["elapsed_seconds"])
             last_loaded_vllm_dir = active_vllm_dir
             protected_after_rollout: set[Path] = {active_vllm_dir}

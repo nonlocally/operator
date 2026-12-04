@@ -814,3 +814,52 @@ def validate_response(request: Mapping[str, Any], response: Any) -> RewardBatchR
         schema_version=str(response.get("schema_version", PROTOCOL_SCHEMA_VERSION)),
         response_sha256=str(response_sha256),
     )
+
+
+def normalize_tool_request(payload: Any) -> dict[str, Any]:
+    """Validate and normalize a ``POST /execute_tool`` JSON request."""
+    if not isinstance(payload, Mapping):
+        raise RewardRequestError("tool execution request must be a JSON object")
+    tool_name = payload.get("tool_name")
+    if not isinstance(tool_name, str) or not tool_name.strip():
+        raise RewardRequestError("tool_name must be a non-empty string")
+    raw_args = payload.get("args")
+    if not isinstance(raw_args, Mapping):
+        raise RewardRequestError("args must be a JSON object")
+    task_id = payload.get("task_id")
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise RewardRequestError("task_id must be a non-empty string")
+    turn = payload.get("turn")
+    if isinstance(turn, bool) or not isinstance(turn, int) or turn < 0:
+        raise RewardRequestError("turn must be a non-negative integer")
+    try:
+        norm_args = normalize_json_value(dict(raw_args))
+        canonical_json(norm_args)
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise RewardRequestError(f"args contains non-finite or invalid JSON data: {exc}") from exc
+    return {
+        "tool_name": tool_name.strip(),
+        "args": norm_args,
+        "task_id": task_id,
+        "turn": int(turn),
+    }
+
+
+def normalize_tool_response(payload: Any) -> dict[str, Any]:
+    """Validate and normalize a ``POST /execute_tool`` JSON response."""
+    if not isinstance(payload, Mapping):
+        raise RewardMeasurementFault("tool", "Tool execution response must be a JSON object")
+    ok = payload.get("ok")
+    if not isinstance(ok, bool):
+        raise RewardMeasurementFault("tool", "Tool response 'ok' must be a boolean")
+    output = payload.get("output")
+    if not isinstance(output, str):
+        raise RewardMeasurementFault("tool", "Tool response 'output' must be a string")
+    done = payload.get("done", False)
+    if not isinstance(done, bool):
+        raise RewardMeasurementFault("tool", "Tool response 'done' must be a boolean")
+    return {
+        "ok": ok,
+        "output": output,
+        "done": done,
+    }
