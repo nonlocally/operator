@@ -853,6 +853,8 @@ class ModelFamilyAdapter:
         enable_thinking: bool | None = None,
         include_image: bool = True,
         prefill_direct_text: bool = False,
+        system_prompt: str | None = None,
+        tool_declarations: Sequence[Mapping[str, Any]] | None = None,
     ) -> str:
         """Build a raw single-turn vLLM prompt string for this model family."""
         if self.is_inkling:
@@ -862,6 +864,8 @@ class ModelFamilyAdapter:
                 reasoning_effort=eff,
                 include_image=include_image,
                 prefill_direct_text=prefill_direct_text,
+                system_prompt=system_prompt,
+                tool_declarations=tool_declarations,
             )
         think_on = self.resolve_enable_thinking(
             reasoning_effort=reasoning_effort, enable_thinking=enable_thinking
@@ -882,6 +886,8 @@ class ModelFamilyAdapter:
         reasoning_effort: str | float | int | None = "0.2",
         enable_thinking: bool | None = None,
         include_initial_image: bool = True,
+        system_prompt: str | None = None,
+        tool_declarations: Sequence[Mapping[str, Any]] | None = None,
     ) -> tuple[str, list[str]]:
         """Build a raw multi-turn vLLM prompt string + extra image paths for this family."""
         if self.is_inkling:
@@ -891,6 +897,8 @@ class ModelFamilyAdapter:
                 history,
                 reasoning_effort=eff,
                 include_initial_image=include_initial_image,
+                system_prompt=system_prompt,
+                tool_declarations=tool_declarations,
             )
 
         think_on = self.resolve_enable_thinking(
@@ -984,6 +992,8 @@ class ModelFamilyAdapter:
         *,
         reasoning_effort: str | float | int | None = "0.2",
         enable_thinking: bool | None = None,
+        system_prompt: str | None = None,
+        tool_declarations: Sequence[Mapping[str, Any]] | None = None,
     ) -> tuple[str, str]:
         """Return ``(hf_prompt, vllm_prompt)`` for cross-engine token-aligned RL."""
         return build_family_hf_prompt_for_rl(
@@ -993,6 +1003,8 @@ class ModelFamilyAdapter:
             include_image=include_image,
             reasoning_effort=reasoning_effort,
             enable_thinking=enable_thinking,
+            system_prompt=system_prompt,
+            tool_declarations=tool_declarations,
         )
 
     def export_vllm_adapter(
@@ -1331,6 +1343,7 @@ def render_family_chat_prompt(
     enable_thinking: bool | None = None,
     raw_completion: bool = False,
     preserve_thinking: bool | None = None,
+    tools: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
     """Render a generation prompt via ``processor.apply_chat_template`` for any family."""
     if family is None:
@@ -1363,6 +1376,8 @@ def render_family_chat_prompt(
         "add_generation_prompt": True,
         **extra,
     }
+    if tools:
+        template_kwargs["tools"] = [dict(t) for t in tools]
     filtered = _filter_apply_chat_template_kwargs(processor, template_kwargs)
     return processor.apply_chat_template(prompt_messages, **filtered)
 
@@ -1390,6 +1405,7 @@ def render_family_sft_pair(
     enable_thinking: bool | None = None,
     raw_completion: bool = False,
     preserve_thinking: bool | None = None,
+    tools: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[str, str]:
     """Render ``(prompt_text, full_text)`` with strict prompt-prefix invariance & family EOS."""
     if family is None:
@@ -1421,6 +1437,7 @@ def render_family_sft_pair(
         enable_thinking=enable_thinking,
         raw_completion=raw_completion,
         preserve_thinking=preserve_thinking,
+        tools=tools,
     )
     eos_token = adapter.resolve_raw_completion_eos(processor)
     if raw_completion:
@@ -1442,6 +1459,8 @@ def render_family_sft_pair(
         "add_generation_prompt": False,
         **extra,
     }
+    if tools:
+        template_kwargs["tools"] = [dict(t) for t in tools]
     filtered = _filter_apply_chat_template_kwargs(processor, template_kwargs)
     full_text = processor.apply_chat_template(full_messages, **filtered)
     if full_text.startswith(prompt_text):
@@ -1559,6 +1578,8 @@ def build_family_hf_prompt_for_rl(
     include_image: bool,
     reasoning_effort: str | float | int | None = "0.2",
     enable_thinking: bool | None = None,
+    system_prompt: str | None = None,
+    tool_declarations: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[str, str]:
     """Return ``(hf_prompt, vllm_prompt)`` for cross-engine token-aligned RL."""
     adapter = get_model_family(family)
@@ -1570,25 +1591,34 @@ def build_family_hf_prompt_for_rl(
             reasoning_effort=wire,
             include_image=include_image,
             prefill_direct_text=False,
+            system_prompt=system_prompt,
+            tool_declarations=tool_declarations,
         )
         vllm_prompt = build_inkling_vllm_prompt(
             user_prompt,
             reasoning_effort=wire,
             include_image=include_image,
             prefill_direct_text=False,
+            system_prompt=system_prompt,
+            tool_declarations=tool_declarations,
         )
         return hf_prompt, vllm_prompt
 
     content: Any = (
         [{"type": "image"}, {"type": "text", "text": user_prompt}] if include_image else user_prompt
     )
+    messages: list[dict[str, Any]] = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    messages.append({"role": "user", "content": content})
     rendered = render_family_chat_prompt(
         adapter,
         processor,
-        [{"role": "user", "content": content}],
+        messages,
         reasoning_effort=reasoning_effort,
         enable_thinking=enable_thinking,
         raw_completion=False,
+        tools=tool_declarations,
     )
     return rendered, rendered
 

@@ -1499,10 +1499,12 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                                 ) * 0.0
                             else:
                                 learner_old_lp_temp = new_lp_temp.detach()
+                                asst_mask = slot.get("assistant_mask")
                                 diag = cross_engine_parity_diagnostics(
                                     beh_lps,
                                     learner_old_lp_temp.float().cpu().tolist(),
                                     off_policy_cfg,
+                                    mask=asst_mask,
                                 )
                                 if not diag["passed"]:
                                     local_parity_failed = True
@@ -1525,6 +1527,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                                         token_norm=args.resolved_token_norm,
                                         max_tokens=args.max_tokens,
                                         batch_denom=fixed_batch_denom,
+                                        assistant_mask=asst_mask,
                                     )
                                 except ValueError:
                                     local_nonfinite_loss = True

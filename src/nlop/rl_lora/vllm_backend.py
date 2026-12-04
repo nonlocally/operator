@@ -842,19 +842,41 @@ def cross_engine_parity_diagnostics(
     behavior_logprobs: Sequence[float],
     learner_logprobs: Sequence[float],
     config: OffPolicyCorrectionConfig | None = None,
+    *,
+    mask: Sequence[int | float | bool] | None = None,
 ) -> dict[str, Any]:
     """Measure rollout-vs-learner log-probability divergence and enforce safety gates.
 
     ``behavior_logprobs`` are ``log pi_vllm(y_t | y_<t)`` and ``learner_logprobs`` are
-    ``log pi_hf(y_t | y_<t)`` (BF16/FP32 with R3 replay).
+    ``log pi_hf(y_t | y_<t)`` (BF16/FP32 with R3 replay). When ``mask`` is provided
+    (e.g. multi-turn ``assistant_mask``), parity metrics and gates evaluate ONLY
+    active (``mask == 1``) assistant tokens, ignoring environment-injected tool tokens.
     """
     cfg = config or OffPolicyCorrectionConfig()
     if not behavior_logprobs or len(behavior_logprobs) != len(learner_logprobs):
         raise ValueError("behavior_logprobs and learner_logprobs must be nonempty and equal length")
-    b_lps = [float(x) for x in behavior_logprobs]
-    l_lps = [float(x) for x in learner_logprobs]
-    if any(not math.isfinite(x) for x in b_lps) or any(not math.isfinite(x) for x in l_lps):
+    b_all = [float(x) for x in behavior_logprobs]
+    l_all = [float(x) for x in learner_logprobs]
+    if any(not math.isfinite(x) for x in b_all) or any(not math.isfinite(x) for x in l_all):
         raise ValueError("behavior_logprobs and learner_logprobs must all be finite")
+
+    if mask is not None:
+        if len(mask) != len(b_all):
+            raise ValueError("mask length must match behavior_logprobs and learner_logprobs")
+        b_lps: list[float] = []
+        l_lps: list[float] = []
+        for b_val, l_val, m_raw in zip(b_all, l_all, mask, strict=True):
+            m_val = 1.0 if m_raw is True else (0.0 if m_raw is False else float(m_raw))
+            if not math.isfinite(m_val) or m_val not in (0.0, 1.0):
+                raise ValueError("mask must contain only finite zero/one values")
+            if m_val == 1.0:
+                b_lps.append(b_val)
+                l_lps.append(l_val)
+        if not b_lps:
+            raise ValueError("mask requires at least one active assistant token")
+    else:
+        b_lps = b_all
+        l_lps = l_all
 
     diffs = [l_lp - b_lp for b_lp, l_lp in zip(b_lps, l_lps, strict=True)]
     abs_diffs = [abs(d) for d in diffs]
@@ -1229,12 +1251,18 @@ class VLLMRolloutCandidate:
     logprobs_mode: str = "raw_logprobs"
     final_text: str | None = None
     code: str | None = None
+    assistant_mask: list[int] | None = None
 
     def __post_init__(self) -> None:
         if self.final_text is None:
             self.final_text = self.parsed_trace.final_text
         if self.code is None:
             self.code = self.parsed_trace.code
+        if self.assistant_mask is not None:
+            if len(self.assistant_mask) != len(self.token_ids):
+                raise ValueError("assistant_mask length must match token_ids length")
+            if any(m not in (0, 1) for m in self.assistant_mask):
+                raise ValueError("assistant_mask must contain only 0 or 1")
 
     @property
     def token_count(self) -> int:
@@ -1242,6 +1270,8 @@ class VLLMRolloutCandidate:
 
     @property
     def completion_mask(self) -> list[int]:
+        if self.assistant_mask is not None:
+            return list(self.assistant_mask)
         return [1] * len(self.token_ids)
 
     def to_rl_candidate_dict(self) -> dict[str, Any]:

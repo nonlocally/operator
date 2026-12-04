@@ -10,6 +10,8 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from nlop.inkling import normalize_tool_declarations
+
 _DEFAULT_OWNED_OUTPUT_NAMES: tuple[str, ...] = (
     "config.json",
     "run.json",
@@ -61,6 +63,87 @@ def resolve_relative_image(data_dir: Path, relative_str: Any, row_id: str) -> tu
             "(copy or hardlink images inside --data-dir instead of using external symlinks)"
         )
     return image_path, hashlib.sha256(image_path.read_bytes()).hexdigest()
+
+
+def extract_row_system_prompt(row: Mapping[str, Any], *, row_id: str | None = None) -> str | None:
+    """Validate and return an optional per-row ``system_prompt`` string."""
+    val = row.get("system_prompt")
+    if val is None:
+        return None
+    if not isinstance(val, str):
+        label = row_id or str(row.get("id") or "<unknown>")
+        raise ValueError(f"Row {label} 'system_prompt' must be a string")
+    return val if val else None
+
+
+def extract_row_tool_declarations(
+    row: Mapping[str, Any], *, row_id: str | None = None
+) -> list[dict[str, Any]] | None:
+    """Validate and return optional per-row ``tools`` or ``tool_declarations`` specs."""
+    has_tools = "tools" in row and row["tools"] is not None
+    has_decls = "tool_declarations" in row and row["tool_declarations"] is not None
+    if not has_tools and not has_decls:
+        return None
+    label = row_id or str(row.get("id") or "<unknown>")
+    try:
+        norm_tools = normalize_tool_declarations(row["tools"]) if has_tools else None
+        norm_decls = normalize_tool_declarations(row["tool_declarations"]) if has_decls else None
+    except ValueError as exc:
+        raise ValueError(f"Row {label}: {exc}") from exc
+    if norm_tools is not None and norm_decls is not None and norm_tools != norm_decls:
+        raise ValueError(f"Row {label} specifies conflicting 'tools' and 'tool_declarations'")
+    resolved = norm_decls if norm_decls is not None else norm_tools
+    return resolved if resolved else None
+
+
+def _validate_history_turn(row_id: str, turn_idx: int, turn: dict[str, Any]) -> None:
+    is_tool_turn = turn.get("tool_call") is not None or turn.get("tool_result") is not None
+    if is_tool_turn:
+        tool_call = turn.get("tool_call")
+        tool_result = turn.get("tool_result")
+        if tool_call is None:
+            raise ValueError(f"Row {row_id} history[{turn_idx}] tool turn requires 'tool_call'")
+        if tool_result is None:
+            raise ValueError(f"Row {row_id} history[{turn_idx}] tool turn requires 'tool_result'")
+        tool_name = turn.get("tool_name")
+        if tool_name is not None and (not isinstance(tool_name, str) or not tool_name.strip()):
+            raise ValueError(
+                f"Row {row_id} history[{turn_idx}] 'tool_name' must be a nonempty string"
+            )
+        if isinstance(tool_call, Mapping):
+            call_name = tool_call.get("name") or tool_name
+            if not isinstance(call_name, str) or not call_name.strip():
+                raise ValueError(
+                    f"Row {row_id} history[{turn_idx}] tool_call needs nonempty 'name' or 'tool_name'"
+                )
+        elif isinstance(tool_call, str):
+            if not tool_call.strip():
+                raise ValueError(
+                    f"Row {row_id} history[{turn_idx}] 'tool_call' string cannot be empty"
+                )
+        else:
+            raise ValueError(
+                f"Row {row_id} history[{turn_idx}] 'tool_call' must be a dict or string"
+            )
+        if not isinstance(tool_result, (str, Mapping, list)):
+            raise ValueError(
+                f"Row {row_id} history[{turn_idx}] 'tool_result' must be a string, dict, or list"
+            )
+        thinking = turn.get("thinking")
+        if thinking is not None and not isinstance(thinking, str):
+            raise ValueError(f"Row {row_id} history[{turn_idx}] 'thinking' must be a string")
+        fb_text = turn.get("feedback_text")
+        if fb_text is not None and not isinstance(fb_text, str):
+            raise ValueError(f"Row {row_id} history[{turn_idx}] 'feedback_text' must be a string")
+        return
+
+    fb_text = turn.get("feedback_text")
+    if not isinstance(fb_text, str) or not fb_text.strip():
+        raise ValueError(f"Row {row_id} history[{turn_idx}] needs nonempty 'feedback_text'")
+    for text_field in ("final_text", "completion", "code"):
+        val = turn.get(text_field)
+        if val is not None and not isinstance(val, str):
+            raise ValueError(f"Row {row_id} history[{turn_idx}] {text_field!r} must be a string")
 
 
 def load_rows(
@@ -159,6 +242,13 @@ def load_rows(
             row["image_path"] = None
             row["has_image"] = False
 
+        system_prompt = extract_row_system_prompt(row, row_id=row["id"])
+        if system_prompt is not None:
+            row["system_prompt"] = system_prompt
+        tool_decls = extract_row_tool_declarations(row, row_id=row["id"])
+        if tool_decls is not None:
+            row["tool_declarations"] = tool_decls
+
         extra_image_hashes: list[str] = []
         raw_history = row.get("history")
         if raw_history is not None:
@@ -168,17 +258,7 @@ def load_rows(
             for turn_idx, turn in enumerate(raw_history):
                 if not isinstance(turn, dict):
                     raise ValueError(f"Row {row['id']} history[{turn_idx}] must be a dict")
-                fb_text = turn.get("feedback_text")
-                if not isinstance(fb_text, str) or not fb_text.strip():
-                    raise ValueError(
-                        f"Row {row['id']} history[{turn_idx}] needs nonempty 'feedback_text'"
-                    )
-                for text_field in ("final_text", "completion", "code"):
-                    val = turn.get(text_field)
-                    if val is not None and not isinstance(val, str):
-                        raise ValueError(
-                            f"Row {row['id']} history[{turn_idx}] {text_field!r} must be a string"
-                        )
+                _validate_history_turn(row["id"], turn_idx, turn)
                 resolved_turn = dict(turn)
                 fb_img = turn.get("feedback_image")
                 if fb_img is not None and fb_img != "":
@@ -279,6 +359,8 @@ def load_train_curriculum(
             if tid in seen_ids:
                 raise ValueError(f"Duplicate train curriculum id: {tid!r}")
             seen_ids.add(tid)
+            extract_row_system_prompt(row, row_id=tid)
+            extract_row_tool_declarations(row, row_id=tid)
             normalized_row = row if row.get("id") == tid else {**row, "id": tid}
             digest.update(json.dumps(normalized_row, sort_keys=True).encode("utf-8"))
             rows.append(normalized_row)

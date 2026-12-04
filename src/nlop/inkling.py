@@ -105,6 +105,8 @@ INKLING_IMAGE_MARKER = "<|content_image|>"
 INKLING_IMAGE_PAD_TOKEN = "<|unused_200054|>"
 INKLING_THINKING_MARKER = "<|content_thinking|>"
 INKLING_TEXT_MARKER = "<|content_text|>"
+INKLING_XML_MARKER = "<|content_xml|>"
+INKLING_TOOL_DECLARE_NAME = "tool_declare"
 INKLING_INVOKE_TOOL_JSON_MARKER = "<|content_invoke_tool_json|>"
 INKLING_INVOKE_TOOL_TEXT_MARKER = "<|content_invoke_tool_text|>"
 INKLING_TOOL_ERROR_MARKER = "<|content_tool_error|>"
@@ -121,7 +123,7 @@ INKLING_WIRE_MARKERS: tuple[str, ...] = (
     INKLING_IMAGE_PAD_TOKEN,
     INKLING_THINKING_MARKER,
     INKLING_TEXT_MARKER,
-    "<|content_xml|>",
+    INKLING_XML_MARKER,
     INKLING_INVOKE_TOOL_JSON_MARKER,
     INKLING_INVOKE_TOOL_TEXT_MARKER,
     INKLING_TOOL_ERROR_MARKER,
@@ -542,19 +544,324 @@ def history_clean_text(
     return text if text else placeholder
 
 
+def _reject_nonfinite_json(constant: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant rejected: {constant}")
+
+
+def _canonical_compact_json(value: Any) -> str:
+    return json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+
+
+def normalize_tool_declarations(
+    tool_declarations: Sequence[Mapping[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Validate and normalize tool declarations to canonical Inkling spec dicts."""
+    if tool_declarations is None:
+        return []
+    if isinstance(tool_declarations, (str, bytes, Mapping)) or not isinstance(
+        tool_declarations, Sequence
+    ):
+        raise ValueError("tool_declarations must be a sequence of tool mapping definitions")
+    specs: list[dict[str, Any]] = []
+    for idx, tool in enumerate(tool_declarations):
+        if not isinstance(tool, Mapping):
+            raise ValueError(
+                f"tool_declarations[{idx}] must be a mapping, got {type(tool).__name__}"
+            )
+        if tool.get("type") == "function" and isinstance(tool.get("function"), Mapping):
+            spec = dict(tool["function"])
+        else:
+            spec = dict(tool)
+        name = spec.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"tool_declarations[{idx}] requires a non-empty string 'name'")
+        # Fail closed on non-finite or non-JSON-serializable schema objects.
+        _canonical_compact_json(spec)
+        specs.append(spec)
+    return specs
+
+
+def format_inkling_tool_declarations(
+    tool_declarations: Sequence[Mapping[str, Any]] | None,
+) -> str:
+    """Format native Inkling ``tool_declare`` system message matching ``chat_template.jinja``."""
+    specs = normalize_tool_declarations(tool_declarations)
+    if not specs:
+        return ""
+    payload = _canonical_compact_json(specs)
+    return (
+        f"{INKLING_SYSTEM_MARKER}{INKLING_TOOL_DECLARE_NAME}"
+        f"{INKLING_XML_MARKER}{payload}{INKLING_END_MESSAGE_TOKEN}"
+    )
+
+
+def format_inkling_tool_call(
+    tool_name: str,
+    args: Mapping[str, Any] | str | None = None,
+    *,
+    thinking: str | None = None,
+    include_end_sampling: bool = True,
+) -> str:
+    """Format a native Inkling model tool invocation turn."""
+    if not isinstance(tool_name, str) or not tool_name.strip():
+        raise ValueError("tool_name must be a non-empty string")
+    if args is None:
+        args_str = "{}"
+    elif isinstance(args, Mapping):
+        args_str = _canonical_compact_json(dict(args))
+    elif isinstance(args, str):
+        args_str = args.strip() or "{}"
+    else:
+        raise ValueError(
+            f"tool_call args must be a mapping or JSON string, got {type(args).__name__}"
+        )
+    parts: list[str] = []
+    if thinking is not None:
+        if not isinstance(thinking, str):
+            raise ValueError(f"thinking must be a string or None, got {type(thinking).__name__}")
+        if thinking:
+            parts.append(
+                f"{INKLING_MODEL_MARKER}{INKLING_THINKING_MARKER}{thinking}"
+                f"{INKLING_END_MESSAGE_TOKEN}"
+            )
+    parts.append(
+        f"{INKLING_MODEL_MARKER}{tool_name.strip()}"
+        f"{INKLING_INVOKE_TOOL_JSON_MARKER}{args_str}{INKLING_END_MESSAGE_TOKEN}"
+    )
+    if include_end_sampling:
+        parts.append(INKLING_END_SAMPLING_TOKEN)
+    return "".join(parts)
+
+
+def format_inkling_tool_result(
+    tool_name: str,
+    tool_result: Any,
+    *,
+    is_error: bool = False,
+) -> str:
+    """Format a native Inkling ``<|message_tool|>`` observation message."""
+    if not isinstance(tool_name, str) or not tool_name.strip():
+        raise ValueError("tool_name must be a non-empty string")
+    if tool_result is None:
+        raise ValueError("tool_result cannot be None")
+    if isinstance(tool_result, str):
+        body = tool_result
+    elif isinstance(tool_result, (Mapping, list)):
+        body = _canonical_compact_json(tool_result)
+    else:
+        body = str(tool_result)
+    marker = INKLING_TOOL_ERROR_MARKER if is_error else INKLING_TEXT_MARKER
+    return f"{INKLING_TOOL_MARKER}{tool_name.strip()}{marker}{body}{INKLING_END_MESSAGE_TOKEN}"
+
+
+@dataclass(frozen=True)
+class ParsedToolCall:
+    """Structured parse of one native Inkling ``<|content_invoke_tool_json|>`` call."""
+
+    name: str
+    args: dict[str, Any]
+    raw_args: str
+    valid_json: bool = True
+    complete: bool = True
+    parse_error: str | None = None
+
+
+def parse_inkling_tool_calls(raw_text: str) -> list[ParsedToolCall]:
+    """Extract all native Inkling JSON tool calls from a raw model completion."""
+    state = "idle"
+    header_buf: list[str] = []
+    arg_buf: list[str] = []
+    current_name = ""
+    calls: list[ParsedToolCall] = []
+
+    def _emit_call(*, complete: bool, mode: str = "tool_json") -> None:
+        nonlocal arg_buf, current_name
+        raw_args = "".join(arg_buf).strip()
+        arg_buf = []
+        name = current_name.strip()
+        current_name = ""
+        if not name:
+            return
+        if not complete:
+            calls.append(
+                ParsedToolCall(
+                    name=name,
+                    args={},
+                    raw_args=raw_args,
+                    valid_json=False,
+                    complete=False,
+                    parse_error="truncated tool call before <|end_message|>",
+                )
+            )
+            return
+        if mode == "tool_text":
+            calls.append(
+                ParsedToolCall(
+                    name=name,
+                    args={"text": raw_args},
+                    raw_args=raw_args,
+                    valid_json=True,
+                    complete=True,
+                    parse_error=None,
+                )
+            )
+            return
+        try:
+            decoded = json.loads(raw_args, parse_constant=_reject_nonfinite_json)
+        except (ValueError, RecursionError) as exc:
+            calls.append(
+                ParsedToolCall(
+                    name=name,
+                    args={},
+                    raw_args=raw_args,
+                    valid_json=False,
+                    complete=True,
+                    parse_error=str(exc),
+                )
+            )
+            return
+        if not isinstance(decoded, dict):
+            calls.append(
+                ParsedToolCall(
+                    name=name,
+                    args={},
+                    raw_args=raw_args,
+                    valid_json=False,
+                    complete=True,
+                    parse_error=f"tool arguments must be a JSON object, got {type(decoded).__name__}",
+                )
+            )
+            return
+        # Unwrap official Inkling-2-Mini chat_template.jinja canonical envelope
+        # {"name": "<tool_name>", "args": {<actual_args>}} while staying backward
+        # compatible with direct {"arg": ...} JSON payloads.
+        effective_args = decoded
+        if (
+            isinstance(decoded.get("args"), dict)
+            and set(decoded.keys()) <= {"name", "args"}
+            and (
+                "name" not in decoded
+                or (isinstance(decoded.get("name"), str) and decoded["name"].strip() == name)
+            )
+        ):
+            effective_args = decoded["args"]
+        calls.append(
+            ParsedToolCall(
+                name=name,
+                args=effective_args,
+                raw_args=raw_args,
+                valid_json=True,
+                complete=True,
+                parse_error=None,
+            )
+        )
+
+    for part in _TOKEN_BLOCK_RE.split(raw_text):
+        if not part:
+            continue
+        if part == INKLING_MODEL_MARKER:
+            if state in ("tool_json", "tool_text"):
+                _emit_call(complete=False, mode=state)
+            state = "header"
+            header_buf = []
+        elif part == INKLING_INVOKE_TOOL_JSON_MARKER:
+            if state in ("tool_json", "tool_text"):
+                _emit_call(complete=False, mode=state)
+            current_name = "".join(header_buf).strip()
+            header_buf = []
+            arg_buf = []
+            state = "tool_json"
+        elif part == INKLING_INVOKE_TOOL_TEXT_MARKER:
+            if state in ("tool_json", "tool_text"):
+                _emit_call(complete=False, mode=state)
+            current_name = "".join(header_buf).strip()
+            header_buf = []
+            arg_buf = []
+            state = "tool_text"
+        elif part in (
+            INKLING_THINKING_MARKER,
+            INKLING_TEXT_MARKER,
+            INKLING_TOOL_ERROR_MARKER,
+        ):
+            if state in ("tool_json", "tool_text"):
+                _emit_call(complete=False, mode=state)
+            header_buf = []
+            state = "other"
+        elif part == INKLING_END_MESSAGE_TOKEN:
+            if state in ("tool_json", "tool_text"):
+                _emit_call(complete=True, mode=state)
+            header_buf = []
+            state = "idle"
+        elif part == INKLING_END_SAMPLING_TOKEN:
+            if state in ("tool_json", "tool_text"):
+                _emit_call(complete=False, mode=state)
+            state = "done"
+            break
+        else:
+            if state == "header":
+                header_buf.append(part)
+            elif state in ("tool_json", "tool_text"):
+                arg_buf.append(part)
+
+    if state in ("tool_json", "tool_text"):
+        _emit_call(complete=False, mode=state)
+    return calls
+
+
+def parse_inkling_tool_call(raw_text: str) -> ParsedToolCall | None:
+    """Return the first native Inkling JSON tool call in ``raw_text``, or ``None``."""
+    calls = parse_inkling_tool_calls(raw_text)
+    return calls[0] if calls else None
+
+
+def _build_inkling_system_parts(
+    *,
+    reasoning_effort: str | float | int | None,
+    system_prompt: str | None,
+    tool_declarations: Sequence[Mapping[str, Any]] | None,
+) -> list[str]:
+    effort_str = normalize_inkling_wire_effort(reasoning_effort)
+    parts = [
+        f"{INKLING_SYSTEM_MARKER}{INKLING_TEXT_MARKER}Thinking effort level: {effort_str}"
+        f"{INKLING_END_MESSAGE_TOKEN}"
+    ]
+    tool_block = format_inkling_tool_declarations(tool_declarations)
+    if tool_block:
+        parts.append(tool_block)
+    if system_prompt is not None:
+        if not isinstance(system_prompt, str):
+            raise ValueError(
+                f"system_prompt must be a string or None, got {type(system_prompt).__name__}"
+            )
+        if system_prompt:
+            parts.append(
+                f"{INKLING_SYSTEM_MARKER}{INKLING_TEXT_MARKER}{system_prompt}"
+                f"{INKLING_END_MESSAGE_TOKEN}"
+            )
+    return parts
+
+
 def build_inkling_vllm_prompt(
     user_prompt: str,
     *,
     reasoning_effort: str | float | int | None = "0.2",
     include_image: bool = True,
     prefill_direct_text: bool = False,
+    system_prompt: str | None = None,
+    tool_declarations: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
     """Build a raw vLLM prompt string without a seed ``<|unused_200054|>`` placeholder."""
-    effort_str = normalize_inkling_wire_effort(reasoning_effort)
-    parts = [
-        f"{INKLING_SYSTEM_MARKER}{INKLING_TEXT_MARKER}Thinking effort level: {effort_str}"
-        f"{INKLING_END_MESSAGE_TOKEN}"
-    ]
+    parts = _build_inkling_system_parts(
+        reasoning_effort=reasoning_effort,
+        system_prompt=system_prompt,
+        tool_declarations=tool_declarations,
+    )
     if include_image:
         parts.append(f"{INKLING_USER_MARKER}{INKLING_IMAGE_MARKER}{INKLING_END_MESSAGE_TOKEN}")
     parts.append(
@@ -571,13 +878,15 @@ def build_inkling_hf_prompt(
     reasoning_effort: str | float | int | None = "0.2",
     include_image: bool = True,
     prefill_direct_text: bool = False,
+    system_prompt: str | None = None,
+    tool_declarations: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
     """Build the HF ``Inkling2Processor`` prompt string matching ``chat_template.jinja``."""
-    effort_str = normalize_inkling_wire_effort(reasoning_effort)
-    parts = [
-        f"{INKLING_SYSTEM_MARKER}{INKLING_TEXT_MARKER}Thinking effort level: {effort_str}"
-        f"{INKLING_END_MESSAGE_TOKEN}"
-    ]
+    parts = _build_inkling_system_parts(
+        reasoning_effort=reasoning_effort,
+        system_prompt=system_prompt,
+        tool_declarations=tool_declarations,
+    )
     if include_image:
         parts.append(
             f"{INKLING_USER_MARKER}{INKLING_IMAGE_MARKER}{INKLING_IMAGE_PAD_TOKEN}"
@@ -591,12 +900,156 @@ def build_inkling_hf_prompt(
     return "".join(parts)
 
 
+def _is_native_tool_turn(turn: Mapping[str, Any]) -> bool:
+    return turn.get("tool_call") is not None or turn.get("tool_result") is not None
+
+
+def _render_inkling_history_turn(
+    turn: Mapping[str, Any],
+    *,
+    include_image_pad: bool,
+) -> tuple[str, str | None]:
+    extra_img: str | None = None
+    turn_parts: list[str] = []
+
+    if _is_native_tool_turn(turn):
+        tool_call = turn.get("tool_call")
+        tool_result = turn.get("tool_result")
+        if tool_call is None:
+            raise ValueError("Native tool history turn requires 'tool_call'")
+        if tool_result is None:
+            raise ValueError("Native tool history turn requires 'tool_result'")
+        thinking = turn.get("thinking")
+        if thinking is not None and not isinstance(thinking, str):
+            raise ValueError(
+                f"History turn 'thinking' must be a string or None, got {type(thinking).__name__}"
+            )
+        explicit_name = turn.get("tool_name")
+        if explicit_name is not None and (
+            not isinstance(explicit_name, str) or not explicit_name.strip()
+        ):
+            raise ValueError("History turn 'tool_name' must be a non-empty string when provided")
+
+        parsed_name: str | None = None
+        if isinstance(tool_call, Mapping):
+            call_name = tool_call.get("name") or explicit_name
+            if not isinstance(call_name, str) or not call_name.strip():
+                raise ValueError(
+                    "Native tool history turn requires 'tool_call.name' or 'tool_name'"
+                )
+            parsed_name = call_name.strip()
+            call_args = tool_call["args"] if "args" in tool_call else tool_call.get("arguments", {})
+            turn_parts.append(
+                format_inkling_tool_call(
+                    parsed_name,
+                    call_args,
+                    thinking=thinking,
+                    include_end_sampling=True,
+                )
+            )
+        elif isinstance(tool_call, str):
+            has_native_markers = any(
+                marker in tool_call
+                for marker in (
+                    INKLING_MODEL_MARKER,
+                    INKLING_INVOKE_TOOL_JSON_MARKER,
+                    INKLING_INVOKE_TOOL_TEXT_MARKER,
+                )
+            )
+            if has_native_markers:
+                parsed = parse_inkling_tool_call(tool_call)
+                parsed_name = parsed.name if parsed is not None else None
+                rendered_call = tool_call
+                if thinking and INKLING_THINKING_MARKER not in rendered_call:
+                    rendered_call = (
+                        f"{INKLING_MODEL_MARKER}{INKLING_THINKING_MARKER}{thinking}"
+                        f"{INKLING_END_MESSAGE_TOKEN}{rendered_call}"
+                    )
+                if not rendered_call.endswith(INKLING_END_SAMPLING_TOKEN):
+                    rendered_call = rendered_call + INKLING_END_SAMPLING_TOKEN
+                turn_parts.append(rendered_call)
+            else:
+                if not explicit_name:
+                    raise ValueError(
+                        "String 'tool_call' without native markers requires 'tool_name'"
+                    )
+                parsed_name = explicit_name.strip()
+                turn_parts.append(
+                    format_inkling_tool_call(
+                        parsed_name,
+                        tool_call,
+                        thinking=thinking,
+                        include_end_sampling=True,
+                    )
+                )
+        else:
+            raise ValueError(
+                f"History turn 'tool_call' must be a dict or string, got {type(tool_call).__name__}"
+            )
+
+        result_name = explicit_name.strip() if explicit_name else parsed_name
+        if not result_name:
+            raise ValueError(
+                "Native tool history turn requires a tool name via 'tool_name' or 'tool_call'"
+            )
+        turn_parts.append(
+            format_inkling_tool_result(
+                result_name,
+                tool_result,
+                is_error=bool(turn.get("tool_error", False)),
+            )
+        )
+        fb_img = turn.get("feedback_image")
+        if fb_img:
+            if include_image_pad:
+                turn_parts.append(
+                    f"{INKLING_USER_MARKER}{INKLING_IMAGE_MARKER}{INKLING_IMAGE_PAD_TOKEN}"
+                    f"{INKLING_END_MESSAGE_TOKEN}"
+                )
+            else:
+                turn_parts.append(
+                    f"{INKLING_USER_MARKER}{INKLING_IMAGE_MARKER}{INKLING_END_MESSAGE_TOKEN}"
+                )
+            extra_img = str(fb_img)
+        fb_text = turn.get("feedback_text")
+        if fb_text is not None and str(fb_text):
+            turn_parts.append(
+                f"{INKLING_USER_MARKER}{INKLING_TEXT_MARKER}{fb_text}{INKLING_END_MESSAGE_TOKEN}"
+            )
+        return "".join(turn_parts), extra_img
+
+    reply = history_clean_text(turn)
+    turn_parts.append(
+        f"{INKLING_MODEL_MARKER}{INKLING_TEXT_MARKER}{reply}"
+        f"{INKLING_END_MESSAGE_TOKEN}{INKLING_END_SAMPLING_TOKEN}"
+    )
+    fb_img = turn.get("feedback_image")
+    if fb_img:
+        if include_image_pad:
+            turn_parts.append(
+                f"{INKLING_USER_MARKER}{INKLING_IMAGE_MARKER}{INKLING_IMAGE_PAD_TOKEN}"
+                f"{INKLING_END_MESSAGE_TOKEN}"
+            )
+        else:
+            turn_parts.append(
+                f"{INKLING_USER_MARKER}{INKLING_IMAGE_MARKER}{INKLING_END_MESSAGE_TOKEN}"
+            )
+        extra_img = str(fb_img)
+    fb_text = str(turn["feedback_text"])
+    turn_parts.append(
+        f"{INKLING_USER_MARKER}{INKLING_TEXT_MARKER}{fb_text}{INKLING_END_MESSAGE_TOKEN}"
+    )
+    return "".join(turn_parts), extra_img
+
+
 def build_inkling_multiturn_vllm_prompt(
     initial_prompt: str,
     history: Sequence[Mapping[str, Any]] = (),
     *,
     reasoning_effort: str | float | int | None = "0.2",
     include_initial_image: bool = True,
+    system_prompt: str | None = None,
+    tool_declarations: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[str, list[str]]:
     """Build a dynamic visual-pad multi-turn vLLM prompt and extra image paths."""
     parts = [
@@ -605,23 +1058,16 @@ def build_inkling_multiturn_vllm_prompt(
             reasoning_effort=reasoning_effort,
             include_image=include_initial_image,
             prefill_direct_text=False,
+            system_prompt=system_prompt,
+            tool_declarations=tool_declarations,
         )
     ]
     extra_images: list[str] = []
     for turn in history:
-        reply = history_clean_text(turn)
-        parts.append(
-            f"{INKLING_MODEL_MARKER}{INKLING_TEXT_MARKER}{reply}"
-            f"{INKLING_END_MESSAGE_TOKEN}{INKLING_END_SAMPLING_TOKEN}"
-        )
-        fb_img = turn.get("feedback_image")
-        if fb_img:
-            parts.append(f"{INKLING_USER_MARKER}{INKLING_IMAGE_MARKER}{INKLING_END_MESSAGE_TOKEN}")
-            extra_images.append(str(fb_img))
-        fb_text = str(turn["feedback_text"])
-        parts.append(
-            f"{INKLING_USER_MARKER}{INKLING_TEXT_MARKER}{fb_text}{INKLING_END_MESSAGE_TOKEN}"
-        )
+        chunk, fb_img = _render_inkling_history_turn(turn, include_image_pad=False)
+        parts.append(chunk)
+        if fb_img is not None:
+            extra_images.append(fb_img)
 
     rendered = "".join(parts)
     if INKLING_IMAGE_PAD_TOKEN in rendered:
@@ -638,6 +1084,8 @@ def build_inkling_multiturn_hf_prompt(
     *,
     reasoning_effort: str | float | int | None = "0.2",
     include_initial_image: bool = True,
+    system_prompt: str | None = None,
+    tool_declarations: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[str, list[str]]:
     """Build the matching HF ``Inkling2Processor`` multi-turn prompt string."""
     parts = [
@@ -646,26 +1094,16 @@ def build_inkling_multiturn_hf_prompt(
             reasoning_effort=reasoning_effort,
             include_image=include_initial_image,
             prefill_direct_text=False,
+            system_prompt=system_prompt,
+            tool_declarations=tool_declarations,
         )
     ]
     extra_images: list[str] = []
     for turn in history:
-        reply = history_clean_text(turn)
-        parts.append(
-            f"{INKLING_MODEL_MARKER}{INKLING_TEXT_MARKER}{reply}"
-            f"{INKLING_END_MESSAGE_TOKEN}{INKLING_END_SAMPLING_TOKEN}"
-        )
-        fb_img = turn.get("feedback_image")
-        if fb_img:
-            parts.append(
-                f"{INKLING_USER_MARKER}{INKLING_IMAGE_MARKER}{INKLING_IMAGE_PAD_TOKEN}"
-                f"{INKLING_END_MESSAGE_TOKEN}"
-            )
-            extra_images.append(str(fb_img))
-        fb_text = str(turn["feedback_text"])
-        parts.append(
-            f"{INKLING_USER_MARKER}{INKLING_TEXT_MARKER}{fb_text}{INKLING_END_MESSAGE_TOKEN}"
-        )
+        chunk, fb_img = _render_inkling_history_turn(turn, include_image_pad=True)
+        parts.append(chunk)
+        if fb_img is not None:
+            extra_images.append(fb_img)
     return "".join(parts), extra_images
 
 
