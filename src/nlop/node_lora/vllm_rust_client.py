@@ -50,6 +50,8 @@ from nlop.inkling import strip_inkling_wire_markers
 from nlop.model_families import (
     ModelFamilyAdapter,
     get_model_family,
+    normalize_qwen4_reasoning_effort,
+    resolve_trust_remote_code,
 )
 from nlop.node_lora.glm5_patches import (
     GLM5_STOP_TOKEN_IDS,
@@ -85,6 +87,90 @@ _DEFAULT_COMPILATION_CONFIG: dict[str, Any] = {
     "cudagraph_mode": "FULL_DECODE_ONLY",
     "cudagraph_capture_sizes": [1, 2, 4, 8],
 }
+
+# Verified against vLLM ``Qwen4ExpForConditionalGeneration.packed_modules_mapping``.
+QWEN4_VLLM_PACKED_MODULES_MAPPING: dict[str, tuple[str, ...]] = {
+    "qkv_proj": ("q_proj", "k_proj", "v_proj"),
+    "gate_up_proj": ("gate_proj", "up_proj"),
+    "qkv": ("qkv",),
+    "in_proj_qkvz": ("in_proj_qkv", "in_proj_z"),
+    "in_proj_ba": ("in_proj_b", "in_proj_a"),
+    "kv_proj": ("key_proj", "value_proj"),
+    "input_mix_weight_down_block_inject": (
+        "input_mix_weight_down",
+        "block_inject_weight",
+        "_input_mix_padding",
+    ),
+}
+
+QWEN4_VLLM_LORA_TARGET_MODULES: tuple[str, ...] = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "index_qk_proj",
+    "in_proj_qkv",
+    "in_proj_z",
+    "in_proj_b",
+    "in_proj_a",
+    "out_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+)
+
+QWEN4_VLLM_VISION_LORA_TARGET_MODULES: tuple[str, ...] = (
+    "linear_fc1",
+    "linear_fc2",
+    "qkv",
+    "proj",
+)
+
+QWEN35_VLLM_LORA_TARGET_MODULES: tuple[str, ...] = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "in_proj_qkv",
+    "in_proj_z",
+    "in_proj_b",
+    "in_proj_a",
+    "out_proj",
+)
+
+
+def validate_qwen4_vllm_lora_targets(
+    targets: Sequence[str],
+    *,
+    allow_vision_lora: bool = False,
+    allow_indexer: bool = True,
+) -> list[str]:
+    """Validate Qwen4 LoRA target module leaf names against vLLM ``Qwen4Exp`` LoRA support."""
+    allowed = set(QWEN4_VLLM_LORA_TARGET_MODULES)
+    if not allow_indexer:
+        allowed.discard("index_qk_proj")
+    for unpacked in QWEN4_VLLM_PACKED_MODULES_MAPPING.values():
+        for name in unpacked:
+            if name not in ("qkv", "_input_mix_padding"):
+                allowed.add(name)
+    if allow_vision_lora:
+        allowed.update(QWEN4_VLLM_VISION_LORA_TARGET_MODULES)
+
+    cleaned: list[str] = []
+    for raw in targets:
+        leaf = str(raw).strip().rsplit(".", 1)[-1]
+        if not leaf:
+            continue
+        if leaf not in allowed:
+            raise ValueError(
+                f"Unsupported Qwen4 vLLM LoRA target module {raw!r} (leaf {leaf!r}); "
+                f"allowed={sorted(allowed)}"
+            )
+        if leaf not in cleaned:
+            cleaned.append(leaf)
+    if not cleaned:
+        raise ValueError("Qwen4 vLLM LoRA targets cannot be empty")
+    return cleaned
 
 
 def _default_http_transport(
@@ -235,6 +321,12 @@ def _default_served_model_name(family: ModelFamilyAdapter) -> str:
         return "Inkling-2-Small"
     if family.name == "inkling2_loop":
         return "Inkling-2-Mini"
+    if family.name == "qwen4_moe":
+        return "Qwen4-35B-A3B"
+    if family.name == "qwen3_5_moe":
+        return "Qwen3.5-MoE"
+    if family.name == "qwen3_5":
+        return "Qwen3.5"
     return family.name
 
 
@@ -250,9 +342,15 @@ def _normalize_family_client_effort_and_kwargs(
             "reasoning_effort": effort,
             "clear_thinking": bool(clear_thinking),
         }
+    if family.name == "qwen4_moe":
+        effort = normalize_qwen4_reasoning_effort(reasoning_effort)
+        ctk: dict[str, Any] = {}
+        if effort is not None:
+            ctk["reasoning_effort"] = effort
+        return effort, ctk
     if family.is_inkling:
         effort = normalize_inkling_effort(reasoning_effort)
-        ctk: dict[str, Any] = {}
+        ctk = {}
         if effort is not None:
             ctk["reasoning_effort"] = effort
         return effort, ctk
@@ -287,6 +385,10 @@ def build_vllm_serve_command(
     lora_target_modules: Sequence[str] | None = None,
     cudagraph_capture_sizes: Sequence[int] = (1, 2, 4, 8),
     tmpdir: str | Path | None = None,
+    trust_remote_code: bool | None = None,
+    allow_vision_lora: bool = False,
+    engram_config: Mapping[str, Any] | str | None = None,
+    limit_mm_images: int | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Build the ``vllm-rs`` serve command and required env vars for RL.
 
@@ -295,11 +397,16 @@ def build_vllm_serve_command(
         ``VLLM_RUNTIME_LORA_ALLOWED_PATH_PREFIXES``, and sets ``TMPDIR`` when
         ``tmpdir`` is provided.
       - Uses ``--compilation-config`` with ``FULL_DECODE_ONLY`` and capture sizes ``[1,2,4,8]``.
-      - For ``glm5_next``: defaults to TP2, ``--tokenizer-mode glm5_next``, ``--kv-cache-dtype fp8``,
-        and all 13 GLM-5.3 ``--lora-target-modules`` leaf names.
-      - For ``inkling2``: defaults to TP4, ``--kv-cache-dtype auto`` (rejecting ``fp8`` on B200
-        SM100 where it raises ValueError at startup), no ``--tokenizer-mode glm5_next``, and
-        Inkling2 attention LoRA target leaf names (5 default, 7 supported).
+      - Dispatches per family (never defaulting non-Inkling models to GLM-5 targets or FP8 KV):
+        - ``glm5_next``: TP2, ``--tokenizer-mode glm5_next``, ``--kv-cache-dtype fp8``,
+          and 13 GLM-5.3 ``--lora-target-modules`` leaf names.
+        - ``inkling2`` / ``inkling2_loop``: TP4/TP1, ``--kv-cache-dtype auto`` (rejecting ``fp8``),
+          and Inkling attention LoRA target leaf names.
+        - ``qwen4_moe``: ``--trust-remote-code`` (default True), ``--kv-cache-dtype auto``
+          (configurable, e.g. ``bfloat16`` or ``nvfp4``), Qwen4 ``SupportsLoRA`` target modules
+          matching ``Qwen4ExpForConditionalGeneration.packed_modules_mapping`` (plus vision
+          targets when ``allow_vision_lora=True``), optional ``--engram-config``.
+        - ``qwen3_5`` / ``qwen3_5_moe``: ``--kv-cache-dtype auto`` and Qwen3.5 GDN+FA targets.
       - NEVER passes ``--reasoning-parser`` on RL servers so raw thinking tokens stay intact in
         ``message.content`` and align 1:1 with ``token_ids`` & ``logprobs``.
     """
@@ -310,19 +417,25 @@ def build_vllm_serve_command(
     if logprobs_mode not in ("processed_logprobs", "raw_logprobs"):
         raise ValueError(f"Unsupported logprobs_mode: {logprobs_mode!r}")
 
+    eff_trust_remote_code = resolve_trust_remote_code(trust_remote_code, family=family)
     eff_served_name = (
         served_model_name if served_model_name is not None else _default_served_model_name(family)
     )
     if tensor_parallel_size is None:
-        eff_tp = 4 if family.name == "inkling2" else (1 if family.name == "inkling2_loop" else 2)
+        if family.name == "inkling2":
+            eff_tp = 4
+        elif family.name in ("inkling2_loop", "qwen3_5", "qwen3_5_moe"):
+            eff_tp = 1
+        else:
+            eff_tp = 2
     else:
         eff_tp = int(tensor_parallel_size)
     if gpu_memory_utilization is None:
-        eff_gpu_mem = 0.90 if family.is_inkling else 0.97
+        eff_gpu_mem = 0.97 if family.name == "glm5_next" else 0.90
     else:
         eff_gpu_mem = float(gpu_memory_utilization)
     if kv_cache_dtype is None:
-        eff_kv_cache = "auto" if family.is_inkling else "fp8"
+        eff_kv_cache = "fp8" if family.name == "glm5_next" else "auto"
     else:
         eff_kv_cache = str(kv_cache_dtype).strip()
     if family.is_inkling and eff_kv_cache.lower().startswith("fp8"):
@@ -335,11 +448,18 @@ def build_vllm_serve_command(
     else:
         eff_tok_mode = str(tokenizer_mode).strip() or None
     if lora_target_modules is None:
-        eff_lora_targets: Sequence[str] = (
-            INKLING2_VLLM_ATTN5_TARGET_MODULES
-            if family.is_inkling
-            else GLM5_VLLM_LORA_TARGET_MODULES
-        )
+        if family.is_inkling:
+            eff_lora_targets: Sequence[str] = INKLING2_VLLM_ATTN5_TARGET_MODULES
+        elif family.name == "glm5_next":
+            eff_lora_targets = GLM5_VLLM_LORA_TARGET_MODULES
+        elif family.name == "qwen4_moe":
+            eff_lora_targets = (
+                (*QWEN4_VLLM_LORA_TARGET_MODULES, *QWEN4_VLLM_VISION_LORA_TARGET_MODULES)
+                if allow_vision_lora
+                else QWEN4_VLLM_LORA_TARGET_MODULES
+            )
+        else:
+            eff_lora_targets = QWEN35_VLLM_LORA_TARGET_MODULES
     else:
         eff_lora_targets = lora_target_modules
 
@@ -351,6 +471,8 @@ def build_vllm_serve_command(
         raise ValueError("gpu_memory_utilization must be in [0.1, 0.99]")
     if max_lora_rank < 1 or max_loras < 1:
         raise ValueError("max_lora_rank and max_loras must be >= 1")
+    if limit_mm_images is not None and int(limit_mm_images) < 1:
+        raise ValueError("limit_mm_images must be >= 1")
     targets = [str(t).strip() for t in eff_lora_targets if str(t).strip()]
     if not targets:
         raise ValueError("lora_target_modules cannot be empty")
@@ -373,8 +495,19 @@ def build_vllm_serve_command(
         "--tensor-parallel-size",
         str(eff_tp),
     ]
+    if eff_trust_remote_code:
+        cmd.append("--trust-remote-code")
     if eff_tok_mode is not None:
         cmd.extend(["--tokenizer-mode", eff_tok_mode])
+    if limit_mm_images is not None:
+        cmd.extend(["--limit-mm-per-prompt", json.dumps({"image": int(limit_mm_images)})])
+    if engram_config is not None:
+        engram_str = (
+            engram_config
+            if isinstance(engram_config, str)
+            else json.dumps(dict(engram_config), separators=(",", ":"))
+        )
+        cmd.extend(["--engram-config", engram_str])
     cmd.extend(
         [
             "--kv-cache-dtype",
@@ -398,7 +531,7 @@ def build_vllm_serve_command(
             *targets,
         ]
     )
-    if enable_return_routed_experts:
+    if enable_return_routed_experts and family.is_moe:
         cmd.append("--enable-return-routed-experts")
 
     env = {
@@ -462,22 +595,39 @@ class VLLMRustClientConfig:
 
 def _extract_choice_logprobs(choice: Mapping[str, Any], token_count: int) -> list[float]:
     lp_obj = choice.get("logprobs")
-    if not isinstance(lp_obj, Mapping) or not isinstance(lp_obj.get("content"), list):
-        raise VLLMRolloutError("vLLM-rs chat choice omitted logprobs.content")
-    items = lp_obj["content"]
-    if len(items) != token_count:
-        raise VLLMRolloutError(
-            f"vLLM-rs logprobs.content length ({len(items)}) != token_ids length ({token_count})"
-        )
-    out: list[float] = []
-    for idx, item in enumerate(items):
-        if not isinstance(item, Mapping) or item.get("logprob") is None:
-            raise VLLMRolloutError(f"vLLM-rs logprobs item {idx} missing numeric logprob")
-        val = float(item["logprob"])
-        if not math.isfinite(val) or val > 1e-5:
-            raise VLLMRolloutError(f"Invalid vLLM-rs logprob at index {idx}: {val!r}")
-        out.append(val)
-    return out
+    if not isinstance(lp_obj, Mapping):
+        raise VLLMRolloutError("vLLM-rs choice omitted logprobs object")
+    if isinstance(lp_obj.get("content"), list):
+        items = lp_obj["content"]
+        if len(items) != token_count:
+            raise VLLMRolloutError(
+                f"vLLM-rs logprobs.content length ({len(items)}) != token_ids length ({token_count})"
+            )
+        out: list[float] = []
+        for idx, item in enumerate(items):
+            if not isinstance(item, Mapping) or item.get("logprob") is None:
+                raise VLLMRolloutError(f"vLLM-rs logprobs item {idx} missing numeric logprob")
+            val = float(item["logprob"])
+            if not math.isfinite(val) or val > 1e-5:
+                raise VLLMRolloutError(f"Invalid vLLM-rs logprob at index {idx}: {val!r}")
+            out.append(val)
+        return out
+    if isinstance(lp_obj.get("token_logprobs"), list):
+        raw_lps = lp_obj["token_logprobs"]
+        if len(raw_lps) != token_count:
+            raise VLLMRolloutError(
+                f"vLLM-rs logprobs.token_logprobs length ({len(raw_lps)}) != token_ids length ({token_count})"
+            )
+        out = []
+        for idx, val_raw in enumerate(raw_lps):
+            if val_raw is None:
+                raise VLLMRolloutError(f"vLLM-rs token_logprobs[{idx}] is None")
+            val = float(val_raw)
+            if not math.isfinite(val) or val > 1e-5:
+                raise VLLMRolloutError(f"Invalid vLLM-rs logprob at index {idx}: {val!r}")
+            out.append(val)
+        return out
+    raise VLLMRolloutError("vLLM-rs choice omitted logprobs.content and logprobs.token_logprobs")
 
 
 def _validate_choice_tokens(
@@ -521,6 +671,9 @@ def _strip_xml_think_markers(text: str) -> str:
 def _extract_choice_raw_text(choice: Mapping[str, Any], *, is_inkling: bool = False) -> str:
     msg = choice.get("message")
     if not isinstance(msg, Mapping):
+        if "text" in choice:
+            text_val = choice.get("text")
+            return "" if text_val is None else str(text_val)
         raise VLLMRolloutError("vLLM-rs chat choice missing message object")
     content = msg.get("content")
     reasoning = msg.get("reasoning_content") or msg.get("reasoning")
@@ -661,18 +814,44 @@ class VLLMRustClient:
         prompt_text = str(task.get("prompt_text") or task.get("prompt") or "")
         if not prompt_text:
             raise ValueError(f"Task {task.get('task_id')!r} requires non-empty prompt_text")
-        image_bytes = task.get("image_bytes")
-        image_path = task.get("image_path")
+        messages: list[dict[str, Any]] = []
+        sys_prompt = task.get("system_prompt")
+        if isinstance(sys_prompt, str) and sys_prompt.strip():
+            messages.append({"role": "system", "content": sys_prompt})
         content: list[dict[str, Any]] = []
-        if image_bytes is not None or image_path is not None:
-            data_url = encode_image_data_url(
-                image_bytes=image_bytes,
-                image_path=image_path,
-                image_mime=task.get("image_mime"),
-            )
-            content.append({"type": "image_url", "image_url": {"url": data_url}})
+        raw_image_paths = task.get("image_paths")
+        raw_image_bytes_list = task.get("images_bytes")
+        if isinstance(raw_image_bytes_list, Sequence) and not isinstance(
+            raw_image_bytes_list, (str, bytes)
+        ):
+            for img_b in raw_image_bytes_list:
+                data_url = encode_image_data_url(
+                    image_bytes=img_b, image_mime=task.get("image_mime")
+                )
+                content.append({"type": "image_url", "image_url": {"url": data_url}})
+        elif isinstance(raw_image_paths, Sequence) and not isinstance(
+            raw_image_paths, (str, bytes)
+        ):
+            for img_p in raw_image_paths:
+                if img_p is None or not str(img_p):
+                    continue
+                data_url = encode_image_data_url(
+                    image_path=img_p, image_mime=task.get("image_mime")
+                )
+                content.append({"type": "image_url", "image_url": {"url": data_url}})
+        else:
+            image_bytes = task.get("image_bytes")
+            image_path = task.get("image_path")
+            if image_bytes is not None or image_path is not None:
+                data_url = encode_image_data_url(
+                    image_bytes=image_bytes,
+                    image_path=image_path,
+                    image_mime=task.get("image_mime"),
+                )
+                content.append({"type": "image_url", "image_url": {"url": data_url}})
         content.append({"type": "text", "text": prompt_text})
-        return [{"role": "user", "content": content}]
+        messages.append({"role": "user", "content": content})
+        return messages
 
     def generate_task(
         self,
@@ -707,32 +886,65 @@ class VLLMRustClient:
         )
         task_id = str(task.get("task_id") or task.get("id") or "task")
         model_name = adapter_name or str(self.config.base_model)
-        messages = self._build_chat_messages(task)
-
-        payload: dict[str, Any] = {
-            "model": model_name,
-            "messages": messages,
-            "n": int(group_size),
-            "temperature": float(temperature),
-            "top_p": float(top_p),
-            "top_k": int(top_k),
-            "max_tokens": int(max_tokens),
-            "stop_token_ids": list(eff_stop_ids),
-            "skip_special_tokens": False,
-            "logprobs": True,
-            "top_logprobs": 0,
-            "return_token_ids": True,
-        }
-        if chat_template_kwargs:
-            payload["chat_template_kwargs"] = chat_template_kwargs
-        if return_routed_experts:
-            payload["return_routed_experts"] = True
-            payload["routed_experts_prompt_start"] = 0
-        if seed is not None:
-            payload["seed"] = int(seed)
+        eff_max_tokens = int(task.get("max_tokens", max_tokens))
+        use_raw_completions = (
+            task.get("prompt_token_ids") is not None
+            and task.get("messages") is None
+            and not task.get("image_path")
+            and not task.get("image_paths")
+            and not task.get("image_bytes")
+            and not task.get("images_bytes")
+        )
+        if use_raw_completions:
+            payload: dict[str, Any] = {
+                "model": model_name,
+                "prompt": [int(t) for t in task["prompt_token_ids"]],
+                "n": int(group_size),
+                "temperature": float(temperature),
+                "top_p": float(top_p),
+                "top_k": int(top_k),
+                "max_tokens": eff_max_tokens,
+                "stop_token_ids": list(eff_stop_ids),
+                "skip_special_tokens": False,
+                "logprobs": 0,
+                "return_token_ids": True,
+            }
+            if return_routed_experts:
+                payload["return_routed_experts"] = True
+                payload["routed_experts_prompt_start"] = 0
+            if seed is not None:
+                payload["seed"] = int(seed)
+            endpoint = "/v1/completions"
+        else:
+            messages = self._build_chat_messages(task)
+            payload = {
+                "model": model_name,
+                "messages": messages,
+                "n": int(group_size),
+                "temperature": float(temperature),
+                "top_p": float(top_p),
+                "top_k": int(top_k),
+                "max_tokens": eff_max_tokens,
+                "stop_token_ids": list(eff_stop_ids),
+                "skip_special_tokens": False,
+                "logprobs": True,
+                "top_logprobs": 0,
+                "return_token_ids": True,
+            }
+            if chat_template_kwargs:
+                payload["chat_template_kwargs"] = chat_template_kwargs
+            tools = task.get("tool_declarations") or task.get("tools")
+            if tools:
+                payload["tools"] = [dict(t) for t in tools]
+            if return_routed_experts:
+                payload["return_routed_experts"] = True
+                payload["routed_experts_prompt_start"] = 0
+            if seed is not None:
+                payload["seed"] = int(seed)
+            endpoint = "/v1/chat/completions"
 
         t0 = time.perf_counter()
-        data = self._request_json("POST", "/v1/chat/completions", payload)
+        data = self._request_json("POST", endpoint, payload)
         elapsed = time.perf_counter() - t0
 
         choices = data.get("choices")
@@ -755,7 +967,10 @@ class VLLMRustClient:
         if expected_prompt_ids is not None:
             verify_prompt_token_alignment(prompt_ids, expected_prompt_ids)
 
-        prefilled_open = bool(task.get("prefilled_open", family.prefills_open_think_tag))
+        default_prefilled_open = family.prefills_open_think_tag and family.resolve_enable_thinking(
+            reasoning_effort=reasoning_effort
+        )
+        prefilled_open = bool(task.get("prefilled_open", default_prefilled_open))
         prefilled_text = bool(task.get("prefilled_text", False))
         ipc_root = Path(routed_ipc_dir) if routed_ipc_dir is not None else None
         if ipc_root is not None:
@@ -776,7 +991,7 @@ class VLLMRustClient:
             stop_reason = choice.get("stop_reason")
 
             eos_observed, truncated_by_len = _validate_choice_tokens(
-                token_ids, eff_stop_ids, max_tokens, finish_reason
+                token_ids, eff_stop_ids, eff_max_tokens, finish_reason
             )
             old_logprobs = _extract_choice_logprobs(choice, len(token_ids))
             raw_text = _extract_choice_raw_text(choice, is_inkling=family.is_inkling)

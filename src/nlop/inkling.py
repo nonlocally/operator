@@ -23,8 +23,10 @@ from typing import Any
 INKLING_MODEL_TYPE = "inkling2_loop"
 INKLING_MODEL_TYPES = ("inkling2_loop", "inkling2")
 QWEN35_MODEL_TYPES = ("qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text")
+QWEN4_MODEL_TYPES = ("qwen4_moe", "qwen4_moe_text")
 GLM5_MODEL_TYPES = ("glm5_next", "glm5_next_text", "glm5_next_moe")
 ATTN_IMPLEMENTATIONS = ("auto", "sdpa", "eager")
+VISION_LORA_SCOPES = ("merger", "merger+top_blocks")
 LORA_TARGET_PRESETS = (
     "auto",
     "qwen-qv",
@@ -32,6 +34,10 @@ LORA_TARGET_PRESETS = (
     "inkling-qv",
     "qwen35-attn-gdn",
     "qwen35-all-linear",
+    "qwen4-attn-gdn",
+    "qwen4-attn-gdn-shared",
+    "qwen4-attn-gdn-indexer",
+    "qwen4-attn-gdn-indexer-shared",
     "glm5-attn-kda",
 )
 
@@ -67,6 +73,54 @@ QWEN35_ALL_LINEAR_SUFFIXES = (
     ".mlp.shared_expert.up_proj",
     ".mlp.shared_expert.down_proj",
 )
+QWEN4_ATTN_GDN_SUFFIXES = (
+    ".self_attn.q_proj",
+    ".self_attn.k_proj",
+    ".self_attn.v_proj",
+    ".self_attn.o_proj",
+    ".linear_attn.in_proj_qkv",
+    ".linear_attn.in_proj_z",
+    ".linear_attn.in_proj_b",
+    ".linear_attn.in_proj_a",
+    ".linear_attn.out_proj",
+)
+QWEN4_ATTN_GDN_INDEXER_SUFFIXES = (
+    ".self_attn.q_proj",
+    ".self_attn.k_proj",
+    ".self_attn.v_proj",
+    ".self_attn.o_proj",
+    ".self_attn.indexer.index_qk_proj",
+    ".linear_attn.in_proj_qkv",
+    ".linear_attn.in_proj_z",
+    ".linear_attn.in_proj_b",
+    ".linear_attn.in_proj_a",
+    ".linear_attn.out_proj",
+)
+QWEN4_SHARED_EXPERT_SUFFIXES = (
+    ".mlp.shared_expert.gate_proj",
+    ".mlp.shared_expert.up_proj",
+    ".mlp.shared_expert.down_proj",
+)
+QWEN4_ATTN_GDN_SHARED_SUFFIXES = (
+    *QWEN4_ATTN_GDN_SUFFIXES,
+    *QWEN4_SHARED_EXPERT_SUFFIXES,
+)
+QWEN4_ATTN_GDN_INDEXER_SHARED_SUFFIXES = (
+    *QWEN4_ATTN_GDN_INDEXER_SUFFIXES,
+    *QWEN4_SHARED_EXPERT_SUFFIXES,
+)
+QWEN4_VISION_MERGER_SUFFIXES = (
+    ".visual.merger.linear_fc1",
+    ".visual.merger.linear_fc2",
+    ".merger.linear_fc1",
+    ".merger.linear_fc2",
+)
+QWEN4_VISION_BLOCK_SUFFIXES = (
+    ".attn.qkv",
+    ".attn.proj",
+    ".mlp.linear_fc1",
+    ".mlp.linear_fc2",
+)
 GLM5_ATTN_KDA_SUFFIXES = (
     ".self_attn.q_proj",
     ".self_attn.k_proj",
@@ -88,6 +142,10 @@ LORA_PRESET_SUFFIXES: dict[str, tuple[str, ...]] = {
     "inkling-qv": INKLING_QV_SUFFIXES,
     "qwen35-attn-gdn": QWEN35_ATTN_GDN_SUFFIXES,
     "qwen35-all-linear": QWEN35_ALL_LINEAR_SUFFIXES,
+    "qwen4-attn-gdn": QWEN4_ATTN_GDN_SUFFIXES,
+    "qwen4-attn-gdn-shared": QWEN4_ATTN_GDN_SHARED_SUFFIXES,
+    "qwen4-attn-gdn-indexer": QWEN4_ATTN_GDN_INDEXER_SUFFIXES,
+    "qwen4-attn-gdn-indexer-shared": QWEN4_ATTN_GDN_INDEXER_SHARED_SUFFIXES,
     "glm5-attn-kda": GLM5_ATTN_KDA_SUFFIXES,
 }
 
@@ -242,6 +300,12 @@ def is_qwen35_model(config: Any) -> bool:
     return top in QWEN35_MODEL_TYPES or text in QWEN35_MODEL_TYPES
 
 
+def is_qwen4_model(config: Any) -> bool:
+    """Return True when a model or text config belongs to Qwen4 MoE."""
+    top, text = _config_model_types(config)
+    return top in QWEN4_MODEL_TYPES or text in QWEN4_MODEL_TYPES
+
+
 def is_glm5_model(config: Any) -> bool:
     """Return True when a model or text config belongs to the GLM-5 Next family."""
     top, text = _config_model_types(config)
@@ -272,6 +336,9 @@ def _default_linear_predicate() -> Callable[[Any], bool]:
     return lambda module: isinstance(module, torch.nn.Linear)
 
 
+_VISION_BLOCK_IDX_RE = re.compile(r"(?:^|\.)(?:blocks|layers)\.(\d+)\.")
+
+
 def _match_language_linear_modules(
     model: Any,
     suffixes: tuple[str, ...],
@@ -284,7 +351,53 @@ def _match_language_linear_modules(
         and name.endswith(suffixes)
         and "visual" not in name.lower()
         and "vision" not in name.lower()
+        and "mtp" not in name.split(".")
     ]
+
+
+def _match_vision_linear_modules(
+    model: Any,
+    *,
+    scope: str = "merger",
+    top_blocks: int = 6,
+    linear_predicate: Callable[[Any], bool],
+) -> list[str]:
+    """Match opt-in vision-tower LoRA modules (``merger`` or ``merger+top_blocks``)."""
+    if scope not in VISION_LORA_SCOPES:
+        raise ValueError(
+            f"Unsupported vision_lora_scope {scope!r}; expected one of {VISION_LORA_SCOPES}"
+        )
+    if type(top_blocks) is not int or top_blocks <= 0:
+        raise ValueError(f"vision_top_blocks must be a positive int, got {top_blocks!r}")
+
+    vision_linears: list[str] = [
+        name
+        for name, module in model.named_modules()
+        if linear_predicate(module)
+        and ("visual" in name.lower() or "vision" in name.lower())
+        and "mtp" not in name.split(".")
+    ]
+    selected: list[str] = [
+        name
+        for name in vision_linears
+        if name.endswith(QWEN4_VISION_MERGER_SUFFIXES)
+        or (".merger." in name and name.endswith((".linear_fc1", ".linear_fc2", ".0", ".2")))
+    ]
+    if scope == "merger+top_blocks":
+        block_candidates: list[tuple[int, str]] = []
+        for name in vision_linears:
+            if not name.endswith(QWEN4_VISION_BLOCK_SUFFIXES):
+                continue
+            m = _VISION_BLOCK_IDX_RE.search(name)
+            if m is not None:
+                block_candidates.append((int(m.group(1)), name))
+        if block_candidates:
+            max_idx = max(idx for idx, _ in block_candidates)
+            min_idx = max(0, max_idx - top_blocks + 1)
+            for idx, name in block_candidates:
+                if idx >= min_idx and name not in selected:
+                    selected.append(name)
+    return selected
 
 
 def select_lora_target_modules(
@@ -293,11 +406,19 @@ def select_lora_target_modules(
     preset: str = "auto",
     config: Any | None = None,
     linear_predicate: Callable[[Any], bool] | None = None,
+    allow_vision_lora: bool = False,
+    vision_lora_scope: str = "merger",
+    vision_top_blocks: int = 6,
 ) -> tuple[list[str], str]:
-    """Select explicit language-attention linear modules while excluding vision towers."""
+    """Select explicit language-attention linear modules, with opt-in vision merger/block LoRA."""
     if preset not in LORA_TARGET_PRESETS:
         raise ValueError(
             f"Unsupported lora_targets preset {preset!r}; expected one of {LORA_TARGET_PRESETS}"
+        )
+    if vision_lora_scope not in VISION_LORA_SCOPES:
+        raise ValueError(
+            f"Unsupported vision_lora_scope {vision_lora_scope!r}; "
+            f"expected one of {VISION_LORA_SCOPES}"
         )
     predicate = linear_predicate if linear_predicate is not None else _default_linear_predicate()
     cfg = config if config is not None else getattr(model, "config", None)
@@ -305,6 +426,8 @@ def select_lora_target_modules(
     if preset == "auto":
         if is_inkling_model(cfg):
             resolved = "inkling-attn"
+        elif is_qwen4_model(cfg):
+            resolved = "qwen4-attn-gdn-indexer-shared"
         elif is_qwen35_model(cfg):
             resolved = "qwen35-attn-gdn"
         elif is_glm5_model(cfg):
@@ -321,11 +444,22 @@ def select_lora_target_modules(
             model, INKLING_ATTENTION_SUFFIXES, predicate
         )
         if inkling_matches:
-            return inkling_matches, "inkling-attn"
+            matches = inkling_matches
+            resolved = "inkling-attn"
     if not matches:
         raise ValueError(
             f"No supported language-attention LoRA modules found for preset {resolved!r}"
         )
+    if allow_vision_lora:
+        vision_matches = _match_vision_linear_modules(
+            model,
+            scope=vision_lora_scope,
+            top_blocks=vision_top_blocks,
+            linear_predicate=predicate,
+        )
+        for name in vision_matches:
+            if name not in matches:
+                matches.append(name)
     return matches, resolved
 
 
@@ -818,6 +952,341 @@ def parse_inkling_tool_call(raw_text: str) -> ParsedToolCall | None:
     """Return the first native Inkling JSON tool call in ``raw_text``, or ``None``."""
     calls = parse_inkling_tool_calls(raw_text)
     return calls[0] if calls else None
+
+
+QWEN4_TOOL_CALL_OPEN = "<tool_call>"
+QWEN4_TOOL_CALL_CLOSE = "</tool_call>"
+QWEN4_TOOL_RESPONSE_OPEN = "<tool_response>"
+QWEN4_TOOL_RESPONSE_CLOSE = "</tool_response>"
+
+_QWEN4_XML_FUNC_RE = re.compile(
+    r"<function=([^>\r\n]+)>\s*(.*?)\s*</function>",
+    re.DOTALL,
+)
+_QWEN4_XML_PARAM_RE = re.compile(
+    r"<parameter=([^>\r\n]+)>\s*(.*?)\s*</parameter>",
+    re.DOTALL,
+)
+
+
+def _strip_leading_think_region(raw_text: str) -> tuple[str, bool]:
+    """Return ``(visible_text, truncated_in_thinking)`` for ``<think>...</think>`` completions."""
+    if "</think>" in raw_text:
+        after = raw_text.rsplit("</think>", 1)[1]
+        if "<think>" in after:
+            return "", True
+        return after, False
+    if "<think>" in raw_text:
+        return "", True
+    return raw_text, False
+
+
+def _decode_qwen4_param_value(raw_val: str) -> Any:
+    stripped = raw_val.strip()
+    if not stripped:
+        return ""
+    if (
+        stripped[0] in ("{", "[", '"', "-")
+        or stripped[0].isdigit()
+        or stripped in ("true", "false", "null")
+    ):
+        try:
+            return json.loads(stripped, parse_constant=_reject_nonfinite_json)
+        except (ValueError, RecursionError):
+            return raw_val
+    return raw_val
+
+
+def parse_qwen4_tool_calls(
+    raw_text: str,
+    *,
+    prefilled_open_think: bool = False,
+) -> list[ParsedToolCall]:
+    """Extract all Qwen4/Qwen3.5 ``<tool_call>...</tool_call>`` invocations (XML or JSON).
+
+    Supports both:
+      - Native Qwen4 XML-ish encoding (``<function=name><parameter=k>v</parameter></function>``)
+      - JSON payloads (``{"name": ..., "arguments": {...}}`` or ``{"name": ..., "args": {...}}``)
+    Never parses tool calls inside an unclosed ``<think>`` region.
+    """
+    if prefilled_open_think and "</think>" not in raw_text:
+        return []
+    visible, truncated_in_think = _strip_leading_think_region(raw_text)
+    if truncated_in_think or QWEN4_TOOL_CALL_OPEN not in visible:
+        return []
+
+    calls: list[ParsedToolCall] = []
+    pos = 0
+    while True:
+        start = visible.find(QWEN4_TOOL_CALL_OPEN, pos)
+        if start < 0:
+            break
+        body_start = start + len(QWEN4_TOOL_CALL_OPEN)
+        end = visible.find(QWEN4_TOOL_CALL_CLOSE, body_start)
+        if end < 0:
+            raw_fragment = visible[body_start:].strip()
+            func_hint = ""
+            m_name = re.search(r"<function=([^>\r\n]+)>", raw_fragment)
+            if m_name is not None:
+                func_hint = m_name.group(1).strip()
+            else:
+                m_json_name = re.search(r'"name"\s*:\s*"([^"]+)"', raw_fragment)
+                if m_json_name is not None:
+                    func_hint = m_json_name.group(1).strip()
+            calls.append(
+                ParsedToolCall(
+                    name=func_hint or "<truncated>",
+                    args={},
+                    raw_args=raw_fragment,
+                    valid_json=False,
+                    complete=False,
+                    parse_error="truncated tool call before </tool_call>",
+                )
+            )
+            break
+
+        body = visible[body_start:end].strip()
+        pos = end + len(QWEN4_TOOL_CALL_CLOSE)
+        if not body:
+            calls.append(
+                ParsedToolCall(
+                    name="<empty>",
+                    args={},
+                    raw_args="",
+                    valid_json=False,
+                    complete=True,
+                    parse_error="empty <tool_call> block",
+                )
+            )
+            continue
+
+        xml_match = _QWEN4_XML_FUNC_RE.search(body)
+        if xml_match is not None:
+            fn_name = xml_match.group(1).strip()
+            params_body = xml_match.group(2)
+            parsed_args: dict[str, Any] = {}
+            for pm in _QWEN4_XML_PARAM_RE.finditer(params_body):
+                p_key = pm.group(1).strip()
+                p_val_raw = pm.group(2)
+                if p_val_raw.startswith("\n"):
+                    p_val_raw = p_val_raw[1:]
+                if p_val_raw.endswith("\n"):
+                    p_val_raw = p_val_raw[:-1]
+                parsed_args[p_key] = _decode_qwen4_param_value(p_val_raw)
+            if not fn_name:
+                calls.append(
+                    ParsedToolCall(
+                        name="<empty>",
+                        args={},
+                        raw_args=body,
+                        valid_json=False,
+                        complete=True,
+                        parse_error="empty function name in <tool_call>",
+                    )
+                )
+            else:
+                calls.append(
+                    ParsedToolCall(
+                        name=fn_name,
+                        args=parsed_args,
+                        raw_args=body,
+                        valid_json=True,
+                        complete=True,
+                        parse_error=None,
+                    )
+                )
+            continue
+
+        try:
+            decoded = json.loads(body, parse_constant=_reject_nonfinite_json)
+        except (ValueError, RecursionError) as exc:
+            calls.append(
+                ParsedToolCall(
+                    name="<invalid>",
+                    args={},
+                    raw_args=body,
+                    valid_json=False,
+                    complete=True,
+                    parse_error=str(exc),
+                )
+            )
+            continue
+        if not isinstance(decoded, dict):
+            calls.append(
+                ParsedToolCall(
+                    name="<invalid>",
+                    args={},
+                    raw_args=body,
+                    valid_json=False,
+                    complete=True,
+                    parse_error=f"tool call payload must be a JSON object, got {type(decoded).__name__}",
+                )
+            )
+            continue
+        fn_name_val = decoded.get("name")
+        if not isinstance(fn_name_val, str) or not fn_name_val.strip():
+            calls.append(
+                ParsedToolCall(
+                    name="<missing>",
+                    args={},
+                    raw_args=body,
+                    valid_json=False,
+                    complete=True,
+                    parse_error="JSON <tool_call> requires non-empty string 'name'",
+                )
+            )
+            continue
+        raw_fn_args = decoded.get("arguments")
+        if raw_fn_args is None and "args" in decoded:
+            raw_fn_args = decoded.get("args")
+        if raw_fn_args is None:
+            fn_args: dict[str, Any] = {}
+        elif isinstance(raw_fn_args, str):
+            stripped_args = raw_fn_args.strip()
+            if not stripped_args:
+                fn_args = {}
+            else:
+                try:
+                    loaded_args = json.loads(stripped_args, parse_constant=_reject_nonfinite_json)
+                except (ValueError, RecursionError) as exc:
+                    calls.append(
+                        ParsedToolCall(
+                            name=fn_name_val.strip(),
+                            args={},
+                            raw_args=body,
+                            valid_json=False,
+                            complete=True,
+                            parse_error=f"invalid JSON in tool arguments: {exc}",
+                        )
+                    )
+                    continue
+                if not isinstance(loaded_args, dict):
+                    calls.append(
+                        ParsedToolCall(
+                            name=fn_name_val.strip(),
+                            args={},
+                            raw_args=body,
+                            valid_json=False,
+                            complete=True,
+                            parse_error="tool arguments JSON string must decode to an object",
+                        )
+                    )
+                    continue
+                fn_args = loaded_args
+        elif isinstance(raw_fn_args, dict):
+            fn_args = raw_fn_args
+        else:
+            calls.append(
+                ParsedToolCall(
+                    name=fn_name_val.strip(),
+                    args={},
+                    raw_args=body,
+                    valid_json=False,
+                    complete=True,
+                    parse_error=f"tool arguments must be dict or JSON string, got {type(raw_fn_args).__name__}",
+                )
+            )
+            continue
+        calls.append(
+            ParsedToolCall(
+                name=fn_name_val.strip(),
+                args=fn_args,
+                raw_args=body,
+                valid_json=True,
+                complete=True,
+                parse_error=None,
+            )
+        )
+    return calls
+
+
+def parse_qwen4_tool_call(
+    raw_text: str,
+    *,
+    prefilled_open_think: bool = False,
+) -> ParsedToolCall | None:
+    """Return the first Qwen4/Qwen3.5 ``<tool_call>`` in ``raw_text``, or ``None``."""
+    calls = parse_qwen4_tool_calls(raw_text, prefilled_open_think=prefilled_open_think)
+    return calls[0] if calls else None
+
+
+def format_qwen4_tool_call(
+    tool_name: str,
+    args: Mapping[str, Any] | str | None = None,
+    *,
+    thinking: str | None = None,
+    style: str = "xml",
+) -> str:
+    """Format a Qwen4 assistant tool invocation turn (XML-ish native or JSON)."""
+    if not isinstance(tool_name, str) or not tool_name.strip():
+        raise ValueError("tool_name must be a non-empty string")
+    name = tool_name.strip()
+    if args is None:
+        args_dict: dict[str, Any] = {}
+    elif isinstance(args, Mapping):
+        args_dict = dict(args)
+    elif isinstance(args, str):
+        stripped = args.strip()
+        if not stripped:
+            args_dict = {}
+        else:
+            loaded = json.loads(stripped, parse_constant=_reject_nonfinite_json)
+            if not isinstance(loaded, dict):
+                raise ValueError("tool_call args JSON string must decode to an object")
+            args_dict = loaded
+    else:
+        raise ValueError(
+            f"tool_call args must be a mapping or JSON string, got {type(args).__name__}"
+        )
+    prefix = f"<think>{thinking.strip()}</think>" if thinking else ""
+    if style == "json":
+        payload = _canonical_compact_json({"name": name, "arguments": args_dict})
+        return f"{prefix}{QWEN4_TOOL_CALL_OPEN}\n{payload}\n{QWEN4_TOOL_CALL_CLOSE}"
+    body_lines = [f"<function={name}>"]
+    for key, val in args_dict.items():
+        val_text = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
+        body_lines.append(f"<parameter={key}>\n{val_text}\n</parameter>")
+    body_lines.append("</function>")
+    body = "\n".join(body_lines)
+    return f"{prefix}{QWEN4_TOOL_CALL_OPEN}\n{body}\n{QWEN4_TOOL_CALL_CLOSE}"
+
+
+def format_qwen4_tool_result(
+    tool_name: str,
+    tool_result: Any,
+    *,
+    is_error: bool = False,
+    image_count: int = 0,
+    enable_thinking: bool = True,
+    legacy_wrapper: bool = False,
+) -> str:
+    """Format a Qwen4 ``<|im_start|>tool ... <|im_end|>`` observation + next assistant turn prefix.
+
+    Matches ``encoding_qwen4.py::_render_tool`` (lines 387-391):
+    ``<|im_start|>tool\\n{content}\\n<|im_end|>\\n<|im_start|>assistant\\n<think>``
+    (or ``<think></think>`` when ``enable_thinking=False``). When ``image_count > 0``,
+    prepends ``<|vision_start|><|image_pad|><|vision_end|>`` placeholders inside the
+    tool content so mid-turn visual tool observations align with ``Qwen4VLProcessor``.
+    """
+    if not isinstance(tool_name, str) or not tool_name.strip():
+        raise ValueError("tool_name must be a non-empty string")
+    if tool_result is None:
+        raise ValueError("tool_result cannot be None")
+    if isinstance(tool_result, str):
+        body = tool_result
+    elif isinstance(tool_result, (Mapping, list)):
+        body = _canonical_compact_json(tool_result)
+    else:
+        body = str(tool_result)
+    if is_error and not body.startswith("[tool_error"):
+        body = f"[tool_error:{tool_name.strip()}] {body}"
+    img_prefix = "<|vision_start|><|image_pad|><|vision_end|>" * max(0, int(image_count))
+    if legacy_wrapper:
+        inner = f"{QWEN4_TOOL_RESPONSE_OPEN}\n{img_prefix}{body}\n{QWEN4_TOOL_RESPONSE_CLOSE}"
+    else:
+        inner = f"{img_prefix}{body}"
+    think_prefix = "<think>" if enable_thinking else "<think></think>"
+    return f"<|im_start|>tool\n{inner}\n<|im_end|>\n<|im_start|>assistant\n{think_prefix}"
 
 
 def _build_inkling_system_parts(

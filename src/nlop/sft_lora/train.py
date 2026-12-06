@@ -31,7 +31,9 @@ from nlop.data import (
     PackedSequenceStream,
     assistant_token_labels,
     build_loss_labels,
+    build_mm_token_type_ids,
     cuda_batch,
+    extract_row_image_paths,
     extract_row_system_prompt,
     extract_row_tool_declarations,
     load_rows,
@@ -46,6 +48,7 @@ from nlop.inkling import (
     INKLING_MODEL_MARKER,
     INKLING_TEXT_MARKER,
     LORA_TARGET_PRESETS,
+    VISION_LORA_SCOPES,
     build_inkling_multiturn_hf_prompt,
     detect_template_system_turn,
     extract_inkling_response,
@@ -64,11 +67,15 @@ from nlop.model_families import (
     build_fp8_quantization_config,
     build_image_processor_kwargs,
     detect_model_family,
+    encode_qwen4_sft_tokens_and_labels,
     export_vllm_adapter,
+    is_native_qwen4_processor,
+    normalize_qwen4_reasoning_effort,
     parse_xml_think_trace,
     render_family_sft_pair,
     resolve_inkling_effort,
     resolve_model_family,
+    resolve_trust_remote_code,
     verify_vllm_adapter_export,
 )
 from nlop.rl_lora.checkpoint import (
@@ -172,6 +179,23 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         default="auto",
         help="Language-attention LoRA target preset.",
     )
+    parser.add_argument(
+        "--allow-vision-lora",
+        action="store_true",
+        help="Opt in to LoRA on vision merger (or merger+top_blocks) linear layers.",
+    )
+    parser.add_argument(
+        "--vision-lora-scope",
+        choices=VISION_LORA_SCOPES,
+        default="merger",
+        help="Vision LoRA scope when --allow-vision-lora is enabled ('merger' or 'merger+top_blocks').",
+    )
+    parser.add_argument(
+        "--trust-remote-code",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Allow loading model/tokenizer remote code (defaults to True for qwen4_moe, False otherwise).",
+    )
     parser.add_argument("--lora-rank", type=int, default=8)
     parser.add_argument("--lora-alpha", type=int, default=None)
     parser.add_argument(
@@ -262,8 +286,8 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--save-every must be >= 0")
     if args.resume is not None and args.init_adapter is not None:
         parser.error("--resume and --init-adapter are mutually exclusive")
-    if not 128 <= args.max_length <= 32768:
-        parser.error("--max-length must be between 128 and 32768")
+    if not 128 <= args.max_length <= 131072:
+        parser.error("--max-length must be between 128 and 131072")
     if not 1 <= args.batch_size <= 32 or not 1 <= args.eval_limit <= 256:
         parser.error("--batch-size must be 1..32 and --eval-limit must be 1..256")
     if (
@@ -281,7 +305,13 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     if not 1 <= args.lora_alpha <= 512:
         parser.error("--lora-alpha must be between 1 and 512")
     try:
-        args.reasoning_effort = normalize_reasoning_effort(args.reasoning_effort)
+        if args.model_family == "qwen4_moe" or (
+            isinstance(args.reasoning_effort, str)
+            and args.reasoning_effort.strip().lower() == "off"
+        ):
+            args.reasoning_effort = normalize_qwen4_reasoning_effort(args.reasoning_effort)
+        else:
+            args.reasoning_effort = normalize_reasoning_effort(args.reasoning_effort)
     except ValueError as exc:
         parser.error(str(exc))
     return args
@@ -314,13 +344,15 @@ def encode(
     elif is_inkling:
         family = resolve_model_family("inkling2_loop")
 
-    row_has_image = bool(vision and row.get("image_path") is not None)
+    initial_image_paths = extract_row_image_paths(row) if vision else []
+    row_has_image = bool(vision and initial_image_paths)
     history = row.get("resolved_history")
     if history is None:
         history = row.get("history") or []
     system_prompt = extract_row_system_prompt(row, row_id=str(row.get("id", "")))
     tool_declarations = extract_row_tool_declarations(row, row_id=str(row.get("id", "")))
     extra_image_paths: list[str] = []
+    prompt_messages: list[dict[str, Any]] | None = None
 
     if is_inkling and (history or system_prompt is not None or tool_declarations is not None):
         eff = resolve_inkling_effort(reasoning_effort, enable_thinking=enable_thinking)
@@ -349,8 +381,10 @@ def encode(
     elif history:
         first_content: Any = row["prompt"]
         if row_has_image:
-            first_content = [{"type": "image"}, {"type": "text", "text": row["prompt"]}]
-        prompt_messages: list[dict[str, Any]] = []
+            first_content = [{"type": "image"} for _ in initial_image_paths] + [
+                {"type": "text", "text": row["prompt"]}
+            ]
+        prompt_messages = []
         if system_prompt is not None:
             prompt_messages.append({"role": "system", "content": system_prompt})
         prompt_messages.append({"role": "user", "content": first_content})
@@ -425,7 +459,9 @@ def encode(
     else:
         content: Any = row["prompt"]
         if row_has_image:
-            content = [{"type": "image"}, {"type": "text", "text": row["prompt"]}]
+            content = [{"type": "image"} for _ in initial_image_paths] + [
+                {"type": "text", "text": row["prompt"]}
+            ]
         prompt_messages = []
         if system_prompt is not None:
             prompt_messages.append({"role": "system", "content": system_prompt})
@@ -443,7 +479,7 @@ def encode(
 
     image_paths: list[Any] = []
     if row_has_image:
-        image_paths.append(row["image_path"])
+        image_paths.extend(initial_image_paths)
     if vision and extra_image_paths:
         image_paths.extend(extra_image_paths)
     has_any_image = bool(image_paths)
@@ -455,6 +491,63 @@ def encode(
         for img_path in image_paths:
             with Image.open(img_path) as source:
                 images.append(source.convert("RGB"))
+
+    if (
+        family is not None
+        and family.name == "qwen4_moe"
+        and prompt_messages is not None
+        and is_native_qwen4_processor(processor)
+    ):
+        q4_encoded = encode_qwen4_sft_tokens_and_labels(
+            processor,
+            prompt_messages,
+            row["target"],
+            reasoning_effort=reasoning_effort,
+            enable_thinking=enable_thinking,
+            raw_completion=raw_completion,
+            preserve_thinking=(False if history else None),
+            tools=tool_declarations,
+            images=images if has_any_image else None,
+            loss_mode=loss_mode,
+        )
+        length = int(q4_encoded["total_token_count"])
+        if length > max_length:
+            raise ValueError(
+                f"{row['id']}: {length} tokens exceeds --max-length={max_length}; "
+                "increase the limit or explicitly prepare a shorter prompt; no truncation applied"
+            )
+        supervised = int(q4_encoded["supervised_tokens"])
+        if supervised <= 0:
+            raise ValueError(f"{row['id']}: zero supervised completion tokens")
+        full = {
+            k: v
+            for k, v in q4_encoded.items()
+            if k
+            not in ("prompt_token_count", "total_token_count", "supervised_tokens", "position_ids")
+        }
+        prompt_len = int(q4_encoded["prompt_token_count"])
+        prompt = {
+            "input_ids": full["input_ids"][:, :prompt_len],
+            "attention_mask": full["attention_mask"][:, :prompt_len],
+        }
+        for vkey in ("pixel_values", "image_grid_thw", "mm_token_type_ids"):
+            if vkey in full:
+                prompt[vkey] = (
+                    full[vkey][:, :prompt_len] if vkey == "mm_token_type_ids" else full[vkey]
+                )
+        return {
+            "id": row["id"],
+            "full": full,
+            "prompt": prompt,
+            "tokens": length,
+            "prompt_tokens": prompt_len,
+            "supervised_tokens": supervised,
+            "has_image": has_any_image,
+            "rendered_prompt_sha256": hashlib.sha256(prompt_text.encode()).hexdigest(),
+            "template_added_system_turn": detect_template_system_turn(prompt_text),
+            "prefilled_open_think": prompt_text.rstrip().endswith("<think>"),
+            "target_sha256": hashlib.sha256(row["target"].encode()).hexdigest(),
+        }
 
     def tokenize(text: str) -> dict[str, Any]:
         kwargs: dict[str, Any] = {
@@ -472,6 +565,8 @@ def encode(
 
     prompt = tokenize(prompt_text)
     full = tokenize(full_text)
+    prompt.pop("position_ids", None)
+    full.pop("position_ids", None)
     length = full["input_ids"].shape[1]
     if length > max_length:
         raise ValueError(
@@ -495,6 +590,14 @@ def encode(
         for key in ("pixel_values", "image_grid_thw"):
             if key in prompt and (key not in full or not torch.equal(prompt[key], full[key])):
                 raise ValueError(f"{row['id']}: prompt and full image processing disagree: {key}")
+        if family is not None and family.image_pad_token_id is not None:
+            for batch in (prompt, full):
+                if "image_grid_thw" in batch and batch.get("mm_token_type_ids") is None:
+                    batch["mm_token_type_ids"] = build_mm_token_type_ids(
+                        batch["input_ids"],
+                        image_token_id=family.image_pad_token_id,
+                        video_token_id=family.video_pad_token_id,
+                    )
     else:
         for key in ("pixel_values", "image_grid_thw"):
             if key in prompt or key in full:
@@ -758,12 +861,22 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
     torch.manual_seed(args.seed)
     torch.cuda.manual_seed_all(args.seed)
     torch.backends.cuda.matmul.allow_tf32 = False
-    config = AutoConfig.from_pretrained(args.model, revision=args.revision, trust_remote_code=False)
+    eff_trust_remote_code = resolve_trust_remote_code(
+        getattr(args, "trust_remote_code", None),
+        family=args.model_family if args.model_family != "auto" else None,
+        weights_dir=args.model if Path(str(args.model)).is_dir() else None,
+    )
+    config = AutoConfig.from_pretrained(
+        args.model, revision=args.revision, trust_remote_code=eff_trust_remote_code
+    )
     vision = hasattr(config, "vision_config")
     family = (
         resolve_model_family(args.model_family, config=config)
         if args.model_family != "auto"
         else detect_model_family(config)
+    )
+    eff_trust_remote_code = resolve_trust_remote_code(
+        getattr(args, "trust_remote_code", None), family=family, config=config
     )
     inkling = family.is_inkling if family is not None else is_inkling_model(config)
     if args.attn_implementation == "auto" and family is not None and family.is_inkling:
@@ -787,7 +900,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
     if vision:
         processor_kwargs: dict[str, Any] = {
             "revision": args.revision,
-            "trust_remote_code": False,
+            "trust_remote_code": eff_trust_remote_code,
         }
         if not inkling:
             img_proc_kwargs = build_image_processor_kwargs(
@@ -799,7 +912,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
         processor = AutoProcessor.from_pretrained(args.model, **processor_kwargs)
     else:
         processor = AutoTokenizer.from_pretrained(
-            args.model, revision=args.revision, trust_remote_code=False
+            args.model, revision=args.revision, trust_remote_code=eff_trust_remote_code
         )
 
     eval_data = [
@@ -957,21 +1070,27 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             "device_map": {"": "cuda:0"},
             "attn_implementation": attn_implementation,
             "revision": args.revision,
-            "trust_remote_code": False,
+            "trust_remote_code": eff_trust_remote_code,
             **dtype_kwarg,
         }
         if quant_config is not None:
             model_load_kwargs["quantization_config"] = quant_config
         base = loader.from_pretrained(args.model, **model_load_kwargs)
         base.config.use_cache = False
-        # Explicit names make it impossible to accidentally LoRA-tune the vision tower.
+        # Explicit names prevent accidental vision-tower LoRA unless --allow-vision-lora is opted in.
         lora_preset = (
             family.default_lora_preset
             if args.lora_targets == "auto" and family is not None
             else args.lora_targets
         )
+        allow_vision_lora = bool(getattr(args, "allow_vision_lora", False))
+        vision_lora_scope = str(getattr(args, "vision_lora_scope", "merger"))
         target_modules, resolved_target_preset = select_lora_target_modules(
-            base, preset=lora_preset, config=config
+            base,
+            preset=lora_preset,
+            config=config,
+            allow_vision_lora=allow_vision_lora,
+            vision_lora_scope=vision_lora_scope,
         )
         if args.init_adapter is not None:
             init_dir = args.init_adapter.resolve(strict=True)
@@ -1018,9 +1137,12 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             for name, parameter in model.named_parameters()
             if parameter.requires_grad
         }
-        if not trainable or any(
-            "lora_" not in name or "visual" in name.lower() or "vision" in name.lower()
-            for name in trainable
+        if not trainable or any("lora_" not in name for name in trainable):
+            raise RuntimeError(
+                "Trainable-parameter invariant failed: only LoRA parameters are permitted"
+            )
+        if not allow_vision_lora and any(
+            "visual" in name.lower() or "vision" in name.lower() for name in trainable
         ):
             raise RuntimeError(
                 "Trainable-parameter invariant failed: only language LoRA is permitted"
@@ -1044,6 +1166,9 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             "seed": int(args.seed),
             "world_size": 1,
         }
+        if allow_vision_lora:
+            run_identity["allow_vision_lora"] = True
+            run_identity["vision_lora_scope"] = vision_lora_scope
         trainable_config = {
             "trainable_parameters": sum(p.numel() for p in trainable.values()),
             "total_parameters": sum(p.numel() for p in model.parameters()),
@@ -1339,8 +1464,18 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                     "Cannot determine model family for --export-vllm-adapter from "
                     f"model_type={getattr(config, 'model_type', None)!r}; pass --model-family explicitly"
                 )
-            vllm_export = export_vllm_adapter(adapter_dir, vllm_dir, export_family)
-            verify_vllm_adapter_export(vllm_dir, export_family, expected_hf_dir=adapter_dir)
+            vllm_export = export_vllm_adapter(
+                adapter_dir,
+                vllm_dir,
+                export_family,
+                allow_vision_lora=allow_vision_lora,
+            )
+            verify_vllm_adapter_export(
+                vllm_dir,
+                export_family,
+                expected_hf_dir=adapter_dir,
+                allow_vision_lora=allow_vision_lora,
+            )
             vllm_export_metrics = {
                 "vllm_adapter_format": vllm_export.get("format"),
                 "vllm_adapter_manifest_sha256": vllm_export["manifest_sha256"],

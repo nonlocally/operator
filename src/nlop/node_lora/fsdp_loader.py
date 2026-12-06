@@ -50,8 +50,22 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from nlop.inkling import _config_attr
-from nlop.model_families import ModelFamilyAdapter, resolve_model_family
+from nlop.inkling import (
+    QWEN4_ATTN_GDN_INDEXER_SHARED_SUFFIXES,
+    QWEN4_ATTN_GDN_INDEXER_SUFFIXES,
+    QWEN4_ATTN_GDN_SHARED_SUFFIXES,
+    QWEN4_ATTN_GDN_SUFFIXES,
+    VISION_LORA_SCOPES,
+    _config_attr,
+    _match_vision_linear_modules,
+)
+from nlop.model_families import (
+    ModelFamilyAdapter,
+    export_vllm_adapter,
+    resolve_model_family,
+    resolve_trust_remote_code,
+    verify_vllm_adapter_export,
+)
 from nlop.node_lora.glm5_patches import (
     GLM5_HF_FORGET_GATE_SUBSTRING,
     GLM5_HF_KDA_MLA_SUFFIXES,
@@ -119,12 +133,142 @@ class NodeModelLoaderSpec:
     post_cast_meta_patch: Callable[..., Any] | None = None
     post_peft_patch: Callable[..., Any] | None = None
     use_chunked_lm_head: bool = False
+    extra_fp32_strict_patterns: tuple[str, ...] = ()
 
 
 def _default_linear_predicate() -> Callable[[Any], bool]:
     import torch
 
     return lambda module: isinstance(module, torch.nn.Linear)
+
+
+QWEN4_FP32_STRICT_PATTERNS: tuple[str, ...] = (
+    "linear_attn.A_log",
+    "linear_attn.dt_bias",
+    "A_log",
+    "dt_bias",
+    "hyper_connection",
+    "gated_residual",
+    "input_layernorm",
+    "post_attention_layernorm",
+    "q_norm",
+    "k_norm",
+    "norm",
+)
+
+
+def select_qwen4_lora_targets(
+    model: Any,
+    *,
+    lora_targets: str = "auto",
+    allow_vision_lora: bool = False,
+    vision_lora_scope: str = "merger",
+    vision_top_blocks: int = 6,
+    linear_predicate: Callable[[Any], bool] | None = None,
+) -> list[str]:
+    """Select Qwen4 MoE LoRA linear modules (QSA + indexer + GDN + optional shared_expert + opt-in vision).
+
+    Keeps fused 3D routed experts (``mlp.experts``) and any ``mtp.*`` modules frozen.
+    """
+    if vision_lora_scope not in VISION_LORA_SCOPES:
+        raise ValueError(
+            f"Unsupported vision_lora_scope {vision_lora_scope!r}; "
+            f"expected one of {VISION_LORA_SCOPES}"
+        )
+    predicate = linear_predicate if linear_predicate is not None else _default_linear_predicate()
+    if lora_targets in ("auto", "qwen4-attn-gdn-indexer-shared"):
+        suffixes = QWEN4_ATTN_GDN_INDEXER_SHARED_SUFFIXES
+    elif lora_targets == "qwen4-attn-gdn-indexer":
+        suffixes = QWEN4_ATTN_GDN_INDEXER_SUFFIXES
+    elif lora_targets == "qwen4-attn-gdn-shared":
+        suffixes = QWEN4_ATTN_GDN_SHARED_SUFFIXES
+    elif lora_targets == "qwen4-attn-gdn":
+        suffixes = QWEN4_ATTN_GDN_SUFFIXES
+    else:
+        raise ValueError(
+            f"Unsupported Qwen4 lora_targets preset {lora_targets!r}; expected one of "
+            "('auto', 'qwen4-attn-gdn', 'qwen4-attn-gdn-shared', "
+            "'qwen4-attn-gdn-indexer', 'qwen4-attn-gdn-indexer-shared')"
+        )
+
+    targets: list[str] = []
+    for name, module in model.named_modules():
+        if not predicate(module):
+            continue
+        if "mtp" in name.split("."):
+            continue
+        lower = name.lower()
+        if "vision" in lower or "visual" in lower:
+            continue
+        if name.endswith(suffixes):
+            targets.append(name)
+
+    targets = sorted(set(targets))
+    if not targets:
+        raise ValueError(
+            f"select_qwen4_lora_targets matched zero language Linear modules for preset "
+            f"{lora_targets!r} (expected suffixes {suffixes})"
+        )
+    if allow_vision_lora:
+        vision_matches = _match_vision_linear_modules(
+            model,
+            scope=vision_lora_scope,
+            top_blocks=vision_top_blocks,
+            linear_predicate=predicate,
+        )
+        for vname in vision_matches:
+            if vname not in targets:
+                targets.append(vname)
+        targets = sorted(set(targets))
+    else:
+        leaked = [n for n in targets if "vision" in n.lower() or "visual" in n.lower()]
+        if leaked:
+            raise RuntimeError(
+                f"Vision/visual modules leaked into Qwen4 LoRA targets: {leaked[:5]}"
+            )
+    return targets
+
+
+def export_qwen4_vllm_adapter(
+    hf_dir: Path | str,
+    vllm_dir: Path | str,
+    *,
+    overwrite: bool = False,
+    allow_vision_lora: bool = False,
+) -> dict[str, Any]:
+    """Export a Qwen4 HF PEFT adapter via verified native pass-through manifest."""
+    return export_vllm_adapter(
+        hf_dir,
+        vllm_dir,
+        "qwen4_moe",
+        overwrite=overwrite,
+        allow_vision_lora=allow_vision_lora,
+    )
+
+
+def verify_qwen4_vllm_adapter(
+    vllm_dir: Path | str,
+    *,
+    expected_hf_dir: Path | str | None = None,
+    allow_vision_lora: bool | None = None,
+) -> dict[str, Any]:
+    """Verify an exported Qwen4 vLLM adapter against its manifest and optional HF source."""
+    return verify_vllm_adapter_export(
+        vllm_dir,
+        "qwen4_moe",
+        expected_hf_dir=expected_hf_dir,
+        allow_vision_lora=allow_vision_lora,
+    )
+
+
+def recompute_qwen4_non_persistent_buffers(
+    model: Any,
+    config: Any,
+    *,
+    device: Any | None = None,
+) -> list[str]:
+    """Recompute Qwen4 non-persistent text + vision RoPE buffers (inv_freq / original_inv_freq)."""
+    return recompute_glm5_non_persistent_buffers(model, config, device=device)
 
 
 def select_glm5_lora_targets(
@@ -657,6 +801,407 @@ def _copy_2d_expert_into_fused_param(
         )
 
 
+_PLE_SHARD_RE = re.compile(r"^(.*)\.shard_(\d+)\.weight$")
+
+
+def _plan_ple_sharded_load(
+    ckpt_key: str,
+    param: Any,
+    weight_map: Mapping[str, str],
+    ckpt_root: Path,
+) -> list[tuple[str, int, int, int]] | None:
+    """Detect numerically-sharded Qwen4 PLE ``ngram_embedding.shard_{0..N-1}.weight`` keys.
+
+    Returns ``[(src_key, shard_idx, global_row_start, global_row_end), ...]`` sorted strictly
+    by numerical ``shard_idx`` (NEVER lexicographically!) using header-only ``get_slice()``
+    metadata inspection (zero tensor bytes loaded during planning).
+    """
+    if not ckpt_key.endswith(".ngram_embedding.weight"):
+        return None
+    stem = ckpt_key[: -len(".weight")]
+    candidate_stems = [stem]
+    if stem.startswith("model.language_model."):
+        candidate_stems.append(stem.replace("model.language_model.", "model.", 1))
+
+    matched_shards: list[tuple[int, str]] = []
+    for cand_stem in candidate_stems:
+        prefix = f"{cand_stem}.shard_"
+        found: list[tuple[int, str]] = []
+        for wkey in weight_map:
+            if not wkey.startswith(prefix) or not wkey.endswith(".weight"):
+                continue
+            m = _PLE_SHARD_RE.match(wkey)
+            if m is not None and m.group(1) == cand_stem:
+                found.append((int(m.group(2)), wkey))
+        if found:
+            matched_shards = sorted(found, key=lambda item: item[0])
+            break
+    if not matched_shards:
+        return None
+
+    from safetensors import safe_open
+
+    # Inspect shard row counts via header-only get_slice() grouped by safetensors file.
+    by_file: dict[str, list[str]] = {}
+    for _idx, src_key in matched_shards:
+        by_file.setdefault(weight_map[src_key], []).append(src_key)
+
+    shard_shapes: dict[str, tuple[int, ...]] = {}
+    for shard_file, keys in by_file.items():
+        with safe_open(str(ckpt_root / shard_file), framework="pt", device="cpu") as sf:
+            for src_key in keys:
+                shard_shapes[src_key] = tuple(int(d) for d in sf.get_slice(src_key).get_shape())
+
+    expected_rows, expected_cols = int(param.shape[0]), int(param.shape[1])
+    plan: list[tuple[str, int, int, int]] = []
+    row_cursor = 0
+    for shard_idx, src_key in matched_shards:
+        shape = shard_shapes[src_key]
+        if len(shape) != 2 or shape[1] != expected_cols:
+            raise RuntimeError(
+                f"PLE shard {src_key!r} has incompatible shape {shape}; "
+                f"expected (*, {expected_cols}) for {ckpt_key!r}"
+            )
+        next_cursor = row_cursor + shape[0]
+        plan.append((src_key, shard_idx, row_cursor, next_cursor))
+        row_cursor = next_cursor
+
+    if row_cursor != expected_rows:
+        raise RuntimeError(
+            f"PLE shard row sum ({row_cursor}) != target parameter rows ({expected_rows}) "
+            f"for {ckpt_key!r} across {len(plan)} shards"
+        )
+    return plan
+
+
+def _copy_ple_shard_into_param(
+    param: Any,
+    shard_tensor: Any,
+    *,
+    global_row_start: int,
+    global_row_end: int,
+) -> bool:
+    """Copy the overlapping row slice of one PLE shard into a DTensor or CPU-offloaded param."""
+    import torch
+
+    shape = tuple(int(d) for d in param.shape)
+    if _is_dtensor(param):
+        from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
+
+        local_shape, global_offset = compute_local_shape_and_global_offset(
+            shape, param.device_mesh, param.placements
+        )
+        local_dst = param.to_local()
+        l_row0 = int(global_offset[0])
+        l_row1 = l_row0 + int(local_shape[0])
+        l_col0 = int(global_offset[1])
+        l_col1 = l_col0 + int(local_shape[1])
+    else:
+        local_dst = param
+        l_row0, l_row1 = 0, shape[0]
+        l_col0, l_col1 = 0, shape[1]
+
+    ov0 = max(l_row0, global_row_start)
+    ov1 = min(l_row1, global_row_end)
+    if ov0 >= ov1:
+        return False
+    src_r0 = ov0 - global_row_start
+    src_r1 = ov1 - global_row_start
+    dst_r0 = ov0 - l_row0
+    dst_r1 = ov1 - l_row0
+    sub = shard_tensor[src_r0:src_r1, l_col0:l_col1]
+    with torch.no_grad():
+        local_dst[dst_r0:dst_r1, :].copy_(sub.to(device=local_dst.device, dtype=local_dst.dtype))
+    return True
+
+
+def _detach_ple_ngram_embeddings(base: Any) -> list[tuple[str, Any, Any]]:
+    """Detach ``*.ple_embedding.ngram_embedding`` modules before FSDP2 sharding for CPU offload."""
+    detached: list[tuple[str, Any, Any]] = []
+    for mod_name, mod in base.named_modules():
+        if "ngram_embedding" in getattr(mod, "_modules", {}) and (
+            mod_name.endswith("ple_embedding") or "ple" in mod_name.split(".")
+        ):
+            emb = mod._modules.pop("ngram_embedding")
+            if emb is not None:
+                for p in emb.parameters():
+                    p.requires_grad_(False)
+                detached.append(
+                    (f"{mod_name}.ngram_embedding" if mod_name else "ngram_embedding", mod, emb)
+                )
+    return detached
+
+
+def _install_cpu_embedding_offload_hooks(emb_mod: Any) -> None:
+    """Ensure ``nn.Embedding`` on CPU seamlessly gathers indices from CUDA and returns on input device."""
+    if getattr(emb_mod, "_nlop_cpu_offload_hooked", False):
+        return
+
+    device_stack: list[Any] = []
+
+    def _pre_hook(module: Any, args: tuple[Any, ...]) -> tuple[Any, ...]:
+        if not args:
+            device_stack.append(None)
+            return args
+        ids = args[0]
+        weight_dev = module.weight.device
+        if hasattr(ids, "device") and ids.device != weight_dev:
+            device_stack.append(ids.device)
+            return (ids.to(device=weight_dev, non_blocking=False), *args[1:])
+        device_stack.append(None)
+        return args
+
+    def _post_hook(_module: Any, _args: Any, output: Any) -> Any:
+        orig_dev = device_stack.pop() if device_stack else None
+        if orig_dev is not None and hasattr(output, "to") and output.device != orig_dev:
+            return output.to(device=orig_dev, non_blocking=False)
+        return output
+
+    emb_mod.register_forward_pre_hook(_pre_hook)
+    emb_mod.register_forward_hook(_post_hook)
+    emb_mod._nlop_cpu_offload_hooked = True
+
+
+def _materialize_and_reattach_ple_embeddings(
+    detached: list[tuple[str, Any, Any]],
+    *,
+    pin_memory: bool = True,
+) -> dict[str, Any]:
+    """Materialize detached PLE ``ngram_embedding`` tables on CPU RAM (pinned if CUDA available)."""
+    import torch
+
+    offloaded_names: list[str] = []
+    pinned_count = 0
+    total_bytes = 0
+    for full_name, parent_mod, emb_mod in detached:
+        emb_mod.to_empty(device="cpu")
+        for p in emb_mod.parameters():
+            p.requires_grad_(False)
+            total_bytes += int(p.numel() * p.element_size())
+            if pin_memory and torch.cuda.is_available():
+                try:
+                    p.data = p.data.pin_memory()
+                    pinned_count += 1
+                except RuntimeError:
+                    pass
+        _install_cpu_embedding_offload_hooks(emb_mod)
+        parent_mod._modules["ngram_embedding"] = emb_mod
+        offloaded_names.append(full_name)
+    return {
+        "ple_cpu_offload": bool(offloaded_names),
+        "ple_offloaded_modules": offloaded_names,
+        "ple_cpu_bytes": total_bytes,
+        "ple_cpu_pinned": pinned_count > 0,
+    }
+
+
+def load_qwen4_checkpoint_into_fsdp2(
+    model: Any,
+    checkpoint_dir: str | Path,
+    *,
+    device: Any,
+    config: Any | None = None,
+    rank: int = 0,
+) -> dict[str, Any]:
+    """Stream Qwen4 MoE safetensors shards into FSDP2 DTensors (and/or CPU-offloaded PLE).
+
+    Specifically handles:
+      - Dropping ``mtp.*`` multi-token prediction checkpoint keys cleanly (~1.65 GB saved).
+      - Streaming the 128 numerically-sharded ``*.ngram_embedding.shard_{0..127}.weight``
+        tensors via row-overlap slicing directly into FSDP2 DTensors OR CPU-offloaded PLE
+        weight memory (~320 MB peak per shard instead of 40.96 GB peak concat).
+      - Streaming all standard BF16/FP32/optional-FP8 parameters and persistent PLE buffers
+        (``layer_multipliers``, ``ngram_heads_offsets``, ``ngram_heads_vocab_sizes``).
+      - Recomputing non-persistent text + vision RoPE ``inv_freq`` / ``original_inv_freq`` buffers.
+    """
+    import torch
+    from safetensors import safe_open
+
+    ckpt_root = Path(checkpoint_dir).resolve(strict=True)
+    cfg = config if config is not None else getattr(model, "config", None)
+    block_size = _extract_fp8_block_size(cfg)
+    raw_weight_map, raw_shard_order = _load_weight_map(ckpt_root)
+
+    mtp_keys_dropped = sum(1 for k in raw_weight_map if k == "mtp" or k.startswith("mtp."))
+    weight_map = {
+        k: v for k, v in raw_weight_map.items() if not (k == "mtp" or k.startswith("mtp."))
+    }
+    shard_order = list(dict.fromkeys(v for v in raw_shard_order if v in set(weight_map.values())))
+
+    target_map: dict[str, tuple[str, Any]] = {}
+    persistent_keys: set[str] = set()
+    for name, param in model.named_parameters():
+        if ".lora_" in name:
+            continue
+        ckpt_key = _peft_base_param_to_checkpoint_key(name)
+        if ckpt_key == "mtp" or ckpt_key.startswith("mtp."):
+            continue
+        target_map[ckpt_key] = (name, param)
+        persistent_keys.add(ckpt_key)
+
+    non_persistent_buf_names: set[str] = set()
+    for mod_name, mod in model.named_modules():
+        for b_name in getattr(mod, "_non_persistent_buffers_set", ()):
+            full_b = f"{mod_name}.{b_name}" if mod_name else b_name
+            non_persistent_buf_names.add(full_b)
+    for name, buf in model.named_buffers():
+        ckpt_key = _peft_base_param_to_checkpoint_key(name)
+        if ckpt_key in target_map or ckpt_key == "mtp" or ckpt_key.startswith("mtp."):
+            continue
+        is_non_persistent = name in non_persistent_buf_names
+        if not is_non_persistent:
+            target_map[ckpt_key] = (name, buf)
+            persistent_keys.add(ckpt_key)
+        elif _resolve_direct_checkpoint_key(ckpt_key, weight_map) is not None:
+            target_map[ckpt_key] = (name, buf)
+
+    direct_by_shard: dict[str, list[tuple[str, str]]] = {s: [] for s in shard_order}
+    ple_by_shard: dict[str, list[tuple[str, str, int, int, int]]] = {s: [] for s in shard_order}
+    ple_expected: dict[str, int] = {}
+    ple_seen: dict[str, int] = {}
+    ple_shards_copied = 0
+    ple_shards_total = 0
+
+    for ckpt_key, (_pname, param) in target_map.items():
+        direct_src = _resolve_direct_checkpoint_key(ckpt_key, weight_map)
+        if direct_src is not None:
+            direct_by_shard.setdefault(weight_map[direct_src], []).append((ckpt_key, direct_src))
+            continue
+        ple_plan = _plan_ple_sharded_load(ckpt_key, param, weight_map, ckpt_root)
+        if ple_plan is not None:
+            ple_expected[ckpt_key] = len(ple_plan)
+            ple_seen[ckpt_key] = 0
+            ple_shards_total += len(ple_plan)
+            for src_key, shard_idx, r0, r1 in ple_plan:
+                ple_by_shard.setdefault(weight_map[src_key], []).append(
+                    (ckpt_key, src_key, shard_idx, r0, r1)
+                )
+
+    fp8_dtypes = tuple(
+        getattr(torch, dt_name)
+        for dt_name in ("float8_e4m3fn", "float8_e4m3fnuz", "float8_e5m2", "float8_e5m2fnuz")
+        if hasattr(torch, dt_name)
+    )
+    loaded_keys: set[str] = set()
+    dequantized_count = 0
+    t0 = time.perf_counter()
+
+    def _load_tensor(
+        sf: Any, shard_name: str, src_key: str, target_dev: Any, target_dtype: Any
+    ) -> Any:
+        nonlocal dequantized_count
+        tensor = sf.get_tensor(src_key).to(device=target_dev, non_blocking=False)
+        scale_key = _find_scale_key(src_key, weight_map)
+        if scale_key is not None:
+            scale_shard = weight_map[scale_key]
+            if scale_shard == shard_name:
+                scale_inv = sf.get_tensor(scale_key)
+            else:
+                with safe_open(str(ckpt_root / scale_shard), framework="pt", device="cpu") as ssf:
+                    scale_inv = ssf.get_tensor(scale_key)
+            deq = dequantize_fp8_blockwise(
+                tensor, scale_inv, block_size=block_size, out_dtype=target_dtype
+            )
+            del tensor, scale_inv
+            dequantized_count += 1
+            return deq
+        if fp8_dtypes and tensor.dtype in fp8_dtypes:
+            raise RuntimeError(
+                f"FP8 tensor {src_key!r} is missing its corresponding _scale_inv tensor"
+            )
+        return tensor
+
+    for shard_name in shard_order:
+        shard_direct = direct_by_shard.get(shard_name) or []
+        shard_ple = ple_by_shard.get(shard_name) or []
+        if not shard_direct and not shard_ple:
+            continue
+        shard_path = ckpt_root / shard_name
+        with safe_open(str(shard_path), framework="pt", device="cpu") as sf:
+            for ckpt_key, src_key in shard_direct:
+                _pname, param = target_map[ckpt_key]
+                local_view = _param_local_view(param)
+                loaded_t = _load_tensor(
+                    sf, shard_name, src_key, local_view.device, local_view.dtype
+                )
+                _slice_full_tensor_into_param(param, loaded_t)
+                del loaded_t
+                loaded_keys.add(ckpt_key)
+
+            for ckpt_key, src_key, _shard_idx, r0, r1 in shard_ple:
+                _pname, param = target_map[ckpt_key]
+                # Check row overlap BEFORE reading tensor bytes from safetensors!
+                shape = tuple(int(d) for d in param.shape)
+                if _is_dtensor(param):
+                    from torch.distributed.tensor._utils import (
+                        compute_local_shape_and_global_offset,
+                    )
+
+                    l_shape, g_off = compute_local_shape_and_global_offset(
+                        shape, param.device_mesh, param.placements
+                    )
+                    l_r0 = int(g_off[0])
+                    l_r1 = l_r0 + int(l_shape[0])
+                else:
+                    l_r0, l_r1 = 0, shape[0]
+                if max(l_r0, r0) < min(l_r1, r1):
+                    shard_t = sf.get_tensor(src_key)
+                    if _copy_ple_shard_into_param(
+                        param, shard_t, global_row_start=r0, global_row_end=r1
+                    ):
+                        ple_shards_copied += 1
+                    del shard_t
+                ple_seen[ckpt_key] += 1
+        gc.collect()
+
+    for ckpt_key, expected_n in ple_expected.items():
+        if ple_seen.get(ckpt_key, 0) == expected_n:
+            loaded_keys.add(ckpt_key)
+
+    missing_params = persistent_keys - loaded_keys
+    if "lm_head.weight" in missing_params:
+        embed_candidates = [
+            "model.language_model.embed_tokens.weight",
+            "model.embed_tokens.weight",
+        ]
+        embed_key = next((k for k in embed_candidates if k in weight_map), None)
+        tie_word_emb = bool(
+            _config_attr(cfg, "tie_word_embeddings", False)
+            or _config_attr(_config_attr(cfg, "text_config"), "tie_word_embeddings", False)
+        )
+        if embed_key is not None and tie_word_emb:
+            with safe_open(
+                str(ckpt_root / weight_map[embed_key]), framework="pt", device="cpu"
+            ) as sf:
+                emb = sf.get_tensor(embed_key).to(device=device)
+            _slice_full_tensor_into_param(target_map["lm_head.weight"][1], emb)
+            del emb
+            loaded_keys.add("lm_head.weight")
+            missing_params.discard("lm_head.weight")
+
+    if missing_params:
+        raise RuntimeError(
+            f"Qwen4 streaming checkpoint load missed {len(missing_params)} persistent parameters/buffers "
+            f"(first 5: {sorted(missing_params)[:5]})"
+        )
+
+    recomputed = recompute_qwen4_non_persistent_buffers(model, cfg, device=device)
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    return {
+        "rank": rank,
+        "shards_read": len(shard_order),
+        "tensors_loaded": len(loaded_keys),
+        "fp8_dequantized": dequantized_count,
+        "mtp_keys_dropped": mtp_keys_dropped,
+        "ple_shards_total": ple_shards_total,
+        "ple_shards_copied": ple_shards_copied,
+        "recomputed_buffers": recomputed,
+        "elapsed_seconds": round(time.perf_counter() - t0, 2),
+    }
+
+
 def load_fp8_checkpoint_into_fsdp2(
     model: Any,
     checkpoint_dir: str | Path,
@@ -917,19 +1462,25 @@ def _matches_fp32_strict(full_name: str, patterns: Sequence[str]) -> bool:
 _ALWAYS_FP32_BUFFER_NAMES = frozenset({"inv_freq", "original_inv_freq"})
 
 
-def _cast_meta_model_dtypes(base: Any) -> list[str]:
+def _cast_meta_model_dtypes(
+    base: Any,
+    *,
+    extra_patterns: Sequence[str] = (),
+) -> list[str]:
     """Cast base weights to BF16 while keeping ``_keep_in_fp32_modules_strict`` & RoPE in FP32.
 
     Matches patterns against BOTH module names AND full ``<module>.<param/buffer>``
-    names so parameter/buffer-level entries in GLM-5.3's ``_keep_in_fp32_modules_strict``
-    (``e_score_correction_bias``, ``conv1d``, ``dt_bias``, ``A_log``, ``attn_hc.base``,
-    ``attn_hc.scale``, ``ffn_hc.base``, ``ffn_hc.scale``) stay in FP32, preserves
-    non-persistent RoPE ``inv_freq`` / ``original_inv_freq`` buffers in FP32, and
-    preserves tied parameter object identity.
+    names so parameter/buffer-level entries in GLM-5.3 / Qwen4 ``_keep_in_fp32_modules_strict``
+    (``e_score_correction_bias``, ``conv1d``, ``dt_bias``, ``A_log``, ``hyper_connection``,
+    ``gated_residual``, norms, etc.) stay in FP32, preserves non-persistent RoPE ``inv_freq`` /
+    ``original_inv_freq`` buffers in FP32, and preserves tied parameter object identity.
     """
     import torch
 
     patterns = _collect_fp32_strict_patterns(base)
+    for pat in extra_patterns:
+        if pat and pat not in patterns:
+            patterns.append(str(pat))
     fp32_kept: list[str] = []
     memo: dict[tuple[int, Any], Any] = {}
 
@@ -1016,16 +1567,25 @@ def _call_select_lora_targets(
     base: Any,
     *,
     lora_targets: str,
+    allow_vision_lora: bool = False,
+    vision_lora_scope: str = "merger",
+    vision_top_blocks: int = 6,
 ) -> list[str]:
     try:
         sig = inspect.signature(fn)
     except (TypeError, ValueError):
         return fn(base)
-    if "lora_targets" in sig.parameters or any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-    ):
-        return fn(base, lora_targets=lora_targets)
-    return fn(base)
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    kwargs: dict[str, Any] = {}
+    if "lora_targets" in sig.parameters or has_var_kw:
+        kwargs["lora_targets"] = lora_targets
+    if "allow_vision_lora" in sig.parameters or has_var_kw:
+        kwargs["allow_vision_lora"] = allow_vision_lora
+    if "vision_lora_scope" in sig.parameters or has_var_kw:
+        kwargs["vision_lora_scope"] = vision_lora_scope
+    if "vision_top_blocks" in sig.parameters or has_var_kw:
+        kwargs["vision_top_blocks"] = vision_top_blocks
+    return fn(base, **kwargs)
 
 
 def _infer_inkling2_lora_preset_from_init_cfg(init_cfg: Mapping[str, Any]) -> str | None:
@@ -1067,6 +1627,11 @@ def build_fsdp2_lora_model(
     seed: int = 42,
     install_kda_patch: bool = True,
     rank: int = 0,
+    trust_remote_code: bool | None = None,
+    allow_vision_lora: bool = False,
+    vision_lora_scope: str = "merger",
+    vision_top_blocks: int = 6,
+    ple_cpu_offload: bool = False,
 ) -> dict[str, Any]:
     """Build a meta-initialized, granularly FSDP2-sharded BF16/packed-quant+FP32-LoRA model and stream weights.
 
@@ -1076,6 +1641,9 @@ def build_fsdp2_lora_model(
       3. ``fully_shard(block, mesh=mesh, mp_policy=mp, reshard_after_forward=True)`` for vision blocks
       4. ``fully_shard(model, mesh=mesh, mp_policy=mp, reshard_after_forward=True)``
     with ``MixedPrecisionPolicy(param_dtype=None, reduce_dtype=torch.float32)``.
+    When ``ple_cpu_offload=True``, Qwen4's frozen ``ple_embedding.ngram_embedding`` table
+    is detached before ``fully_shard``/``to_empty(device)``, materialized on host CPU RAM,
+    and re-attached so GPU resident weights drop by ~40.96 GB.
     """
     import torch
     from peft import LoraConfig, get_peft_model
@@ -1084,8 +1652,18 @@ def build_fsdp2_lora_model(
 
     if gradient_checkpointing and float(lora_dropout) != 0.0:
         raise ValueError("gradient_checkpointing requires lora_dropout == 0.0")
+    if vision_lora_scope not in VISION_LORA_SCOPES:
+        raise ValueError(
+            f"Unsupported vision_lora_scope {vision_lora_scope!r}; "
+            f"expected one of {VISION_LORA_SCOPES}"
+        )
 
-    load_kwargs: dict[str, Any] = {"trust_remote_code": False}
+    eff_trust_remote_code = resolve_trust_remote_code(
+        trust_remote_code,
+        family=model_family if model_family != "auto" else None,
+        weights_dir=model_path,
+    )
+    load_kwargs: dict[str, Any] = {"trust_remote_code": eff_trust_remote_code}
     if Path(str(model_path)).is_dir():
         load_kwargs["local_files_only"] = True
     if revision is not None:
@@ -1138,7 +1716,8 @@ def build_fsdp2_lora_model(
             raise ValueError(
                 f"--init-adapter adapter_config.json must be a JSON object: {init_cfg_path}"
             )
-        _validate_source_adapter_config_no_vision(init_cfg)
+        if not allow_vision_lora:
+            _validate_source_adapter_config_no_vision(init_cfg)
         if "r" in init_cfg:
             resolved_rank = int(init_cfg["r"])
         if "lora_alpha" in init_cfg:
@@ -1158,13 +1737,16 @@ def build_fsdp2_lora_model(
 
             base = Inkling2ForConditionalGeneration(config)
         else:
-            base = AutoModelForImageTextToText.from_config(config, attn_implementation=eff_attn)
+            from_cfg_kwargs: dict[str, Any] = {"attn_implementation": eff_attn}
+            if eff_trust_remote_code:
+                from_cfg_kwargs["trust_remote_code"] = True
+            base = AutoModelForImageTextToText.from_config(config, **from_cfg_kwargs)
         base.config.use_cache = False
         inner_vt = getattr(getattr(base, "model", None), "vision_tower", None)
         if inner_vt is not None and hasattr(inner_vt, "config"):
             inner_vt.config._attn_implementation = eff_vision_attn
 
-        _cast_meta_model_dtypes(base)
+        _cast_meta_model_dtypes(base, extra_patterns=spec.extra_fp32_strict_patterns)
 
         # Install packed quantized experts AFTER _cast_meta_model_dtypes so uint8 / float8_e4m3fn
         # / FP32 amax & outer_scale_denominator are never cast to BF16!
@@ -1174,7 +1756,12 @@ def build_fsdp2_lora_model(
             )
 
         target_modules = _call_select_lora_targets(
-            spec.select_lora_targets, base, lora_targets=resolved_lora_targets
+            spec.select_lora_targets,
+            base,
+            lora_targets=resolved_lora_targets,
+            allow_vision_lora=allow_vision_lora,
+            vision_lora_scope=vision_lora_scope,
+            vision_top_blocks=vision_top_blocks,
         )
         lora_cfg = LoraConfig(
             r=resolved_rank,
@@ -1189,7 +1776,7 @@ def build_fsdp2_lora_model(
         # Keep base weights frozen (BF16/FP32-strict/packed-quant) and LoRA master weights in FP32.
         for name, param in model.named_parameters():
             if ".lora_" in name:
-                if "vision" in name.lower() or "visual" in name.lower():
+                if not allow_vision_lora and ("vision" in name.lower() or "visual" in name.lower()):
                     raise RuntimeError(f"Vision parameter leaked into LoRA: {name!r}")
                 param.data = param.data.to(dtype=torch.float32)
                 param.requires_grad_(True)
@@ -1209,6 +1796,9 @@ def build_fsdp2_lora_model(
     # Granular FSDP2 wrapping: layer.mlp BEFORE layer on every decoder layer!
     mp_policy = MixedPrecisionPolicy(param_dtype=None, reduce_dtype=torch.float32)
     inner_base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    detached_ple: list[tuple[str, Any, Any]] = []
+    if ple_cpu_offload:
+        detached_ple = _detach_ple_ngram_embeddings(inner_base)
     decoder_layers, vision_blocks = _locate_decoder_layers_and_vision_blocks(inner_base)
     for layer in decoder_layers:
         if hasattr(layer, "mlp") and layer.mlp is not None:
@@ -1218,20 +1808,41 @@ def build_fsdp2_lora_model(
         fully_shard(block, mesh=mesh, mp_policy=mp_policy, reshard_after_forward=True)
     fully_shard(model, mesh=mesh, mp_policy=mp_policy, reshard_after_forward=True)
 
-    # Materialize sharded local tensors on GPU, stream FP8->BF16 weights, then initialize LoRA.
+    # Materialize sharded local tensors on GPU, re-attach CPU-offloaded PLE tables, stream weights.
     model.to_empty(device=device)
+    ple_offload_stats: dict[str, Any] = {
+        "ple_cpu_offload": False,
+        "ple_offloaded_modules": [],
+        "ple_cpu_bytes": 0,
+        "ple_cpu_pinned": False,
+    }
+    if detached_ple:
+        ple_offload_stats = _materialize_and_reattach_ple_embeddings(detached_ple, pin_memory=True)
+
     load_stats = spec.load_weights_into_fsdp2(
         model, model_path, device=device, config=config, rank=rank
     )
+    if ple_offload_stats["ple_cpu_offload"]:
+        load_stats = {**load_stats, **ple_offload_stats}
     if init_adapter is not None:
-        load_adapter_into_fsdp2(model, init_adapter, device=device, adapter_name="default")
+        load_adapter_into_fsdp2(
+            model,
+            init_adapter,
+            device=device,
+            adapter_name="default",
+            allow_vision_lora=allow_vision_lora,
+        )
     else:
         _init_fsdp2_fresh_lora(model, seed=seed)
 
     trainable = {name: p for name, p in model.named_parameters() if p.requires_grad}
     if not trainable:
         raise RuntimeError("FSDP2 LoRA build produced zero trainable parameters")
-    if any("vision" in n.lower() or "visual" in n.lower() or ".lora_" not in n for n in trainable):
+    if any(".lora_" not in n for n in trainable):
+        raise RuntimeError("Trainable parameter invariant violated: only LoRA parameters permitted")
+    if not allow_vision_lora and any(
+        "vision" in n.lower() or "visual" in n.lower() for n in trainable
+    ):
         raise RuntimeError("Trainable parameter invariant violated: only language LoRA permitted")
 
     return {
@@ -1247,6 +1858,10 @@ def build_fsdp2_lora_model(
         "attn_implementation": eff_attn,
         "vision_attn_implementation": eff_vision_attn,
         "kda_patched": kda_patched,
+        "trust_remote_code": eff_trust_remote_code,
+        "allow_vision_lora": bool(allow_vision_lora),
+        "vision_lora_scope": vision_lora_scope if allow_vision_lora else None,
+        "ple_cpu_offload": bool(ple_offload_stats["ple_cpu_offload"]),
         "load_stats": load_stats,
     }
 
@@ -1294,6 +1909,7 @@ class RefAdapterSwapper:
         ref_adapter_dir: str | Path | None = None,
         adapter_name: str = "default",
         pin_memory: bool = True,
+        allow_vision_lora: bool = False,
     ) -> None:
         if (ref_state_dict is None) == (ref_adapter_dir is None):
             raise ValueError("Provide exactly one of ref_state_dict or ref_adapter_dir")
@@ -1311,12 +1927,15 @@ class RefAdapterSwapper:
             loaded_state = ref_state_dict
 
         for key in loaded_state:
-            if not isinstance(key, str) or "vision" in key.lower() or "visual" in key.lower():
+            if not isinstance(key, str) or (
+                not allow_vision_lora and ("vision" in key.lower() or "visual" in key.lower())
+            ):
                 raise ValueError(
                     f"Vision/visual or invalid key is not permitted in RefAdapterSwapper: {key!r}"
                 )
 
         self.adapter_name = adapter_name
+        self.allow_vision_lora = bool(allow_vision_lora)
         self._params: list[tuple[str, Any]] = []
         self._ref_shards: dict[str, Any] = {}
         self._backup_shards: dict[str, Any] = {}
@@ -1333,7 +1952,7 @@ class RefAdapterSwapper:
         matched_ref_keys: set[str] = set()
         total_bytes = 0
         for name, param in trainable_lora:
-            if "vision" in name.lower() or "visual" in name.lower():
+            if not allow_vision_lora and ("vision" in name.lower() or "visual" in name.lower()):
                 raise ValueError(
                     f"Vision parameter is not permitted in RefAdapterSwapper: {name!r}"
                 )
@@ -1471,6 +2090,7 @@ def gather_peft_lora_state_dict(
     *,
     adapter_name: str = "default",
     rank: int = 0,
+    allow_vision_lora: bool = False,
 ) -> dict[str, Any]:
     """Collectively gather trainable LoRA DTensors in deterministic order (returns full dict on rank 0)."""
     lora_params = sorted(
@@ -1486,7 +2106,7 @@ def gather_peft_lora_state_dict(
 
     gathered: dict[str, Any] = {}
     for name, param in lora_params:
-        if "vision" in name.lower() or "visual" in name.lower():
+        if not allow_vision_lora and ("vision" in name.lower() or "visual" in name.lower()):
             raise CheckpointError(f"Refusing to gather vision LoRA parameter: {name!r}")
         st_key = _peft_param_to_safetensors_key(name, adapter_name=adapter_name)
         full = param.full_tensor() if hasattr(param, "full_tensor") else param
@@ -1551,19 +2171,26 @@ def gather_and_save_peft_adapter(
     adapter_name: str = "default",
     rank: int = 0,
     overwrite: bool = True,
+    allow_vision_lora: bool = False,
 ) -> Path:
     """Gather FSDP2 LoRA weights onto rank 0 and atomically save a HF PEFT adapter directory."""
     dest = Path(dest_dir).absolute()
-    state_dict = gather_peft_lora_state_dict(model, adapter_name=adapter_name, rank=rank)
+    state_dict = gather_peft_lora_state_dict(
+        model,
+        adapter_name=adapter_name,
+        rank=rank,
+        allow_vision_lora=allow_vision_lora,
+    )
 
     def _write_on_rank0() -> None:
         from safetensors.torch import save_file
 
         if not state_dict:
             raise CheckpointError(f"Gathered PEFT state dict is empty for adapter {adapter_name!r}")
-        for key in state_dict:
-            if "vision" in key.lower() or "visual" in key.lower():
-                raise CheckpointError(f"Vision key forbidden in saved PEFT adapter: {key!r}")
+        if not allow_vision_lora:
+            for key in state_dict:
+                if "vision" in key.lower() or "visual" in key.lower():
+                    raise CheckpointError(f"Vision key forbidden in saved PEFT adapter: {key!r}")
         if not hasattr(model, "peft_config") or adapter_name not in model.peft_config:
             raise CheckpointError(f"Model missing peft_config[{adapter_name!r}]")
         cfg = _normalize_config(model.peft_config[adapter_name].to_dict())
@@ -1601,6 +2228,7 @@ def load_adapter_into_fsdp2(
     *,
     device: Any | None = None,
     adapter_name: str = "default",
+    allow_vision_lora: bool = False,
 ) -> dict[str, Any]:
     """Load a saved HF PEFT adapter directly into live FSDP2 LoRA DTensors."""
     from safetensors.torch import load_file
@@ -1612,9 +2240,10 @@ def load_adapter_into_fsdp2(
     loaded = load_file(str(weights_path), device="cpu")
     if not loaded:
         raise CheckpointError(f"Adapter safetensors is empty: {weights_path}")
-    for key in loaded:
-        if "vision" in key.lower() or "visual" in key.lower():
-            raise CheckpointError(f"Refusing vision LoRA key in {weights_path}: {key!r}")
+    if not allow_vision_lora:
+        for key in loaded:
+            if "vision" in key.lower() or "visual" in key.lower():
+                raise CheckpointError(f"Refusing vision LoRA key in {weights_path}: {key!r}")
 
     all_lora = [(name, param) for name, param in model.named_parameters() if ".lora_" in name]
     named_lora = [(name, param) for name, param in all_lora if f".{adapter_name}." in name]
@@ -1912,6 +2541,7 @@ def save_fsdp_grpo_checkpoint(
     vllm_exporter: Callable[[Path, Path], dict[str, Any]] | None = None,
     tensor_saver: Callable[[Any, Path], None] | None = None,
     rng_capture: Callable[[], tuple[dict[str, Any], Any]] | None = None,
+    allow_vision_lora: bool = False,
 ) -> tuple[Path, dict[str, Any]]:
     """Atomically save a rank-0 gathered FSDP2 GRPO step-boundary checkpoint with SHA-256 manifest.
 
@@ -1939,7 +2569,9 @@ def save_fsdp_grpo_checkpoint(
     )
     gathered_adapter: dict[str, Any] | None = None
     if adapter_saver is None:
-        gathered_adapter = gather_peft_lora_state_dict(model, adapter_name="default", rank=rank)
+        gathered_adapter = gather_peft_lora_state_dict(
+            model, adapter_name="default", rank=rank, allow_vision_lora=allow_vision_lora
+        )
 
     meta: dict[str, Any] = {}
 
@@ -1962,8 +2594,16 @@ def save_fsdp_grpo_checkpoint(
         def _default_vllm_export(hf_dir: Path, vllm_dir: Path) -> dict[str, Any]:
             fam_name = str(identity_dict.get("model_family") or "glm5_next")
             spec = NODE_LOADER_SPECS.get(fam_name, GLM5_NEXT_NODE_LOADER)
-            info = spec.export_vllm_adapter(hf_dir, vllm_dir, overwrite=True)
-            spec.verify_vllm_adapter(vllm_dir, expected_hf_dir=hf_dir)
+            exp_sig = inspect.signature(spec.export_vllm_adapter)
+            exp_kw: dict[str, Any] = {"overwrite": True}
+            if "allow_vision_lora" in exp_sig.parameters:
+                exp_kw["allow_vision_lora"] = allow_vision_lora
+            info = spec.export_vllm_adapter(hf_dir, vllm_dir, **exp_kw)
+            ver_sig = inspect.signature(spec.verify_vllm_adapter)
+            ver_kw: dict[str, Any] = {"expected_hf_dir": hf_dir}
+            if "allow_vision_lora" in ver_sig.parameters:
+                ver_kw["allow_vision_lora"] = allow_vision_lora
+            spec.verify_vllm_adapter(vllm_dir, **ver_kw)
             return info
 
         export_fn = vllm_exporter or _default_vllm_export
@@ -2084,6 +2724,7 @@ def load_fsdp_grpo_checkpoint(
     rng_restore: Callable[[Mapping[str, Any], Any], None] | None = None,
     vllm_verifier: Callable[..., dict[str, Any]] | None = None,
     verify_vllm_remap: bool = True,
+    allow_vision_lora: bool | None = None,
 ) -> dict[str, Any]:
     """Verify SHA-256 manifest and restore FSDP2 LoRA, sharded optimizer, scheduler, RNG, and state."""
     root = Path(path)
@@ -2100,6 +2741,11 @@ def load_fsdp_grpo_checkpoint(
         raise CheckpointError(
             "Checkpoint identity does not match requested training objective/ablation config"
         )
+    eff_allow_vision = (
+        bool(identity.get("allow_vision_lora", False))
+        if allow_vision_lora is None
+        else bool(allow_vision_lora)
+    )
 
     if verify_vllm_remap:
         if vllm_verifier is not None:
@@ -2107,7 +2753,11 @@ def load_fsdp_grpo_checkpoint(
         else:
             fam_name = str(identity.get("model_family") or "glm5_next")
             verifier = NODE_LOADER_SPECS.get(fam_name, GLM5_NEXT_NODE_LOADER).verify_vllm_adapter
-        verifier(root / "adapter_vllm", expected_hf_dir=root / "adapter")
+        ver_sig = inspect.signature(verifier)
+        ver_kw: dict[str, Any] = {"expected_hf_dir": root / "adapter"}
+        if "allow_vision_lora" in ver_sig.parameters:
+            ver_kw["allow_vision_lora"] = eff_allow_vision
+        verifier(root / "adapter_vllm", **ver_kw)
 
     def _default_load_tensor(raw: bytes) -> Any:
         import torch
@@ -2223,7 +2873,13 @@ def load_fsdp_grpo_checkpoint(
         if adapter_loader is not None:
             adapter_loader(model, root / "adapter")
         else:
-            load_adapter_into_fsdp2(model, root / "adapter", device=device, adapter_name="default")
+            load_adapter_into_fsdp2(
+                model,
+                root / "adapter",
+                device=device,
+                adapter_name="default",
+                allow_vision_lora=eff_allow_vision,
+            )
 
         optimizer.load_state_dict(copy.deepcopy(prepared_opt_state))
         scheduler.load_state_dict(copy.deepcopy(sched_state))
@@ -2282,6 +2938,7 @@ def save_fsdp_sft_checkpoint(
     adapter_saver: Callable[[Any, Path], None] | None = None,
     tensor_saver: Callable[[Any, Path], None] | None = None,
     rng_capture: Callable[[], tuple[dict[str, Any], Any]] | None = None,
+    allow_vision_lora: bool = False,
 ) -> tuple[Path, dict[str, Any]]:
     """Atomically save a rank-0 gathered FSDP2 SFT step-boundary checkpoint."""
     root_path = Path(root).absolute()
@@ -2304,7 +2961,9 @@ def save_fsdp_sft_checkpoint(
     )
     gathered_adapter: dict[str, Any] | None = None
     if adapter_saver is None:
-        gathered_adapter = gather_peft_lora_state_dict(model, adapter_name="default", rank=rank)
+        gathered_adapter = gather_peft_lora_state_dict(
+            model, adapter_name="default", rank=rank, allow_vision_lora=allow_vision_lora
+        )
 
     meta: dict[str, Any] = {}
 
@@ -2395,9 +3054,15 @@ def load_fsdp_sft_checkpoint(
     adapter_loader: Callable[[Any, Path], None] | None = None,
     tensor_loader: Callable[[bytes], Any] | None = None,
     rng_restore: Callable[[Mapping[str, Any], Any], None] | None = None,
+    allow_vision_lora: bool | None = None,
 ) -> dict[str, Any]:
     """Verify SHA-256 manifest + identity and restore FSDP2 SFT model, optimizer, scheduler, RNG."""
     inspected, contents = _verify_sft_checkpoint_snapshot(path, expected_identity=expected_identity)
+    eff_allow_vision = (
+        bool(expected_identity.get("allow_vision_lora", False))
+        if allow_vision_lora is None
+        else bool(allow_vision_lora)
+    )
     required = {
         "adapter/adapter_config.json",
         "adapter/adapter_model.safetensors",
@@ -2528,7 +3193,13 @@ def load_fsdp_sft_checkpoint(
         if adapter_loader is not None:
             adapter_loader(model, root / "adapter")
         else:
-            load_adapter_into_fsdp2(model, root / "adapter", device=device, adapter_name="default")
+            load_adapter_into_fsdp2(
+                model,
+                root / "adapter",
+                device=device,
+                adapter_name="default",
+                allow_vision_lora=eff_allow_vision,
+            )
 
         optimizer.load_state_dict(copy.deepcopy(prepared_opt_state))
         scheduler.load_state_dict(copy.deepcopy(sched_state))
@@ -2584,9 +3255,23 @@ INKLING2_NODE_LOADER = NodeModelLoaderSpec(
     use_chunked_lm_head=True,
 )
 
+QWEN4_MOE_NODE_LOADER = NodeModelLoaderSpec(
+    family_name="qwen4_moe",
+    default_attn_implementation="sdpa",
+    default_vision_attn_implementation="sdpa",
+    select_lora_targets=select_qwen4_lora_targets,
+    pre_build_patch=None,
+    load_weights_into_fsdp2=load_qwen4_checkpoint_into_fsdp2,
+    export_vllm_adapter=export_qwen4_vllm_adapter,
+    verify_vllm_adapter=verify_qwen4_vllm_adapter,
+    recompute_non_persistent_buffers=recompute_qwen4_non_persistent_buffers,
+    extra_fp32_strict_patterns=QWEN4_FP32_STRICT_PATTERNS,
+)
+
 NODE_LOADER_SPECS: dict[str, NodeModelLoaderSpec] = {
     "glm5_next": GLM5_NEXT_NODE_LOADER,
     "inkling2": INKLING2_NODE_LOADER,
+    "qwen4_moe": QWEN4_MOE_NODE_LOADER,
 }
 
 

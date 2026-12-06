@@ -40,6 +40,8 @@ from nlop.data import (
     _DEFAULT_OWNED_OUTPUT_NAMES,
     PackedSequenceStream,
     build_loss_labels,
+    build_mm_token_type_ids,
+    extract_row_image_paths,
     extract_row_system_prompt,
     extract_row_tool_declarations,
     load_rows,
@@ -51,6 +53,7 @@ from nlop.inkling import (
     INKLING_END_SAMPLING_TOKEN,
     INKLING_MODEL_MARKER,
     INKLING_TEXT_MARKER,
+    VISION_LORA_SCOPES,
     build_inkling_multiturn_hf_prompt,
     history_clean_text,
 )
@@ -64,9 +67,13 @@ from nlop.model_families import (
     ModelFamilyAdapter,
     build_image_processor_kwargs,
     detect_model_family,
+    encode_qwen4_sft_tokens_and_labels,
+    is_native_qwen4_processor,
+    normalize_qwen4_reasoning_effort,
     render_family_sft_pair,
     resolve_inkling_effort,
     resolve_model_family,
+    resolve_trust_remote_code,
 )
 from nlop.node_lora.fsdp_loader import (
     _param_local_view,
@@ -216,6 +223,33 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--image-resolution", choices=IMAGE_RESOLUTION_MODES, default="native")
     parser.add_argument("--attn-implementation", choices=ATTN_IMPLEMENTATIONS, default="auto")
     parser.add_argument("--lora-targets", choices=NODE_LORA_TARGET_PRESETS, default="auto")
+    parser.add_argument(
+        "--trust-remote-code",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Allow Hugging Face trust_remote_code (default: auto, True for qwen4_moe and False otherwise).",
+    )
+    parser.add_argument(
+        "--allow-vision-lora",
+        action="store_true",
+        default=False,
+        help="Opt-in LoRA adapters on vision projector/merger (or top blocks via --vision-lora-scope).",
+    )
+    parser.add_argument(
+        "--vision-lora-scope",
+        choices=VISION_LORA_SCOPES,
+        default="merger",
+        help="Vision LoRA scope when --allow-vision-lora is set ('merger' or 'merger+top_blocks').",
+    )
+    parser.add_argument(
+        "--ple-cpu-offload",
+        action="store_true",
+        default=False,
+        help=(
+            "Keep Qwen4 frozen Per-Layer Embedding (PLE) N-gram table pinned in host CPU RAM "
+            "instead of GPU VRAM (cuts Qwen4-35B-A3B BF16 weights from ~112 GB to ~71 GB)."
+        ),
+    )
     parser.add_argument("--completion-only-logits", choices=("auto", "on", "off"), default="on")
     parser.add_argument(
         "--lm-head-chunk-size",
@@ -255,7 +289,7 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     for name, low, high in (
         ("steps", 1, 100_000),
         ("batch_size", 1, 256),
-        ("max_length", 128, 65536),
+        ("max_length", 128, 131072),
         ("max_new_tokens", 1, 32768),
         ("lora_rank", 1, 128),
         ("lm_head_chunk_size", 1, 16384),
@@ -292,14 +326,35 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
             args.reasoning_effort = normalize_glm5_reasoning_effort(args.reasoning_effort)
         except ValueError as exc:
             parser.error(str(exc))
+    elif args.model_family == "qwen4_moe":
+        try:
+            args.reasoning_effort = normalize_qwen4_reasoning_effort(
+                args.reasoning_effort, enable_thinking=args.enable_thinking
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
     elif args.model_family == "auto":
         detected = detect_model_family(weights_dir=args.model)
         if detected is not None:
             try:
                 if detected.name == "glm5_next":
                     args.reasoning_effort = normalize_glm5_reasoning_effort(args.reasoning_effort)
+                elif detected.name == "qwen4_moe":
+                    args.reasoning_effort = normalize_qwen4_reasoning_effort(
+                        args.reasoning_effort, enable_thinking=args.enable_thinking
+                    )
                 else:
                     normalize_inkling_effort(args.reasoning_effort)
+            except ValueError as exc:
+                parser.error(str(exc))
+        elif (
+            "qwen4" in str(args.model).lower()
+            or str(args.reasoning_effort).strip().lower() == "off"
+        ):
+            try:
+                args.reasoning_effort = normalize_qwen4_reasoning_effort(
+                    args.reasoning_effort, enable_thinking=args.enable_thinking
+                )
             except ValueError as exc:
                 parser.error(str(exc))
         elif "inkling" in str(args.model).lower():
@@ -474,13 +529,18 @@ def encode_node_sft_example(
     """Encode one SFT/RFT/CPT example with optional images and strict ``-100`` masking."""
     import torch
 
-    row_has_image = bool(vision and row.get("image_path") is not None)
+    row_image_paths = extract_row_image_paths(row) if vision else []
+    row_has_image = bool(row_image_paths)
     history = row.get("resolved_history")
     if history is None:
         history = row.get("history") or []
     system_prompt = extract_row_system_prompt(row, row_id=str(row.get("id", "")))
     tool_declarations = extract_row_tool_declarations(row, row_id=str(row.get("id", "")))
     extra_image_paths: list[str] = []
+    prompt_messages: list[dict[str, Any]] = []
+    use_native_qwen4_tokens = bool(
+        family.name == "qwen4_moe" and is_native_qwen4_processor(processor)
+    )
 
     if family.is_inkling and (
         history or system_prompt is not None or tool_declarations is not None
@@ -510,11 +570,10 @@ def encode_node_sft_example(
             )
     else:
         first_content: Any = (
-            [{"type": "image"}, {"type": "text", "text": row["prompt"]}]
+            [*({"type": "image"} for _ in row_image_paths), {"type": "text", "text": row["prompt"]}]
             if row_has_image
             else row["prompt"]
         )
-        prompt_messages: list[dict[str, Any]] = []
         if system_prompt is not None:
             prompt_messages.append({"role": "system", "content": system_prompt})
         prompt_messages.append({"role": "user", "content": first_content})
@@ -606,7 +665,7 @@ def encode_node_sft_example(
 
     image_paths: list[Any] = []
     if row_has_image:
-        image_paths.append(row["image_path"])
+        image_paths.extend(row_image_paths)
     if vision and extra_image_paths:
         image_paths.extend(extra_image_paths)
     has_any_image = bool(image_paths)
@@ -618,6 +677,61 @@ def encode_node_sft_example(
         for img_path in image_paths:
             with Image.open(img_path) as source:
                 images.append(source.convert("RGB"))
+
+    if use_native_qwen4_tokens:
+        q4_encoded = encode_qwen4_sft_tokens_and_labels(
+            processor,
+            prompt_messages,
+            str(row["target"]),
+            reasoning_effort=reasoning_effort,
+            enable_thinking=enable_thinking,
+            raw_completion=raw_completion,
+            preserve_thinking=False if history else None,
+            tools=tool_declarations,
+            images=images if has_any_image else None,
+            loss_mode=loss_mode,
+        )
+        length = int(q4_encoded["total_token_count"])
+        if length > max_length:
+            raise ValueError(
+                f"{row['id']}: {length} tokens exceeds --max-length={max_length}; no truncation applied"
+            )
+        supervised = int(q4_encoded["supervised_tokens"])
+        if supervised <= 0:
+            raise ValueError(f"{row['id']}: zero supervised completion tokens")
+        full = {
+            k: v
+            for k, v in q4_encoded.items()
+            if k
+            not in (
+                "prompt_token_count",
+                "total_token_count",
+                "supervised_tokens",
+                "position_ids",
+                "rope_deltas",
+            )
+        }
+        prompt_len = int(q4_encoded["prompt_token_count"])
+        prompt = {
+            "input_ids": full["input_ids"][:, :prompt_len],
+            "attention_mask": full["attention_mask"][:, :prompt_len],
+        }
+        for vkey in ("pixel_values", "image_grid_thw", "mm_token_type_ids"):
+            if vkey in full:
+                prompt[vkey] = (
+                    full[vkey][:, :prompt_len] if vkey == "mm_token_type_ids" else full[vkey]
+                )
+        return {
+            "id": row["id"],
+            "full": full,
+            "prompt": prompt,
+            "tokens": length,
+            "prompt_tokens": prompt_len,
+            "supervised_tokens": supervised,
+            "has_image": has_any_image,
+            "rendered_prompt_sha256": hashlib.sha256(prompt_text.encode("utf-8")).hexdigest(),
+            "target_sha256": hashlib.sha256(str(row["target"]).encode("utf-8")).hexdigest(),
+        }
 
     def _tokenize(text: str) -> dict[str, Any]:
         kwargs: dict[str, Any] = {
@@ -634,17 +748,27 @@ def encode_node_sft_example(
 
     prompt = _tokenize(prompt_text)
     full = _tokenize(full_text)
-    length = int(full["input_ids"].shape[1])
-    if length > max_length:
-        raise ValueError(
-            f"{row['id']}: {length} tokens exceeds --max-length={max_length}; no truncation applied"
-        )
-
     labels = build_loss_labels(
         prompt["input_ids"][0].tolist(),
         full["input_ids"][0].tolist(),
         loss_mode=loss_mode,
     )
+
+    for b_dict in (prompt, full):
+        b_dict.pop("position_ids", None)
+        b_dict.pop("rope_deltas", None)
+        if has_any_image and b_dict.get("mm_token_type_ids") is None and "input_ids" in b_dict:
+            b_dict["mm_token_type_ids"] = build_mm_token_type_ids(
+                b_dict["input_ids"],
+                image_token_id=family.image_pad_token_id,
+                video_token_id=family.video_pad_token_id,
+            )
+
+    length = int(full["input_ids"].shape[1])
+    if length > max_length:
+        raise ValueError(
+            f"{row['id']}: {length} tokens exceeds --max-length={max_length}; no truncation applied"
+        )
     if has_any_image:
         if any(
             "pixel_values" not in batch or not batch["pixel_values"].numel()
@@ -831,6 +955,7 @@ def verify_fsdp2_adapter_reload_parity(
     completion_only_logits: bool = True,
     rtol: float = 1e-5,
     atol: float = 1e-5,
+    allow_vision_lora: bool = False,
 ) -> dict[str, Any]:
     """In-place FSDP2 save/zero/reload logit parity check (all ranks in lockstep).
 
@@ -860,7 +985,13 @@ def verify_fsdp2_adapter_reload_parity(
             if ".lora_" in name and param.requires_grad:
                 _param_local_view(param).zero_()
 
-    load_adapter_into_fsdp2(model, adapter_dir, device=device, adapter_name="default")
+    load_adapter_into_fsdp2(
+        model,
+        adapter_dir,
+        device=device,
+        adapter_name="default",
+        allow_vision_lora=allow_vision_lora,
+    )
     if dist.is_available() and dist.is_initialized():
         dist.barrier()
 
@@ -1000,7 +1131,12 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
         torch.manual_seed(args.seed)
         torch.cuda.manual_seed_all(args.seed)
 
-        load_kwargs: dict[str, Any] = {"trust_remote_code": False}
+        trust_remote_code = resolve_trust_remote_code(
+            getattr(args, "trust_remote_code", None),
+            family=args.model_family if args.model_family != "auto" else None,
+            weights_dir=args.model if Path(str(args.model)).is_dir() else None,
+        )
+        load_kwargs: dict[str, Any] = {"trust_remote_code": trust_remote_code}
         if Path(str(args.model)).is_dir():
             load_kwargs["local_files_only"] = True
         if args.revision is not None:
@@ -1011,6 +1147,10 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
         family = resolve_model_family(args.model_family, config=config)
         if family.name == "glm5_next":
             args.reasoning_effort = normalize_glm5_reasoning_effort(args.reasoning_effort)
+        elif family.name == "qwen4_moe":
+            args.reasoning_effort = normalize_qwen4_reasoning_effort(
+                args.reasoning_effort, enable_thinking=args.enable_thinking
+            )
         elif family.is_inkling:
             normalize_inkling_effort(args.reasoning_effort)
 
@@ -1078,6 +1218,10 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             encoded.pop("prompt", None)
             eval_data.append(encoded)
 
+        allow_vision_lora = bool(getattr(args, "allow_vision_lora", False))
+        vision_lora_scope = str(getattr(args, "vision_lora_scope", "merger"))
+        ple_cpu_offload = bool(getattr(args, "ple_cpu_offload", False))
+
         t_load0 = time.perf_counter()
         built = build_fsdp2_lora_model(
             args.model,
@@ -1094,6 +1238,10 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             revision=args.revision,
             seed=args.seed,
             rank=rank,
+            trust_remote_code=trust_remote_code,
+            allow_vision_lora=allow_vision_lora,
+            vision_lora_scope=vision_lora_scope,
+            ple_cpu_offload=ple_cpu_offload,
         )
         load_s = time.perf_counter() - t_load0
 
@@ -1128,6 +1276,9 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             "seed": int(args.seed),
             "world_size": int(world_size),
         }
+        if allow_vision_lora:
+            run_identity["allow_vision_lora"] = True
+            run_identity["vision_lora_scope"] = vision_lora_scope
 
         run_config: dict[str, Any] = {
             "workflow": "node_sft_rft",
@@ -1165,6 +1316,10 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             "attn_implementation": built["attn_implementation"],
             "vision_attn_implementation": built.get("vision_attn_implementation"),
             "lora_targets_preset": built.get("lora_targets_preset", args.lora_targets),
+            "trust_remote_code": trust_remote_code,
+            "allow_vision_lora": allow_vision_lora,
+            "vision_lora_scope": vision_lora_scope,
+            "ple_cpu_offload": ple_cpu_offload,
             "kda_patched": built["kda_patched"],
             "completion_only_logits": use_completion_only_logits,
             "chunked_lm_head": use_chunked_lm_head,
@@ -1273,6 +1428,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 scheduler=scheduler,
                 expected_identity=run_identity,
                 device=device,
+                allow_vision_lora=allow_vision_lora,
             )
             resumed_state = resumed["state"]
             start_step = int(resumed_state["global_step"])
@@ -1496,6 +1652,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                     state=ckpt_state,
                     identity=run_identity,
                     rank=rank,
+                    allow_vision_lora=allow_vision_lora,
                 )
                 if rank == 0:
                     atomic_write_json(output_dir / "checkpoint-latest.json", ckpt_meta)
@@ -1552,6 +1709,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             adapter_name="default",
             rank=rank,
             overwrite=True,
+            allow_vision_lora=allow_vision_lora,
         )
 
         reload_report = verify_fsdp2_adapter_reload_parity(
@@ -1560,6 +1718,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             eval_data[0],
             device=device,
             completion_only_logits=use_completion_only_logits,
+            allow_vision_lora=allow_vision_lora,
         )
 
         vllm_export_metrics: dict[str, Any] = {}
@@ -1567,8 +1726,21 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
 
             def _export_vllm_on_rank0() -> dict[str, Any]:
                 vllm_dir = output_dir / "adapter-vllm"
-                vllm_export = loader_spec.export_vllm_adapter(adapter_dir, vllm_dir, overwrite=True)
-                loader_spec.verify_vllm_adapter(vllm_dir, expected_hf_dir=adapter_dir)
+                if allow_vision_lora:
+                    vllm_export = loader_spec.export_vllm_adapter(
+                        adapter_dir,
+                        vllm_dir,
+                        overwrite=True,
+                        allow_vision_lora=True,
+                    )
+                    loader_spec.verify_vllm_adapter(
+                        vllm_dir, expected_hf_dir=adapter_dir, allow_vision_lora=True
+                    )
+                else:
+                    vllm_export = loader_spec.export_vllm_adapter(
+                        adapter_dir, vllm_dir, overwrite=True
+                    )
+                    loader_spec.verify_vllm_adapter(vllm_dir, expected_hf_dir=adapter_dir)
                 return {
                     "vllm_adapter_format": vllm_export.get("format"),
                     "vllm_adapter_manifest_sha256": vllm_export["manifest_sha256"],

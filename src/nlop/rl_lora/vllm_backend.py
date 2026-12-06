@@ -24,7 +24,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -106,10 +106,18 @@ from nlop.model_families import (
     INKLING2_SMALL_LAYOUT as INKLING2_SMALL_LAYOUT,
 )
 from nlop.model_families import (
+    QWEN4_MOE_35B_LAYOUT as QWEN4_MOE_35B_LAYOUT,
+)
+from nlop.model_families import (
     QWEN35_MOE_35B_LAYOUT as QWEN35_MOE_35B_LAYOUT,
 )
 from nlop.model_families import (
     InklingLoopLayout as InklingLoopLayout,
+)
+from nlop.model_families import (
+    ModelFamilyAdapter,
+    get_model_family,
+    resolve_trust_remote_code,
 )
 from nlop.model_families import (
     MoERoutingLayout as MoERoutingLayout,
@@ -1208,9 +1216,14 @@ class VLLMServerConfig:
     timeout_seconds: float = 600.0
     use_chat_completions: bool = True
     allow_non_loopback: bool = False
-    layout: MoERoutingLayout = field(default_factory=MoERoutingLayout)
+    model_family: str = "inkling2_loop"
+    layout: MoERoutingLayout | None = None
 
     def __post_init__(self) -> None:
+        family = get_model_family(self.model_family)
+        object.__setattr__(self, "model_family", family.name)
+        if self.layout is None:
+            object.__setattr__(self, "layout", family.default_moe_layout or INKLING2_MINI_LAYOUT)
         parsed = urllib.parse.urlparse(self.base_url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise ValueError(f"Invalid vLLM base_url: {self.base_url!r}")
@@ -1226,6 +1239,10 @@ class VLLMServerConfig:
     @property
     def normalized_base_url(self) -> str:
         return self.base_url.rstrip("/")
+
+    @property
+    def family_adapter(self) -> ModelFamilyAdapter:
+        return get_model_family(self.model_family)
 
 
 @dataclass
@@ -1518,8 +1535,12 @@ class VLLMHttpRolloutBackend:
         step: int = 0,
         adapter_name: str | None = None,
         image_bytes: bytes | None = None,
+        images_bytes: Sequence[bytes] | None = None,
         image_mime: str = "image/png",
         reasoning_effort: str | float | int | None = "0.2",
+        enable_thinking: bool | None = None,
+        system_prompt: str | None = None,
+        tool_declarations: Sequence[Mapping[str, Any]] | None = None,
         prefill_direct_text: bool = False,
         sampling: RolloutSamplingContract | None = None,
         expected_prompt_token_ids: Sequence[int] | None = None,
@@ -1531,10 +1552,30 @@ class VLLMHttpRolloutBackend:
             raise ValueError("group_size must be >= 1")
         if policy_version < 0 or step < 0:
             raise ValueError("policy_version and step must be non-negative")
-        contract = sampling or RolloutSamplingContract()
+        family = self.config.family_adapter
+        if sampling is None:
+            contract = RolloutSamplingContract(
+                stop_token_ids=family.stop_token_ids,
+                enable_return_routed_experts=family.is_moe,
+            )
+        else:
+            contract = sampling
         contract.validate(require_exact_behavior_logprobs=require_exact_behavior_logprobs)
         model_name = adapter_name or self.config.base_model
-        effort_str = normalize_reasoning_effort(reasoning_effort)
+        if family.is_inkling:
+            effort_str = normalize_reasoning_effort(reasoning_effort)
+            chat_template_kwargs: dict[str, Any] = {"reasoning_effort": effort_str}
+        else:
+            chat_template_kwargs = family.normalize_thinking_kwargs(
+                reasoning_effort=reasoning_effort,
+                enable_thinking=enable_thinking,
+            )
+
+        all_images: list[bytes] = []
+        if images_bytes is not None:
+            all_images = [bytes(img) for img in images_bytes]
+        elif image_bytes is not None:
+            all_images = [bytes(image_bytes)]
 
         if self.config.use_chat_completions:
             if prefill_direct_text:
@@ -1542,9 +1583,12 @@ class VLLMHttpRolloutBackend:
                     "prefill_direct_text=True requires use_chat_completions=False "
                     "(or assistant continuation); use raw /v1/completions for prefilled direct mode"
                 )
+            messages: list[dict[str, Any]] = []
+            if system_prompt:
+                messages.append({"role": "system", "content": system_prompt})
             content: list[dict[str, Any]] = []
-            if image_bytes is not None:
-                b64_img = base64.b64encode(image_bytes).decode("ascii")
+            for img_b in all_images:
+                b64_img = base64.b64encode(img_b).decode("ascii")
                 content.append(
                     {
                         "type": "image_url",
@@ -1552,9 +1596,10 @@ class VLLMHttpRolloutBackend:
                     }
                 )
             content.append({"type": "text", "text": prompt_text})
+            messages.append({"role": "user", "content": content})
             payload: dict[str, Any] = {
                 "model": model_name,
-                "messages": [{"role": "user", "content": content}],
+                "messages": messages,
                 "n": group_size,
                 "temperature": contract.temperature,
                 "top_p": contract.top_p,
@@ -1568,24 +1613,30 @@ class VLLMHttpRolloutBackend:
                 "return_token_ids": True,
                 "return_weight_versions": True,
                 "routed_experts_prompt_start": contract.routed_experts_prompt_start,
-                "chat_template_kwargs": {"reasoning_effort": effort_str},
             }
+            if chat_template_kwargs:
+                payload["chat_template_kwargs"] = chat_template_kwargs
+            if tool_declarations:
+                payload["tools"] = [dict(t) for t in tool_declarations]
             if seed is not None:
                 payload["seed"] = int(seed)
             data = self._request_json("POST", "/v1/chat/completions", payload)
             prompt_token_ids = data.get("prompt_token_ids")
         else:
-            if image_bytes is not None:
+            if all_images:
                 raise ValueError(
                     "Multimodal image inputs over HTTP require use_chat_completions=True "
                     "(OpenAI /v1/completions does not transport image bytes; use "
                     "VLLMOfflineRolloutBackend for raw-prompt multimodal generation)"
                 )
-            rendered = build_inkling_vllm_prompt(
+            rendered = family.build_vllm_prompt(
                 prompt_text,
-                reasoning_effort=effort_str,
+                reasoning_effort=reasoning_effort,
+                enable_thinking=enable_thinking,
                 include_image=False,
                 prefill_direct_text=prefill_direct_text,
+                system_prompt=system_prompt,
+                tool_declarations=tool_declarations,
             )
             payload = {
                 "model": model_name,
@@ -1629,6 +1680,10 @@ class VLLMHttpRolloutBackend:
         if expected_prompt_token_ids is not None:
             verify_prompt_token_alignment(prompt_ids, expected_prompt_token_ids)
 
+        think_enabled = family.resolve_enable_thinking(
+            reasoning_effort=reasoning_effort, enable_thinking=enable_thinking
+        )
+        assert self.config.layout is not None
         candidates: list[VLLMRolloutCandidate] = []
         for idx, choice in enumerate(choices):
             if not isinstance(choice, Mapping):
@@ -1646,7 +1701,10 @@ class VLLMHttpRolloutBackend:
                 old_logprobs = _extract_chat_choice_logprobs(choice, len(token_ids))
                 msg = choice.get("message") or {}
                 raw_text = _reconstruct_chat_raw_text(
-                    msg, eos_observed=eos_observed, finish_reason=finish_reason
+                    msg,
+                    eos_observed=eos_observed,
+                    finish_reason=finish_reason,
+                    is_inkling=family.is_inkling,
                 )
             else:
                 old_logprobs = _extract_completion_choice_logprobs(choice, len(token_ids))
@@ -1673,8 +1731,11 @@ class VLLMHttpRolloutBackend:
                     require_full_sequence=(contract.routed_experts_prompt_start == 0),
                 )
 
-            parsed = parse_inkling_thinking_trace(
-                raw_text, prefilled_text=prefill_direct_text, finish_reason=finish_reason
+            parsed = family.parse_thinking_trace(
+                raw_text,
+                enable_thinking=think_enabled,
+                prefilled_text=prefill_direct_text,
+                finish_reason=finish_reason,
             )
             candidates.append(
                 VLLMRolloutCandidate(
@@ -1702,21 +1763,41 @@ class VLLMHttpRolloutBackend:
         return candidates
 
 
+def _strip_xml_think_tags(text: str) -> str:
+    cleaned = text
+    while True:
+        prev = cleaned
+        for marker in ("</think>", "<think>"):
+            if marker in cleaned:
+                cleaned = cleaned.replace(marker, "")
+        if cleaned == prev:
+            return cleaned
+
+
 def _reconstruct_chat_raw_text(
     message: Mapping[str, Any],
     *,
     eos_observed: bool = False,
     finish_reason: str | None = None,
+    is_inkling: bool = True,
 ) -> str:
-    """Reconstruct Inkling-framed text when vLLM's reasoning parser splits reasoning & content.
+    """Reconstruct family-framed text when vLLM's reasoning parser splits reasoning & content.
 
-    Closing markers (``<|end_message|>``, ``<|content_model_end_sampling|>``) are
-    only appended when generation actually stopped at EOS/stop, never on length
-    truncation. Wire markers inside ``reasoning`` and whitespace-only ``content``
-    are neutralized so reasoning prose can never escape into ``final_text``.
+    Closing markers (``<|end_message|>``, ``<|content_model_end_sampling|>``, ``</think>``)
+    are only appended when generation actually stopped cleanly, never on length truncation.
     """
     content = message.get("content") or ""
     reasoning = message.get("reasoning_content") or message.get("reasoning")
+    if not is_inkling:
+        safe_reasoning = _strip_xml_think_tags(reasoning) if isinstance(reasoning, str) else ""
+        has_reasoning = bool(safe_reasoning)
+        has_content = isinstance(content, str) and bool(content.strip())
+        if has_reasoning:
+            if has_content:
+                return f"<think>{safe_reasoning}</think>{content}"
+            return f"<think>{safe_reasoning}"
+        return str(content)
+
     safe_reasoning = (
         strip_inkling_wire_markers(reasoning, extra_markers=("</think>", "<think>"))
         if isinstance(reasoning, str)
@@ -1856,12 +1937,18 @@ class VLLMOfflineRolloutBackend:
         self,
         llm: Any,
         *,
-        layout: MoERoutingLayout = INKLING2_MINI_LAYOUT,
+        model_family: str = "inkling2_loop",
+        layout: MoERoutingLayout | None = None,
         lora_request_factory: Callable[[str, int, str], Any] | None = None,
         sampling_params_factory: Callable[..., Any] | None = None,
     ) -> None:
         self.llm = llm
-        self.layout = layout
+        self.family = get_model_family(model_family)
+        self.layout = (
+            layout
+            if layout is not None
+            else (self.family.default_moe_layout or INKLING2_MINI_LAYOUT)
+        )
         self._lora_request_factory = lora_request_factory
         self._sampling_params_factory = sampling_params_factory
 
@@ -1928,6 +2015,7 @@ class VLLMOfflineRolloutBackend:
         vllm_adapter_dir: str | Path | None = None,
         adapter_name: str | None = None,
         reasoning_effort: str | float | int | None = "0.2",
+        enable_thinking: bool | None = None,
         prefill_direct_text: bool = False,
         sampling: RolloutSamplingContract | None = None,
         expected_prompt_token_ids: Sequence[int] | None = None,
@@ -1935,11 +2023,15 @@ class VLLMOfflineRolloutBackend:
         require_exact_behavior_logprobs: bool = True,
     ) -> tuple[list[VLLMRolloutCandidate], list[Any]]:
         """Generate a group via ``llm.generate`` and return ``(candidates, routed_experts_list)``."""
-        contract = sampling or RolloutSamplingContract()
+        contract = sampling or RolloutSamplingContract(
+            stop_token_ids=self.family.stop_token_ids,
+            enable_return_routed_experts=self.family.is_moe,
+        )
         contract.validate(require_exact_behavior_logprobs=require_exact_behavior_logprobs)
-        rendered = build_inkling_vllm_prompt(
+        rendered = self.family.build_vllm_prompt(
             prompt_text,
             reasoning_effort=reasoning_effort,
+            enable_thinking=enable_thinking,
             include_image=image is not None,
             prefill_direct_text=prefill_direct_text,
         )
@@ -1999,8 +2091,14 @@ class VLLMOfflineRolloutBackend:
                     require_full_sequence=(contract.routed_experts_prompt_start == 0),
                 )
             routed_list.append(routed)
-            parsed = parse_inkling_thinking_trace(
-                out.text, prefilled_text=prefill_direct_text, finish_reason=out.finish_reason
+            think_enabled = self.family.resolve_enable_thinking(
+                reasoning_effort=reasoning_effort, enable_thinking=enable_thinking
+            )
+            parsed = self.family.parse_thinking_trace(
+                out.text,
+                enable_thinking=think_enabled,
+                prefilled_text=prefill_direct_text,
+                finish_reason=out.finish_reason,
             )
             candidates.append(
                 VLLMRolloutCandidate(
@@ -2039,10 +2137,16 @@ def build_vllm_server_command(
     logprobs_mode: str = "processed_logprobs",
     enable_return_routed_experts: bool = True,
     tmpdir: str | Path | None = None,
+    model_family: str | None = None,
+    trust_remote_code: bool | None = None,
+    limit_mm_images: int = 1,
 ) -> tuple[list[str], dict[str, str]]:
     """Return the canonical ``vllm serve`` command & env vars for online RL."""
     if logprobs_mode not in ("raw_logprobs", "processed_logprobs"):
         raise ValueError(f"Unsupported logprobs_mode: {logprobs_mode!r}")
+    eff_trust_remote_code = resolve_trust_remote_code(
+        trust_remote_code, family=model_family, weights_dir=weights_path
+    )
     cmd = [
         "python3",
         "-m",
@@ -2058,7 +2162,7 @@ def build_vllm_server_command(
         "--gpu-memory-utilization",
         str(gpu_memory_utilization),
         "--limit-mm-per-prompt",
-        json.dumps({"image": 1}),
+        json.dumps({"image": int(limit_mm_images)}),
         "--enable-lora",
         "--max-lora-rank",
         str(max_lora_rank),
@@ -2067,6 +2171,8 @@ def build_vllm_server_command(
         "--logprobs-mode",
         logprobs_mode,
     ]
+    if eff_trust_remote_code:
+        cmd.append("--trust-remote-code")
     if enable_return_routed_experts:
         cmd.append("--enable-return-routed-experts")
     env = {

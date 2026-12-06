@@ -23,8 +23,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from nlop.data import build_mm_token_type_ids, extract_row_image_paths, prepare_output_directory
 from nlop.data import load_rows as _nlop_load_rows
-from nlop.data import prepare_output_directory
 from nlop.inkling import (
     ATTN_IMPLEMENTATIONS,
     LORA_TARGET_PRESETS,
@@ -43,6 +43,9 @@ from nlop.inkling import (
 from nlop.model_families import (
     detect_model_family,
     export_vllm_adapter,
+    normalize_qwen4_reasoning_effort,
+    render_family_chat_prompt,
+    resolve_trust_remote_code,
     verify_vllm_adapter_export,
 )
 from nlop.rewards import (
@@ -174,6 +177,12 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         help="Export a verified vLLM-compatible adapter copy under output/adapter-vllm.",
     )
     parser.add_argument(
+        "--trust-remote-code",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Allow loading model/tokenizer remote code (defaults to True for qwen4_moe, False otherwise).",
+    )
+    parser.add_argument(
         "--wandb-entity",
         "--entity",
         dest="wandb_entity",
@@ -207,7 +216,7 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     for name, low, high in (
         ("steps", 1, 1000),
         ("group_size", 2, 16),
-        ("max_length", 128, 32768),
+        ("max_length", 128, 131072),
         ("max_new_tokens", 1, 8192),
         ("seed", 0, 2**63 - 1),
         ("lora_rank", 1, 128),
@@ -219,7 +228,13 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     if not 1 <= args.lora_alpha <= 512:
         parser.error("--lora-alpha must be in 1..512")
     try:
-        args.reasoning_effort = normalize_reasoning_effort(args.reasoning_effort)
+        if (
+            isinstance(args.reasoning_effort, str)
+            and args.reasoning_effort.strip().lower() == "off"
+        ):
+            args.reasoning_effort = normalize_qwen4_reasoning_effort(args.reasoning_effort)
+        else:
+            args.reasoning_effort = normalize_reasoning_effort(args.reasoning_effort)
     except ValueError as exc:
         parser.error(str(exc))
     if args.stop_after is not None and not 1 <= args.stop_after <= 1000:
@@ -255,29 +270,41 @@ def encode_prompt(
     *,
     is_inkling: bool = False,
     reasoning_effort: str | float | None = None,
+    model_family: Any | None = None,
 ) -> dict:
     content: Any = row["prompt"]
-    image = None
+    images: list[Any] = []
     if vision:
         from PIL import Image
 
-        content = [{"type": "image"}, {"type": "text", "text": content}]
-        with Image.open(row["image_path"]) as source:
-            image = source.convert("RGB")
-    rendered = render_chat_prompt(
-        processor,
-        [{"role": "user", "content": content}],
-        is_inkling=is_inkling,
-        reasoning_effort=reasoning_effort,
-    )
+        img_paths = extract_row_image_paths(row)
+        if img_paths:
+            content = [{"type": "image"} for _ in img_paths] + [{"type": "text", "text": content}]
+            for p in img_paths:
+                with Image.open(p) as source:
+                    images.append(source.convert("RGB"))
+    if model_family is not None:
+        rendered = render_family_chat_prompt(
+            model_family,
+            processor,
+            [{"role": "user", "content": content}],
+            reasoning_effort=reasoning_effort,
+        )
+    else:
+        rendered = render_chat_prompt(
+            processor,
+            [{"role": "user", "content": content}],
+            is_inkling=is_inkling,
+            reasoning_effort=reasoning_effort,
+        )
     kwargs: dict[str, Any] = {
         "text": [rendered],
         "return_tensors": "pt",
         "padding": False,
         "truncation": False,
     }
-    if vision:
-        kwargs["images"] = [image]
+    if vision and images:
+        kwargs["images"] = images
     else:
         kwargs["add_special_tokens"] = False
     batch = dict(processor(**kwargs))
@@ -286,7 +313,7 @@ def encode_prompt(
         raise ValueError(
             f"{row['id']}: prompt length {length} exceeds untruncated budget {token_budget}"
         )
-    if vision and ("pixel_values" not in batch or batch["pixel_values"].numel() == 0):
+    if vision and images and ("pixel_values" not in batch or batch["pixel_values"].numel() == 0):
         raise ValueError("Vision processor omitted image tensors")
     if "labels" in batch or "position_ids" in batch:
         raise ValueError("Processor must return prompt inputs without labels or fixed position_ids")
@@ -546,19 +573,48 @@ def sample(
     }
 
 
-def completion_logprobs(model: Any, prompt: dict, tokens: list[int]) -> Any:
+def completion_logprobs(
+    model: Any,
+    prompt: dict,
+    tokens: list[int],
+    *,
+    image_token_id: int | None = None,
+    video_token_id: int | None = None,
+) -> Any:
     import torch
 
     batch = dict(prompt["batch"])
+    batch.pop("position_ids", None)
     ids = batch["input_ids"]
     completion = torch.tensor([tokens], dtype=ids.dtype)
     batch["input_ids"] = torch.cat((ids, completion), dim=1)
     batch["attention_mask"] = torch.cat(
         (batch["attention_mask"], torch.ones_like(completion)), dim=1
     )
-    for key in ("token_type_ids", "mm_token_type_ids"):
-        if key in batch:
-            batch[key] = torch.cat((batch[key], torch.zeros_like(completion)), dim=1)
+    if "token_type_ids" in batch:
+        batch["token_type_ids"] = torch.cat(
+            (batch["token_type_ids"], torch.zeros_like(completion)), dim=1
+        )
+    if "mm_token_type_ids" in batch:
+        if image_token_id is not None or video_token_id is not None:
+            comp_mm = build_mm_token_type_ids(
+                completion, image_token_id=image_token_id, video_token_id=video_token_id
+            ).to(dtype=batch["mm_token_type_ids"].dtype, device=batch["mm_token_type_ids"].device)
+        else:
+            comp_mm = torch.zeros_like(completion, dtype=batch["mm_token_type_ids"].dtype)
+        batch["mm_token_type_ids"] = torch.cat((batch["mm_token_type_ids"], comp_mm), dim=1)
+    elif "image_grid_thw" in batch or "video_grid_thw" in batch:
+        cfg = getattr(model, "config", None)
+        eff_img_id = (
+            image_token_id if image_token_id is not None else getattr(cfg, "image_token_id", None)
+        )
+        eff_vid_id = (
+            video_token_id if video_token_id is not None else getattr(cfg, "video_token_id", None)
+        )
+        if eff_img_id is not None or eff_vid_id is not None:
+            batch["mm_token_type_ids"] = build_mm_token_type_ids(
+                batch["input_ids"], image_token_id=eff_img_id, video_token_id=eff_vid_id
+            )
     outputs = model(**cuda_batch(batch), use_cache=False)
     logits = outputs.logits[0, prompt["tokens"] - 1 : prompt["tokens"] + len(tokens) - 1, :]
     if logits.shape[0] != len(tokens):
@@ -805,9 +861,18 @@ def experiment(args: argparse.Namespace) -> dict:
     torch.manual_seed(args.seed)
     torch.cuda.manual_seed_all(args.seed)
     torch.backends.cuda.matmul.allow_tf32 = False
-    config = AutoConfig.from_pretrained(args.model, revision=args.revision, trust_remote_code=False)
+    eff_trust_remote_code = resolve_trust_remote_code(
+        getattr(args, "trust_remote_code", None),
+        weights_dir=args.model if Path(str(args.model)).is_dir() else None,
+    )
+    config = AutoConfig.from_pretrained(
+        args.model, revision=args.revision, trust_remote_code=eff_trust_remote_code
+    )
     vision = hasattr(config, "vision_config")
     family = detect_model_family(config)
+    eff_trust_remote_code = resolve_trust_remote_code(
+        getattr(args, "trust_remote_code", None), family=family, config=config
+    )
     inkling = family.is_inkling if family is not None else is_inkling_model(config)
     if args.attn_implementation == "auto" and family is not None and family.is_inkling:
         attn_implementation = family.default_attn_implementation
@@ -816,7 +881,11 @@ def experiment(args: argparse.Namespace) -> dict:
     vision_budget = validate_inkling_vision_budget(
         config, vision=vision, max_length=args.max_length
     )
-    parse_inkling = inkling or is_thinking_enabled(args.reasoning_effort, is_inkling=inkling)
+    parse_inkling = inkling or (
+        family.resolve_enable_thinking(reasoning_effort=args.reasoning_effort)
+        if family is not None
+        else is_thinking_enabled(args.reasoning_effort, is_inkling=inkling)
+    )
     rows, validation_rows, dataset_hash = load_rows(args.data_dir, vision)
     if preview is not None:
         validate_resume_precheck(preview, args, dataset_sha256=dataset_hash)
@@ -824,7 +893,7 @@ def experiment(args: argparse.Namespace) -> dict:
     if vision:
         processor_kwargs: dict[str, Any] = {
             "revision": args.revision,
-            "trust_remote_code": False,
+            "trust_remote_code": eff_trust_remote_code,
         }
         if not inkling:
             processor_kwargs["min_pixels"] = 4 * 28 * 28
@@ -832,7 +901,7 @@ def experiment(args: argparse.Namespace) -> dict:
         processor = AutoProcessor.from_pretrained(args.model, **processor_kwargs)
     else:
         processor = AutoTokenizer.from_pretrained(
-            args.model, revision=args.revision, trust_remote_code=False
+            args.model, revision=args.revision, trust_remote_code=eff_trust_remote_code
         )
     context_limit = getattr(
         getattr(config, "text_config", config), "max_position_embeddings", args.max_length
@@ -846,6 +915,7 @@ def experiment(args: argparse.Namespace) -> dict:
             prompt_budget,
             is_inkling=inkling,
             reasoning_effort=args.reasoning_effort,
+            model_family=family,
         )
         for row in rows
     ]
@@ -858,6 +928,7 @@ def experiment(args: argparse.Namespace) -> dict:
             prompt_budget,
             is_inkling=inkling,
             reasoning_effort=args.reasoning_effort,
+            model_family=family,
         )
         if validation_rows
         else prompts[0]
@@ -869,7 +940,7 @@ def experiment(args: argparse.Namespace) -> dict:
     base = loader.from_pretrained(
         args.model,
         revision=args.revision,
-        trust_remote_code=False,
+        trust_remote_code=eff_trust_remote_code,
         device_map={"": "cuda:0"},
         attn_implementation=attn_implementation,
         **dtype_kwarg,

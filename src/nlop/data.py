@@ -226,19 +226,45 @@ def load_rows(
         split = "train" if split == "train" else "eval"
 
         image_hash = ""
+        image_paths: list[Path] = []
+        image_hashes: list[str] = []
         raw_image = row.get("image")
+        raw_images = row.get("images")
+        if raw_images is not None:
+            if isinstance(raw_images, (str, bytes)) or not isinstance(raw_images, list):
+                raise ValueError(f"Row {row['id']} 'images' must be a list of relative image paths")
+            if raw_image is not None and raw_image != "":
+                raise ValueError(f"Row {row['id']} cannot specify both 'image' and 'images'")
         if vision:
             assert data_dir is not None
-            if optional_images and (raw_image is None or raw_image == ""):
+            if raw_images is not None:
+                if not raw_images and not optional_images:
+                    raise ValueError(f"Vision row {row['id']} requires at least one image path")
+                for img_idx, rel_img in enumerate(raw_images):
+                    ip, ih = resolve_relative_image(
+                        data_dir, rel_img, f"{row['id']}:images[{img_idx}]"
+                    )
+                    image_paths.append(ip)
+                    image_hashes.append(ih)
+                row["image_paths"] = image_paths
+                row["image_path"] = image_paths[0] if image_paths else None
+                row["has_image"] = bool(image_paths)
+                image_hash = "|".join(image_hashes)
+            elif optional_images and (raw_image is None or raw_image == ""):
+                row["image_paths"] = []
                 row["image_path"] = None
                 row["has_image"] = False
             else:
                 image_path, image_hash = resolve_relative_image(data_dir, raw_image, row["id"])
+                row["image_paths"] = [image_path]
                 row["image_path"] = image_path
                 row["has_image"] = True
         else:
-            if raw_image is not None and raw_image != "":
-                raise ValueError(f"Non-vision row {row['id']} cannot include 'image'")
+            if (raw_image is not None and raw_image != "") or (
+                raw_images is not None and len(raw_images) > 0
+            ):
+                raise ValueError(f"Non-vision row {row['id']} cannot include 'image' or 'images'")
+            row["image_paths"] = []
             row["image_path"] = None
             row["has_image"] = False
 
@@ -672,3 +698,381 @@ def cuda_batch(batch: Mapping[str, Any], device: Any = "cuda:0") -> dict[str, An
     return {
         key: value.to(device) if hasattr(value, "to") else value for key, value in batch.items()
     }
+
+
+def extract_row_image_paths(row: Mapping[str, Any], *, data_dir: Path | None = None) -> list[Path]:
+    """Extract ordered image ``Path`` objects from a row (supporting ``image_paths``, ``images``, ``image_path``, ``image``)."""
+    paths: list[Path] = []
+    raw_resolved = row.get("image_paths")
+    if isinstance(raw_resolved, Sequence) and not isinstance(raw_resolved, (str, bytes)):
+        for item in raw_resolved:
+            if item is not None and str(item):
+                paths.append(Path(item))
+        if paths:
+            return paths
+    single_resolved = row.get("image_path")
+    if single_resolved is not None and str(single_resolved):
+        return [Path(single_resolved)]
+    raw_images = row.get("images")
+    if isinstance(raw_images, Sequence) and not isinstance(raw_images, (str, bytes)):
+        for item in raw_images:
+            if isinstance(item, str) and item.strip():
+                p = Path(item)
+                if not p.is_absolute() and data_dir is not None:
+                    p = (data_dir / p).resolve()
+                paths.append(p)
+        if paths:
+            return paths
+    raw_img = row.get("image")
+    if isinstance(raw_img, str) and raw_img.strip():
+        p = Path(raw_img)
+        if not p.is_absolute() and data_dir is not None:
+            p = (data_dir / p).resolve()
+        return [p]
+    return []
+
+
+def build_mm_token_type_ids(
+    input_ids: Any,
+    *,
+    image_token_id: int | None = None,
+    video_token_id: int | None = None,
+) -> Any:
+    """Build ``mm_token_type_ids`` (``0=text, 1=image, 2=video``) matching ``input_ids`` shape.
+
+    Required by Qwen4 / Qwen3.5 ``compute_3d_position_ids`` whenever ``image_grid_thw``
+    or ``video_grid_thw`` is supplied, including when mid-turn visual tool observations
+    insert additional ``<|image_pad|>`` runs after the initial prompt.
+    """
+    import torch
+
+    if hasattr(torch, "zeros_like") and hasattr(input_ids, "masked_fill"):
+        mm_types = torch.zeros_like(input_ids, dtype=torch.long)
+        if image_token_id is not None:
+            mm_types = mm_types.masked_fill(input_ids == int(image_token_id), 1)
+        if video_token_id is not None:
+            mm_types = mm_types.masked_fill(input_ids == int(video_token_id), 2)
+        return mm_types
+
+    # Fallback for minimal fake-tensor / fake-torch shims in offline unit tests.
+    raw = input_ids.tolist() if hasattr(input_ids, "tolist") else list(input_ids)
+    img_id = int(image_token_id) if image_token_id is not None else None
+    vid_id = int(video_token_id) if video_token_id is not None else None
+
+    def _map_ids(seq: Any) -> Any:
+        if isinstance(seq, list):
+            return [_map_ids(item) for item in seq]
+        if img_id is not None and seq == img_id:
+            return 1
+        if vid_id is not None and seq == vid_id:
+            return 2
+        return 0
+
+    mapped = _map_ids(raw)
+    if isinstance(raw, list) and raw and not isinstance(raw[0], list):
+        shape = getattr(input_ids, "shape", ())
+        if len(shape) == 2:
+            mapped = [mapped]
+    return torch.tensor(mapped, dtype=getattr(input_ids, "dtype", None))
+
+
+def collate_vlm_microbatch(
+    examples: Sequence[Mapping[str, Any]],
+    *,
+    pad_token_id: int = 0,
+    image_token_id: int | None = None,
+    video_token_id: int | None = None,
+) -> dict[str, Any]:
+    """Collate one or more encoded VLM/text training examples into a single batched forward dict.
+
+    Supports microbatch size ``>= 1`` and ``>= 0`` images per example:
+      - Right-pads 2D sequence tensors (``input_ids``, ``attention_mask``, ``labels``,
+        ``mm_token_type_ids``, ``token_type_ids``) to the batch max sequence length.
+      - Concatenates variable-length vision tensors (``pixel_values``, ``image_grid_thw``,
+        ``pixel_values_videos``, ``video_grid_thw``, ``image_sizes``) along ``dim=0``.
+      - Drops any stale precomputed ``position_ids`` so the model recomputes 3D ``mRoPE``
+        coordinates cleanly across all batch rows and images.
+      - Synthesizes ``mm_token_type_ids`` if vision grid tensors are present and any row
+        omitted it (required by Qwen4 ``compute_3d_position_ids``).
+    """
+    import torch
+
+    if not examples:
+        raise ValueError("collate_vlm_microbatch requires at least one example")
+    if len(examples) == 1:
+        single = dict(examples[0])
+        single.pop("position_ids", None)
+        has_vision = any(
+            single.get(k) is not None for k in ("pixel_values", "image_grid_thw", "video_grid_thw")
+        )
+        if has_vision and single.get("mm_token_type_ids") is None and "input_ids" in single:
+            single["mm_token_type_ids"] = build_mm_token_type_ids(
+                single["input_ids"],
+                image_token_id=image_token_id,
+                video_token_id=video_token_id,
+            )
+        return single
+
+    seq_lens = [int(ex["input_ids"].shape[-1]) for ex in examples]
+    max_len = max(seq_lens)
+
+    def _pad_2d(tensor: Any, pad_val: int) -> Any:
+        t = tensor if tensor.ndim == 2 else tensor.unsqueeze(0)
+        cur_len = int(t.shape[1])
+        if cur_len == max_len:
+            return t
+        pad = torch.full((t.shape[0], max_len - cur_len), pad_val, dtype=t.dtype, device=t.device)
+        return torch.cat([t, pad], dim=1)
+
+    batch: dict[str, Any] = {
+        "input_ids": torch.cat(
+            [_pad_2d(ex["input_ids"], int(pad_token_id)) for ex in examples], dim=0
+        )
+    }
+    if any("attention_mask" in ex for ex in examples):
+        masks = [
+            ex["attention_mask"]
+            if "attention_mask" in ex
+            else torch.ones_like(ex["input_ids"], dtype=torch.long)
+            for ex in examples
+        ]
+        batch["attention_mask"] = torch.cat([_pad_2d(m, 0) for m in masks], dim=0)
+    if all("labels" in ex for ex in examples):
+        batch["labels"] = torch.cat([_pad_2d(ex["labels"], -100) for ex in examples], dim=0)
+
+    vision_cat_keys = (
+        "pixel_values",
+        "image_grid_thw",
+        "pixel_values_videos",
+        "video_grid_thw",
+        "image_sizes",
+    )
+    has_any_vision = False
+    for vkey in vision_cat_keys:
+        present = [ex[vkey] for ex in examples if ex.get(vkey) is not None]
+        if present:
+            has_any_vision = True
+            batch[vkey] = torch.cat(present, dim=0)
+
+    if any(ex.get("mm_token_type_ids") is not None for ex in examples) or has_any_vision:
+        mm_list = []
+        for ex in examples:
+            mm = ex.get("mm_token_type_ids")
+            if mm is None:
+                mm = build_mm_token_type_ids(
+                    ex["input_ids"],
+                    image_token_id=image_token_id,
+                    video_token_id=video_token_id,
+                )
+            mm_list.append(_pad_2d(mm, 0))
+        batch["mm_token_type_ids"] = torch.cat(mm_list, dim=0)
+
+    return batch
+
+
+def materialize_tool_response_images(
+    tool_resp: Mapping[str, Any],
+    *,
+    scratch_dir: Path | str | None = None,
+    prefix: str = "tool_obs",
+) -> list[Path]:
+    """Resolve visual observations from a normalized tool response into readable local image paths.
+
+    Accepts any combination of:
+      - ``feedback_image``: local file path OR ``data:image/...;base64,...`` OR raw base64 PNG/JPEG
+      - ``image_path``: local file path
+      - ``image_base64``: base64-encoded image bytes (optionally with ``image_mime``)
+      - ``images``: list of strings (paths / data URIs / base64) or dicts with ``path``/``base64``
+    """
+    import base64
+    import tempfile
+
+    raw_items: list[tuple[str | None, str | None, str | None]] = []
+    # tuples of (local_path, b64_payload, mime)
+    default_mime = str(tool_resp.get("image_mime") or "image/png")
+
+    def _classify_string(val: str, mime: str) -> tuple[str | None, str | None, str | None]:
+        s = val.strip()
+        if not s:
+            return None, None, None
+        if s.startswith("data:") and ";base64," in s:
+            header, b64 = s.split(";base64,", 1)
+            detected_mime = header.removeprefix("data:") or mime
+            return None, b64, detected_mime
+        candidate = Path(s)
+        if candidate.is_file():
+            return str(candidate.resolve()), None, mime
+        # Treat as raw base64 only if it looks like base64 rather than a broken path
+        if len(s) >= 24 and "/" not in s[:4] and not s.startswith("."):
+            return None, s, mime
+        raise FileNotFoundError(f"Tool observation image path does not exist: {s!r}")
+
+    if isinstance(tool_resp.get("image_path"), str) and tool_resp["image_path"].strip():
+        raw_items.append(_classify_string(tool_resp["image_path"], default_mime))
+    if isinstance(tool_resp.get("feedback_image"), str) and tool_resp["feedback_image"].strip():
+        raw_items.append(_classify_string(tool_resp["feedback_image"], default_mime))
+    if isinstance(tool_resp.get("image_base64"), str) and tool_resp["image_base64"].strip():
+        b64_raw = tool_resp["image_base64"].strip()
+        if b64_raw.startswith("data:") and ";base64," in b64_raw:
+            raw_items.append(_classify_string(b64_raw, default_mime))
+        else:
+            raw_items.append((None, b64_raw, default_mime))
+    extra_imgs = tool_resp.get("images")
+    if isinstance(extra_imgs, Sequence) and not isinstance(extra_imgs, (str, bytes)):
+        for item in extra_imgs:
+            if isinstance(item, str) and item.strip():
+                raw_items.append(_classify_string(item, default_mime))
+            elif isinstance(item, Mapping):
+                mime = str(item.get("mime") or item.get("image_mime") or default_mime)
+                if isinstance(item.get("path"), str) and item["path"].strip():
+                    raw_items.append(_classify_string(item["path"], mime))
+                elif isinstance(item.get("base64"), str) and item["base64"].strip():
+                    raw_items.append((None, item["base64"].strip(), mime))
+                elif isinstance(item.get("image_base64"), str) and item["image_base64"].strip():
+                    raw_items.append((None, item["image_base64"].strip(), mime))
+
+    resolved_paths: list[Path] = []
+    dest_root: Path | None = None
+    for idx, (local_path, b64_payload, mime) in enumerate(raw_items):
+        if local_path is not None:
+            resolved_paths.append(Path(local_path))
+            continue
+        if b64_payload is None:
+            continue
+        raw_bytes = base64.b64decode(b64_payload, validate=True)
+        ext = ".png"
+        if mime and "jpeg" in mime.lower():
+            ext = ".jpg"
+        elif mime and "webp" in mime.lower():
+            ext = ".webp"
+        if dest_root is None:
+            if scratch_dir is not None:
+                dest_root = Path(scratch_dir)
+                dest_root.mkdir(parents=True, exist_ok=True)
+            else:
+                dest_root = Path(tempfile.mkdtemp(prefix="nlop-tool-img-"))
+        digest = hashlib.sha256(raw_bytes).hexdigest()[:12]
+        out_path = dest_root / f"{prefix}_{idx}_{digest}{ext}"
+        if not out_path.exists():
+            out_path.write_bytes(raw_bytes)
+        resolved_paths.append(out_path)
+    return resolved_paths
+
+
+def encode_visual_tool_observation(
+    tool_msg: str,
+    image_paths: Sequence[str | Path],
+    *,
+    processor: Any | None = None,
+    tokenize_fn: Callable[[str], Sequence[int]] | None = None,
+) -> list[int]:
+    """Tokenize a tool observation turn, expanding visual pad tokens when ``image_paths`` is non-empty."""
+    if not image_paths:
+        if tokenize_fn is not None:
+            return [int(t) for t in tokenize_fn(tool_msg)]
+        if processor is not None:
+            tok = getattr(processor, "tokenizer", processor)
+            if hasattr(tok, "tokenize_segment") and callable(tok.tokenize_segment):
+                return [int(t) for t in tok.tokenize_segment(tool_msg, allow_special=True)]
+            encoded = tok(tool_msg, add_special_tokens=False)
+            ids = encoded["input_ids"]
+            if ids and isinstance(ids[0], list):
+                ids = ids[0]
+            return [int(t) for t in ids]
+        raise ValueError("encode_visual_tool_observation requires processor or tokenize_fn")
+
+    if processor is None:
+        if tokenize_fn is not None:
+            return [int(t) for t in tokenize_fn(tool_msg)]
+        raise ValueError(
+            "encode_visual_tool_observation with visual tool images requires a VLM processor"
+        )
+
+    from PIL import Image
+
+    pil_images: list[Any] = []
+    for img_p in image_paths:
+        with Image.open(Path(img_p)) as im:
+            pil_images.append(im.convert("RGB"))
+
+    tok = getattr(processor, "tokenizer", processor)
+    # Native Qwen4VLProcessor accepts pre-tokenized input_ids + images directly.
+    if hasattr(tok, "tokenize_segment") and callable(tok.tokenize_segment):
+        unexpanded = [int(t) for t in tok.tokenize_segment(tool_msg, allow_special=True)]
+        try:
+            batch = dict(processor(input_ids=[unexpanded], images=pil_images, return_tensors="pt"))
+            return [int(t) for t in batch["input_ids"][0].tolist()]
+        except TypeError:
+            pass
+
+    proc_kwargs: dict[str, Any] = {
+        "text": [tool_msg],
+        "images": pil_images,
+        "return_tensors": "pt",
+        "padding": False,
+        "truncation": False,
+    }
+    try:
+        batch = dict(processor(**proc_kwargs, add_special_tokens=False))
+    except TypeError:
+        batch = dict(processor(**proc_kwargs))
+    return [int(t) for t in batch["input_ids"][0].tolist()]
+
+
+def augment_prompt_batch_with_tool_images(
+    prompt: Mapping[str, Any],
+    tool_image_paths: Sequence[str | Path] | None,
+    *,
+    processor: Any | None,
+) -> dict[str, Any]:
+    """Return a prompt copy whose ``batch`` includes vision tensors for mid-turn visual tool images.
+
+    Concatenates ``pixel_values``, ``image_grid_thw``, ``image_sizes`` (etc.) along ``dim=0``
+    onto any existing initial-prompt vision tensors, and drops stale ``position_ids`` so the
+    model recomputes 3D ``mRoPE`` across both initial and tool-returned images.
+    """
+    if not tool_image_paths:
+        return dict(prompt)
+    if processor is None:
+        raise ValueError(
+            "augment_prompt_batch_with_tool_images requires processor when tool_image_paths is non-empty"
+        )
+
+    import torch
+    from PIL import Image
+
+    pil_images: list[Any] = []
+    for img_p in tool_image_paths:
+        with Image.open(Path(img_p)) as im:
+            pil_images.append(im.convert("RGB"))
+
+    img_proc = getattr(processor, "image_processor", None)
+    if callable(img_proc):
+        vision_extra = dict(img_proc(images=pil_images, return_tensors="pt"))
+    else:
+        placeholder = "<|vision_start|><|image_pad|><|vision_end|>" * len(pil_images)
+        vision_extra = dict(processor(text=[placeholder], images=pil_images, return_tensors="pt"))
+
+    new_batch = dict(prompt["batch"])
+    new_batch.pop("position_ids", None)
+    new_batch.pop("rope_deltas", None)
+    vision_cat_keys = (
+        "pixel_values",
+        "image_grid_thw",
+        "pixel_values_videos",
+        "video_grid_thw",
+        "image_sizes",
+    )
+    for vkey in vision_cat_keys:
+        extra_val = vision_extra.get(vkey)
+        if extra_val is None:
+            continue
+        base_val = new_batch.get(vkey)
+        if base_val is not None:
+            new_batch[vkey] = torch.cat([base_val, extra_val.to(dtype=base_val.dtype)], dim=0)
+        else:
+            new_batch[vkey] = extra_val
+
+    out = dict(prompt)
+    out["batch"] = new_batch
+    return out

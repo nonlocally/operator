@@ -34,6 +34,7 @@ from nlop.model_families import (
     build_image_processor_kwargs,
     load_config_json,
     resolve_model_family,
+    resolve_trust_remote_code,
 )
 from nlop.rewards.protocol import is_loopback_host
 from nlop.rl_lora.vllm_backend import (
@@ -123,6 +124,7 @@ class VLLMGRPOEngine:
         enable_lora: bool = True,
         enable_return_routed_experts: bool = True,
         logprobs_mode: str = "processed_logprobs",
+        trust_remote_code: bool | None = None,
         moe_layout: MoERoutingLayout | None = None,
         llm: Any | None = None,
         lora_request_factory: Callable[[str, int, str], Any] | None = None,
@@ -159,6 +161,9 @@ class VLLMGRPOEngine:
         self.enable_return_routed_experts = (
             bool(enable_return_routed_experts) and self.family.is_moe
         )
+        self.trust_remote_code = resolve_trust_remote_code(
+            trust_remote_code, family=self.family, config=config_dict
+        )
         self.logprobs_mode = logprobs_mode
         self._lora_request_factory = lora_request_factory
         self._sampling_params_factory = sampling_params_factory
@@ -191,6 +196,8 @@ class VLLMGRPOEngine:
                 llm_kwargs["kv_cache_dtype"] = self.kv_cache_dtype
             if self.mm_processor_kwargs:
                 llm_kwargs["mm_processor_kwargs"] = dict(self.mm_processor_kwargs)
+            if self.trust_remote_code:
+                llm_kwargs["trust_remote_code"] = True
             if self.enable_return_routed_experts:
                 llm_kwargs["enable_return_routed_experts"] = True
             self.llm = LLM(**llm_kwargs)
@@ -248,6 +255,7 @@ class VLLMGRPOEngine:
             "mm_processor_kwargs": self.mm_processor_kwargs,
             "stop_token_ids": list(self.family.stop_token_ids),
             "limit_mm_images": self.limit_mm_images,
+            "trust_remote_code": self.trust_remote_code,
             "enable_return_routed_experts": self.enable_return_routed_experts,
             "logprobs_mode": self.logprobs_mode,
         }
@@ -384,6 +392,7 @@ class VLLMGRPOEngine:
                         reasoning_effort=reasoning_effort,
                         enable_thinking=enable_thinking,
                         include_image=bool(image_paths),
+                        image_count=len(image_paths),
                         prefill_direct_text=False,
                         system_prompt=task.get("system_prompt"),
                         tool_declarations=(
@@ -754,6 +763,12 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--limit-mm-images", type=int, default=1)
     parser.add_argument("--disable-routed-experts", action="store_true")
     parser.add_argument(
+        "--trust-remote-code",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Allow loading model/tokenizer remote code (defaults to True for qwen4_moe, False otherwise).",
+    )
+    parser.add_argument(
         "--logprobs-mode",
         choices=("processed_logprobs", "raw_logprobs"),
         default="processed_logprobs",
@@ -815,6 +830,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             limit_mm_images=args.limit_mm_images,
             enable_return_routed_experts=not args.disable_routed_experts,
             logprobs_mode=args.logprobs_mode,
+            trust_remote_code=args.trust_remote_code,
         )
         if not shutdown_event.is_set():
             server = HTTPServer((args.host, args.port), make_handler(engine, shutdown_event))

@@ -1036,3 +1036,141 @@ def test_update_policy_toggles_train_mode_for_gradient_checkpointing_and_restore
             gradient_checkpointing=True,
         )
     assert actor.training is False
+
+
+def test_r3_qwen4_moe_topk_router_256_experts_nonreentrant_checkpointing():
+    """Verify CheckpointSafeR3 with Qwen4MoeTextTopKRouter (256 experts, top-8, softmax, norm_topk_prob)."""
+    torch = pytest.importorskip("torch")
+    import torch.nn.functional as F
+    from torch.utils.checkpoint import checkpoint
+
+    from nlop.model_families import QWEN4_MOE_ADAPTER
+    from nlop.rl_lora.r3 import DEFAULT_ROUTER_CLASS_NAMES
+
+    assert "Qwen4MoeTextTopKRouter" in DEFAULT_ROUTER_CLASS_NAMES
+    assert "Qwen4MoeTextTopKRouter" in QWEN4_MOE_ADAPTER.router_class_names
+    assert QWEN4_MOE_ADAPTER.r3_scoring_func == "softmax"
+    assert QWEN4_MOE_ADAPTER.r3_norm_topk_prob is True
+
+    torch.manual_seed(2026)
+
+    class Qwen4MoeTextTopKRouter(torch.nn.Module):
+        """Matches Qwen4MoeTextTopKRouter 3-tuple return contract."""
+
+        def __init__(self, hidden_size: int, num_experts: int = 256, top_k: int = 8):
+            super().__init__()
+            self.top_k = top_k
+            self.num_experts = num_experts
+            self.weight = torch.nn.Parameter(torch.randn(num_experts, hidden_size) * 0.05)
+            self.drift_bias = 0.0
+
+        def forward(self, hidden_states: torch.Tensor):
+            flat = hidden_states.reshape(-1, hidden_states.shape[-1])
+            router_logits = F.linear(flat, self.weight)
+            if self.drift_bias != 0.0:
+                bias = torch.linspace(-1.5, 1.5, self.num_experts, device=flat.device)
+                router_logits = router_logits + self.drift_bias * bias
+            router_probs = F.softmax(router_logits, dtype=torch.float32, dim=-1)
+            router_top_value, router_indices = torch.topk(router_probs, self.top_k, dim=-1)
+            router_top_value = router_top_value / router_top_value.sum(dim=-1, keepdim=True)
+            router_scores = router_top_value.to(router_probs.dtype)
+            return router_logits, router_scores, router_indices
+
+    class SyntheticQwen4MoELayer(torch.nn.Module):
+        def __init__(self, hidden_size: int = 16, num_experts: int = 256, top_k: int = 8):
+            super().__init__()
+            self.gate = Qwen4MoeTextTopKRouter(hidden_size, num_experts=num_experts, top_k=top_k)
+            self.expert_proj = torch.nn.Parameter(
+                torch.randn(num_experts, hidden_size, hidden_size) * 0.02
+            )
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            bsz, seq_len, dim = x.shape
+            flat = x.reshape(-1, dim)
+            _logits, scores, indices = self.gate(flat)
+            selected = self.expert_proj[indices]
+            expert_out = torch.einsum("th,tkhd->tkd", flat, selected)
+            mixed = (expert_out * scores.unsqueeze(-1)).sum(dim=1)
+            return x + mixed.reshape(bsz, seq_len, dim)
+
+    class SyntheticQwen4Model(torch.nn.Module):
+        def __init__(self, vocab: int = 32, hidden_size: int = 16, num_layers: int = 2):
+            super().__init__()
+            self.embed = torch.nn.Embedding(vocab, hidden_size)
+            self.layers = torch.nn.ModuleList(
+                [SyntheticQwen4MoELayer(hidden_size) for _ in range(num_layers)]
+            )
+            self.lm_head = torch.nn.Linear(hidden_size, vocab, bias=False)
+            self.use_ckpt = False
+
+        def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+            h = self.embed(input_ids)
+            for layer in self.layers:
+                if self.use_ckpt:
+                    h = checkpoint(layer, h, use_reentrant=False)
+                else:
+                    h = layer(h)
+            return self.lm_head(h)
+
+    model = SyntheticQwen4Model(vocab=32, hidden_size=16, num_layers=2)
+    input_ids = torch.tensor([[1, 5, 9, 13, 17, 21]], dtype=torch.long)
+
+    with CheckpointSafeR3(
+        model,
+        scoring_func=QWEN4_MOE_ADAPTER.r3_scoring_func,
+        cast_weights_to_logits_dtype=QWEN4_MOE_ADAPTER.r3_cast_weights_to_logits_dtype,
+        norm_topk_prob=QWEN4_MOE_ADAPTER.r3_norm_topk_prob,
+        require_routers=True,
+    ) as r3:
+        assert r3.router_count == 2
+
+        # 1. Record routing snapshot (256 experts fit cleanly in uint8!)
+        r3.start_record()
+        with torch.no_grad():
+            ref_logits = model(input_ids)
+        snapshot = r3.finalize_record()
+        assert len(snapshot) == 2
+        uint8_snapshot: dict[tuple[int, int], torch.Tensor] = {}
+        for key, snap_tensor in snapshot.items():
+            assert tuple(snap_tensor.shape) == (6, 8)
+            assert int(snap_tensor.max().item()) < 256
+            uint8_snapshot[key] = snap_tensor.to(torch.uint8)
+
+        # 2. Replay uint8 snapshot with non-reentrant activation checkpointing: 0 flips + exact parity
+        model.use_ckpt = True
+        r3.start_replay(uint8_snapshot, record_bwd=True)
+        replayed_logits = model(input_ids)
+        assert r3.router_flips_observed == 0
+        assert r3.router_total_slots == 2 * 6
+        assert torch.allclose(replayed_logits, ref_logits, atol=1e-6, rtol=1e-6)
+
+        loss = replayed_logits.sum()
+        r3.set_phase("backward")
+        loss.backward()
+        r3.verify_bwd_empty()
+        r3.stop()
+
+        # 3. Induce router logit drift and verify R3 catches flips and forces recorded indices
+        for layer in model.layers:
+            layer.gate.drift_bias = 5.0
+        model.zero_grad(set_to_none=True)
+        r3.start_replay(snapshot, record_bwd=True)
+        observed_indices: list[torch.Tensor] = []
+        hooks = [
+            layer.gate.register_forward_hook(
+                lambda _m, _i, out: observed_indices.append(out[2].detach().clone())
+            )
+            for layer in model.layers
+        ]
+        try:
+            drifted_logits = model(input_ids)
+            assert r3.router_flips_observed > 0
+            for layer_idx, recorded in enumerate(snapshot.values()):
+                assert torch.equal(observed_indices[layer_idx], recorded.to(torch.long))
+            r3.set_phase("backward")
+            drifted_logits.sum().backward()
+            r3.verify_bwd_empty()
+        finally:
+            for h in hooks:
+                h.remove()
+            r3.stop()

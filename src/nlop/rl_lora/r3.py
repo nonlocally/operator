@@ -24,6 +24,7 @@ DEFAULT_ROUTER_CLASS_NAMES = (
     "Inkling2LoopTopKRouter",
     "Inkling2TopKRouter",
     "Qwen3_5MoeTopKRouter",
+    "Qwen4MoeTextTopKRouter",
     "Glm5NextTextTopkRouter",
     "Glm5NextTopkRouter",
 )

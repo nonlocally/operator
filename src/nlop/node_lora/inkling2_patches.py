@@ -1951,6 +1951,8 @@ def chunked_completion_logprobs_fast(
     if n_tok < 1:
         raise ValueError("Completion must contain at least 1 token")
     batch = dict(prompt["batch"])
+    batch.pop("position_ids", None)
+    batch.pop("rope_deltas", None)
     ids = batch["input_ids"]
     if n_tok > 1:
         prefix_comp = torch.tensor([list(tokens[:-1])], dtype=ids.dtype)
@@ -1958,9 +1960,34 @@ def chunked_completion_logprobs_fast(
         batch["attention_mask"] = torch.cat(
             (batch["attention_mask"], torch.ones_like(prefix_comp)), dim=1
         )
-        for key in ("token_type_ids", "mm_token_type_ids"):
-            if key in batch:
-                batch[key] = torch.cat((batch[key], torch.zeros_like(prefix_comp)), dim=1)
+        if "token_type_ids" in batch:
+            batch["token_type_ids"] = torch.cat(
+                (batch["token_type_ids"], torch.zeros_like(prefix_comp)), dim=1
+            )
+
+    has_vision_grid = any(
+        batch.get(k) is not None for k in ("pixel_values", "image_grid_thw", "video_grid_thw")
+    )
+    if "mm_token_type_ids" in batch or has_vision_grid:
+        from nlop.data import build_mm_token_type_ids
+
+        cfg = getattr(model, "config", None)
+        img_tok_id = prompt.get("image_token_id")
+        if img_tok_id is None and cfg is not None:
+            img_tok_id = getattr(cfg, "image_token_id", None)
+        vid_tok_id = prompt.get("video_token_id")
+        if vid_tok_id is None and cfg is not None:
+            vid_tok_id = getattr(cfg, "video_token_id", None)
+        if img_tok_id is not None or vid_tok_id is not None:
+            batch["mm_token_type_ids"] = build_mm_token_type_ids(
+                batch["input_ids"],
+                image_token_id=img_tok_id,
+                video_token_id=vid_tok_id,
+            )
+        elif "mm_token_type_ids" in batch and n_tok > 1:
+            batch["mm_token_type_ids"] = torch.cat(
+                (batch["mm_token_type_ids"], torch.zeros_like(prefix_comp)), dim=1
+            )
 
     base = model.get_base_model() if hasattr(model, "get_base_model") else model
     if not getattr(base, "_inkling2_chunked_lm_head_installed", False):

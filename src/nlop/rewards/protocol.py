@@ -846,7 +846,12 @@ def normalize_tool_request(payload: Any) -> dict[str, Any]:
 
 
 def normalize_tool_response(payload: Any) -> dict[str, Any]:
-    """Validate and normalize a ``POST /execute_tool`` JSON response."""
+    """Validate and normalize a ``POST /execute_tool`` JSON response.
+
+    Preserves optional multimodal visual observation fields (``feedback_image``,
+    ``image_path``, ``image_base64``, ``image_mime``, ``images``) when provided
+    by a visual tool server (e.g., ``run_python`` figure rendering or ``crop_bbox``).
+    """
     if not isinstance(payload, Mapping):
         raise RewardMeasurementFault("tool", "Tool execution response must be a JSON object")
     ok = payload.get("ok")
@@ -858,8 +863,36 @@ def normalize_tool_response(payload: Any) -> dict[str, Any]:
     done = payload.get("done", False)
     if not isinstance(done, bool):
         raise RewardMeasurementFault("tool", "Tool response 'done' must be a boolean")
-    return {
+    normalized: dict[str, Any] = {
         "ok": ok,
         "output": output,
         "done": done,
     }
+    for str_key in ("feedback_image", "image_path", "image_base64", "image_mime"):
+        val = payload.get(str_key)
+        if val is not None:
+            if not isinstance(val, str):
+                raise RewardMeasurementFault(
+                    "tool", f"Tool response {str_key!r} must be a string when provided"
+                )
+            if val.strip():
+                normalized[str_key] = val
+    raw_images = payload.get("images")
+    if raw_images is not None:
+        if isinstance(raw_images, (str, bytes)) or not isinstance(raw_images, Sequence):
+            raise RewardMeasurementFault(
+                "tool", "Tool response 'images' must be a list of strings/mappings when provided"
+            )
+        norm_images: list[Any] = []
+        for idx, item in enumerate(raw_images):
+            if isinstance(item, str) and item.strip():
+                norm_images.append(item)
+            elif isinstance(item, Mapping):
+                norm_images.append(normalize_json_value(dict(item)))
+            else:
+                raise RewardMeasurementFault(
+                    "tool", f"Tool response images[{idx}] must be a non-empty string or object"
+                )
+        if norm_images:
+            normalized["images"] = norm_images
+    return normalized

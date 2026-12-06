@@ -111,6 +111,7 @@ def test_model_family_registry_protocol_frozen_and_auto_dispatch(tmp_path):
         "inkling2_loop",
         "qwen3_5",
         "qwen3_5_moe",
+        "qwen4_moe",
         "glm5_next",
         "inkling2",
     }

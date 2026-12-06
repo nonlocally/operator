@@ -41,7 +41,7 @@ from nlop.rl_lora.vllm_backend import VLLMRolloutError
 
 
 def test_e2e_f3_t1_01_registry_completeness_and_detect_model_family_all_five(tmp_path: Path):
-    expected = ("inkling2_loop", "inkling2", "qwen3_5", "qwen3_5_moe", "glm5_next")
+    expected = ("inkling2_loop", "inkling2", "qwen3_5", "qwen3_5_moe", "qwen4_moe", "glm5_next")
     assert set(CONCRETE_MODEL_FAMILIES) == set(expected)
 
     for family_name in expected:

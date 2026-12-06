@@ -4,6 +4,7 @@ Supports single-node frontier MoE and dense post-training across:
   - ``inkling2_loop`` (Inkling-2-Mini, 24L looped 3x -> 48 visits, 128E/8)
   - ``qwen3_5``       (Qwen3.5-0.8B/2B/4B/9B & Qwen3.8-27B, dense GDN+FA)
   - ``qwen3_5_moe``   (Qwen3.6-35B-A3B, 40L sparse MoE GDN+FA, 256E/8, softmax R3)
+  - ``qwen4_moe``     (Qwen4-35B-A3B, 40L GDN+QSA w/ indexer + PLE, 256E/8+1, softmax R3)
   - ``glm5_next``     (GLM-5.3-Flash, 45L = 3 dense + 42 MoE, 288E/8, KDA+MLA)
   - ``inkling2``      (Inkling-2-Small, 48L = 40L NVFP4 + 8L MXFP8, 384E/8)
 
@@ -27,11 +28,16 @@ from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from nlop.inkling import (
+    INKLING_END_MESSAGE_TOKEN,
     INKLING_END_SAMPLING_TOKEN,
     INKLING_EOS_TOKEN_ID,
+    INKLING_IMAGE_MARKER,
     INKLING_IMAGE_MARKER_ID,
     INKLING_IMAGE_PAD_ID,
+    INKLING_IMAGE_PAD_TOKEN,
+    INKLING_USER_MARKER,
     ParsedThinkingTrace,
+    ParsedToolCall,
     _config_attr,
     _parse_safetensors_bytes,
     _sha256_bytes,
@@ -39,11 +45,18 @@ from nlop.inkling import (
     build_inkling_multiturn_vllm_prompt,
     build_inkling_vllm_prompt,
     extract_code_block,
+    format_inkling_tool_result,
+    format_qwen4_tool_call,
+    format_qwen4_tool_result,
     history_clean_text,
     is_thinking_enabled,
     normalize_inkling_wire_effort,
     normalize_reasoning_effort,
     parse_inkling_thinking_trace,
+    parse_inkling_tool_call,
+    parse_inkling_tool_calls,
+    parse_qwen4_tool_call,
+    parse_qwen4_tool_calls,
     remap_hf_lora_to_vllm,
     render_chat_prompt,
     render_sft_pair,
@@ -64,6 +77,7 @@ MODEL_FAMILIES: tuple[str, ...] = (
     "inkling2_loop",
     "qwen3_5",
     "qwen3_5_moe",
+    "qwen4_moe",
     "glm5_next",
     "inkling2",
 )
@@ -71,6 +85,7 @@ CONCRETE_MODEL_FAMILIES: tuple[str, ...] = (
     "inkling2_loop",
     "qwen3_5",
     "qwen3_5_moe",
+    "qwen4_moe",
     "glm5_next",
     "inkling2",
 )
@@ -88,11 +103,24 @@ _EXPORT_MANIFEST_SCHEMA = 1
 
 INKLING_STOP_TOKEN_IDS: tuple[int, ...] = (INKLING_EOS_TOKEN_ID,)
 QWEN35_STOP_TOKEN_IDS: tuple[int, ...] = (248046, 248044)  # <|im_end|>, <|endoftext|>
+QWEN4_STOP_TOKEN_IDS: tuple[int, ...] = (248046, 248044)  # <|im_end|>, <|endoftext|>
 GLM5_STOP_TOKEN_IDS: tuple[int, ...] = (154820, 154827, 154829)  # <|endoftext|>, <|user|>, <|obs|>
 
 QWEN35_VISION_START_TOKEN_ID = 248053  # <|vision_start|>
 QWEN35_VISION_END_TOKEN_ID = 248054  # <|vision_end|>
 QWEN35_IMAGE_PAD_TOKEN_ID = 248056  # <|image_pad|>
+
+QWEN4_VISION_START_TOKEN_ID = 248053  # <|vision_start|>
+QWEN4_VISION_END_TOKEN_ID = 248054  # <|vision_end|>
+QWEN4_IMAGE_PAD_TOKEN_ID = 248056  # <|image_pad|>
+QWEN4_VIDEO_PAD_TOKEN_ID = 248057  # <|video_pad|>
+QWEN4_TOOL_CALL_OPEN_TOKEN_ID = 248058  # <tool_call>
+QWEN4_TOOL_CALL_CLOSE_TOKEN_ID = 248059  # </tool_call>
+QWEN4_TOOL_RESPONSE_OPEN_TOKEN_ID = 248066  # <tool_response>
+QWEN4_TOOL_RESPONSE_CLOSE_TOKEN_ID = 248067  # </tool_response>
+QWEN4_THINK_OPEN_TOKEN_ID = 248068  # <think>
+QWEN4_THINK_CLOSE_TOKEN_ID = 248069  # </think>
+QWEN4_REASONING_EFFORTS: tuple[str, ...] = ("xhigh", "high", "low", "off")
 
 XML_STOP_TOKEN_STRINGS: tuple[str, ...] = (
     "<|im_end|>",
@@ -243,6 +271,17 @@ INKLING2_SMALL_LAYOUT = MoERoutingLayout(
     mxfp8_layer_ids=tuple(range(40, 48)),
 )
 QWEN35_MOE_35B_LAYOUT = MoERoutingLayout(
+    num_hidden_layers=40,
+    core_start=0,
+    core_end=0,
+    num_passes=1,
+    num_experts=256,
+    num_experts_per_tok=8,
+    moe_layer_ids=None,
+    nvfp4_layer_ids=(),
+    mxfp8_layer_ids=(),
+)
+QWEN4_MOE_35B_LAYOUT = MoERoutingLayout(
     num_hidden_layers=40,
     core_start=0,
     core_end=0,
@@ -444,8 +483,36 @@ def _extract_chat_template_text(processor_or_template: Any) -> str | None:
     return None
 
 
+def is_native_qwen4_processor(processor_or_tokenizer: Any) -> bool:
+    """Return True when ``processor_or_tokenizer`` implements Qwen4's native chat encoder API."""
+    if processor_or_tokenizer is None:
+        return False
+    cls_name = type(processor_or_tokenizer).__name__
+    if cls_name in ("Qwen4VLProcessor", "Qwen4Tokenizer"):
+        return True
+    tok = getattr(processor_or_tokenizer, "tokenizer", None)
+    if tok is not None and type(tok).__name__ == "Qwen4Tokenizer":
+        return True
+    if callable(getattr(processor_or_tokenizer, "tokenize_segment", None)):
+        return True
+    if tok is not None and callable(getattr(tok, "tokenize_segment", None)):
+        return True
+    if callable(getattr(processor_or_tokenizer, "normalize_messages", None)) and callable(
+        getattr(processor_or_tokenizer, "apply_chat_template", None)
+    ):
+        return True
+    return False
+
+
 def inspect_chat_template_capabilities(processor_or_template: Any) -> dict[str, bool]:
-    """Detect whether a chat template references ``reasoning_effort``, ``enable_thinking``, etc."""
+    """Detect whether a chat template or native encoder accepts thinking / effort kwargs."""
+    if is_native_qwen4_processor(processor_or_template):
+        return {
+            "known": True,
+            "accepts_reasoning_effort": True,
+            "accepts_enable_thinking": True,
+            "accepts_preserve_thinking": True,
+        }
     text = _extract_chat_template_text(processor_or_template)
     if text is None:
         return {
@@ -519,6 +586,127 @@ def build_qwen35_multiturn_prompt(
         fb_text = str(turn["feedback_text"])
         parts.append(f"<|im_start|>user\n{fb_prefix}{fb_text}<|im_end|>\n")
     think_suffix = "<think>\n" if enable_thinking else "<think>\n\n</think>\n\n"
+    parts.append(f"<|im_start|>assistant\n{think_suffix}")
+    return "".join(parts), extra_images
+
+
+def build_qwen4_prompt(
+    user_prompt: str,
+    *,
+    enable_thinking: bool = True,
+    reasoning_effort: str | float | int | None = None,
+    include_image: bool = True,
+    image_count: int | None = None,
+    system_prompt: str | None = None,
+    tool_declarations: Sequence[Mapping[str, Any]] | None = None,
+) -> str:
+    """Build Qwen4 single-turn prompt matching ``encoding_qwen4.py`` (tight ``<think>``)."""
+    eff = normalize_qwen4_reasoning_effort(reasoning_effort, enable_thinking=enable_thinking)
+    think_on = eff != "off" if eff is not None else bool(enable_thinking)
+    parts: list[str] = []
+    if system_prompt or tool_declarations:
+        sys_chunks: list[str] = []
+        if system_prompt:
+            sys_chunks.append(system_prompt)
+        if tool_declarations:
+            tools_lines = [
+                "# Tools\n\n"
+                "You may call one or more functions to assist with the user query.\n\n"
+                "You are provided with function signatures within <tools></tools> XML tags:\n"
+                "<tools>"
+            ]
+            for td in tool_declarations:
+                tools_lines.append(json.dumps(dict(td), ensure_ascii=False))
+            tools_lines.append("</tools>")
+            sys_chunks.append("\n".join(tools_lines))
+        parts.append("<|im_start|>system\n" + "\n\n".join(sys_chunks) + "<|im_end|>\n")
+    n_imgs = int(image_count) if image_count is not None else (1 if include_image else 0)
+    img_prefix = "<|vision_start|><|image_pad|><|vision_end|>" * max(0, n_imgs)
+    think_suffix = "<think>" if think_on else "<think></think>"
+    parts.append(
+        f"<|im_start|>user\n{img_prefix}{user_prompt}<|im_end|>\n"
+        f"<|im_start|>assistant\n{think_suffix}"
+    )
+    return "".join(parts)
+
+
+def build_qwen4_multiturn_prompt(
+    initial_prompt: str,
+    history: Sequence[Mapping[str, Any]] = (),
+    *,
+    enable_thinking: bool = True,
+    reasoning_effort: str | float | int | None = None,
+    include_initial_image: bool = True,
+    initial_image_count: int | None = None,
+    system_prompt: str | None = None,
+    tool_declarations: Sequence[Mapping[str, Any]] | None = None,
+) -> tuple[str, list[str]]:
+    """Build Qwen4 multi-turn prompt supporting tool turns and visual tool observations."""
+    eff = normalize_qwen4_reasoning_effort(reasoning_effort, enable_thinking=enable_thinking)
+    think_on = eff != "off" if eff is not None else bool(enable_thinking)
+    parts: list[str] = []
+    if system_prompt or tool_declarations:
+        sys_chunks: list[str] = []
+        if system_prompt:
+            sys_chunks.append(system_prompt)
+        if tool_declarations:
+            tools_lines = [
+                "# Tools\n\n"
+                "You may call one or more functions to assist with the user query.\n\n"
+                "You are provided with function signatures within <tools></tools> XML tags:\n"
+                "<tools>"
+            ]
+            for td in tool_declarations:
+                tools_lines.append(json.dumps(dict(td), ensure_ascii=False))
+            tools_lines.append("</tools>")
+            sys_chunks.append("\n".join(tools_lines))
+        parts.append("<|im_start|>system\n" + "\n\n".join(sys_chunks) + "<|im_end|>\n")
+    n_imgs = (
+        int(initial_image_count)
+        if initial_image_count is not None
+        else (1 if include_initial_image else 0)
+    )
+    img_prefix = "<|vision_start|><|image_pad|><|vision_end|>" * max(0, n_imgs)
+    parts.append(f"<|im_start|>user\n{img_prefix}{initial_prompt}<|im_end|>\n")
+    extra_images: list[str] = []
+    for turn in history:
+        is_tool = turn.get("tool_call") is not None or turn.get("tool_result") is not None
+        if is_tool:
+            tc = turn.get("tool_call")
+            tr = turn.get("tool_result")
+            thinking = turn.get("thinking")
+            if isinstance(tc, Mapping):
+                tc_name = str(tc.get("name") or turn.get("tool_name") or "tool")
+                tc_args = tc["args"] if "args" in tc else tc.get("arguments", {})
+                rendered_tc = format_qwen4_tool_call(tc_name, tc_args, thinking=thinking)
+            else:
+                rendered_tc = str(tc or "")
+                if thinking and "<think>" not in rendered_tc:
+                    rendered_tc = f"<think>{thinking}</think>{rendered_tc}"
+            if "<think>" not in rendered_tc:
+                rendered_tc = f"<think></think>{rendered_tc}"
+            parts.append(f"<|im_start|>assistant\n{rendered_tc}<|im_end|>\n")
+            fb_img = turn.get("feedback_image")
+            fb_img_prefix = ""
+            if fb_img:
+                fb_img_prefix = "<|vision_start|><|image_pad|><|vision_end|>"
+                extra_images.append(str(fb_img))
+            tr_body = tr if isinstance(tr, str) else json.dumps(tr, ensure_ascii=False)
+            parts.append(f"<|im_start|>tool\n{fb_img_prefix}{tr_body}\n<|im_end|>\n")
+            fb_text = turn.get("feedback_text")
+            if fb_text is not None and str(fb_text):
+                parts.append(f"<|im_start|>user\n{fb_text}<|im_end|>\n")
+        else:
+            reply = history_clean_text(turn)
+            parts.append(f"<|im_start|>assistant\n<think></think>{reply}<|im_end|>\n")
+            fb_img = turn.get("feedback_image")
+            fb_prefix = ""
+            if fb_img:
+                fb_prefix = "<|vision_start|><|image_pad|><|vision_end|>"
+                extra_images.append(str(fb_img))
+            fb_text = str(turn["feedback_text"])
+            parts.append(f"<|im_start|>user\n{fb_prefix}{fb_text}<|im_end|>\n")
+    think_suffix = "<think>" if think_on else "<think></think>"
     parts.append(f"<|im_start|>assistant\n{think_suffix}")
     return "".join(parts), extra_images
 
@@ -663,6 +851,7 @@ class ModelFamilyProtocol(Protocol):
         vllm_dir: Path | str,
         *,
         overwrite: bool = False,
+        allow_vision_lora: bool = False,
     ) -> dict[str, Any]: ...
 
     def verify_vllm_adapter_export(
@@ -670,7 +859,33 @@ class ModelFamilyProtocol(Protocol):
         vllm_dir: Path | str,
         *,
         expected_hf_dir: Path | str | None = None,
+        allow_vision_lora: bool | None = None,
     ) -> dict[str, Any]: ...
+
+    def parse_tool_calls(
+        self,
+        raw_text: str,
+        *,
+        prefilled_open_think: bool = False,
+    ) -> list[ParsedToolCall]: ...
+
+    def parse_tool_call(
+        self,
+        raw_text: str,
+        *,
+        prefilled_open_think: bool = False,
+    ) -> ParsedToolCall | None: ...
+
+    def format_tool_response(
+        self,
+        tool_name: str,
+        tool_result: Any,
+        *,
+        is_error: bool = False,
+        image_count: int = 0,
+        enable_thinking: bool = True,
+        include_image_pad: bool = False,
+    ) -> str: ...
 
 
 def _extract_first_int(cfg: Any, names: Sequence[str], default: int) -> int:
@@ -704,9 +919,12 @@ class ModelFamilyAdapter:
     image_marker_token_id: int | None = None
     image_pad_token_id: int | None = None
     image_end_token_id: int | None = None
+    video_pad_token_id: int | None = None
     min_image_pads: int = 4
     max_image_pads: int = 16384
     supports_preserve_thinking: bool = False
+    default_trust_remote_code: bool = False
+    reasoning_efforts: tuple[str, ...] = ()
 
     @property
     def family_name(self) -> str:
@@ -842,8 +1060,74 @@ class ModelFamilyAdapter:
         if enable_thinking is not None:
             return bool(enable_thinking)
         if reasoning_effort is not None:
+            if self.name == "qwen4_moe":
+                eff = normalize_qwen4_reasoning_effort(reasoning_effort)
+                return eff != "off"
+            if isinstance(reasoning_effort, str) and reasoning_effort.strip().lower() == "off":
+                return False
             return is_thinking_enabled(reasoning_effort, is_inkling=self.is_inkling)
         return True
+
+    def parse_tool_calls(
+        self,
+        raw_text: str,
+        *,
+        prefilled_open_think: bool = False,
+    ) -> list[ParsedToolCall]:
+        """Parse native tool calls from a raw model completion for this family."""
+        if self.is_inkling:
+            return parse_inkling_tool_calls(raw_text)
+        return parse_qwen4_tool_calls(raw_text, prefilled_open_think=prefilled_open_think)
+
+    def parse_tool_call(
+        self,
+        raw_text: str,
+        *,
+        prefilled_open_think: bool = False,
+    ) -> ParsedToolCall | None:
+        """Return the first native tool call in ``raw_text`` for this family, or ``None``."""
+        if self.is_inkling:
+            return parse_inkling_tool_call(raw_text)
+        return parse_qwen4_tool_call(raw_text, prefilled_open_think=prefilled_open_think)
+
+    def format_tool_response(
+        self,
+        tool_name: str,
+        tool_result: Any,
+        *,
+        is_error: bool = False,
+        image_count: int = 0,
+        enable_thinking: bool = True,
+        include_image_pad: bool = False,
+    ) -> str:
+        """Format a tool observation turn (with optional visual placeholders) for this family."""
+        n_imgs = max(0, int(image_count))
+        if self.is_inkling:
+            obs = format_inkling_tool_result(tool_name, tool_result, is_error=is_error)
+            if n_imgs > 0:
+                img_tok = (
+                    f"{INKLING_USER_MARKER}{INKLING_IMAGE_MARKER}{INKLING_IMAGE_PAD_TOKEN}"
+                    f"{INKLING_END_MESSAGE_TOKEN}"
+                    if include_image_pad
+                    else f"{INKLING_USER_MARKER}{INKLING_IMAGE_MARKER}{INKLING_END_MESSAGE_TOKEN}"
+                )
+                obs = obs + (img_tok * n_imgs)
+            return obs
+        if self.name == "glm5_next":
+            body = tool_result if isinstance(tool_result, str) else json.dumps(tool_result)
+            if is_error and not body.startswith("[tool_error"):
+                body = f"[tool_error:{tool_name.strip()}] {body}"
+            img_prefix = "<|begin_of_image|><|image|><|end_of_image|>" * n_imgs
+            think_prefix = "<think>\n" if enable_thinking else "<think></think>\n"
+            return f"<|observation|>\n{img_prefix}{body}\n<|assistant|>\n{think_prefix}"
+        return format_qwen4_tool_result(
+            tool_name,
+            tool_result,
+            is_error=is_error,
+            image_count=n_imgs,
+            enable_thinking=enable_thinking,
+            legacy_wrapper=(self.name != "qwen4_moe"),
+        )
 
     def build_vllm_prompt(
         self,
@@ -852,6 +1136,7 @@ class ModelFamilyAdapter:
         reasoning_effort: str | float | int | None = "0.2",
         enable_thinking: bool | None = None,
         include_image: bool = True,
+        image_count: int | None = None,
         prefill_direct_text: bool = False,
         system_prompt: str | None = None,
         tool_declarations: Sequence[Mapping[str, Any]] | None = None,
@@ -870,6 +1155,16 @@ class ModelFamilyAdapter:
         think_on = self.resolve_enable_thinking(
             reasoning_effort=reasoning_effort, enable_thinking=enable_thinking
         )
+        if self.name == "qwen4_moe":
+            return build_qwen4_prompt(
+                user_prompt,
+                enable_thinking=think_on,
+                reasoning_effort=reasoning_effort,
+                include_image=include_image,
+                image_count=image_count,
+                system_prompt=system_prompt,
+                tool_declarations=tool_declarations,
+            )
         if self.name == "glm5_next":
             return build_glm5_prompt(
                 user_prompt, enable_thinking=think_on, include_image=include_image
@@ -886,6 +1181,7 @@ class ModelFamilyAdapter:
         reasoning_effort: str | float | int | None = "0.2",
         enable_thinking: bool | None = None,
         include_initial_image: bool = True,
+        initial_image_count: int | None = None,
         system_prompt: str | None = None,
         tool_declarations: Sequence[Mapping[str, Any]] | None = None,
     ) -> tuple[str, list[str]]:
@@ -904,6 +1200,17 @@ class ModelFamilyAdapter:
         think_on = self.resolve_enable_thinking(
             reasoning_effort=reasoning_effort, enable_thinking=enable_thinking
         )
+        if self.name == "qwen4_moe":
+            return build_qwen4_multiturn_prompt(
+                initial_prompt,
+                history,
+                enable_thinking=think_on,
+                reasoning_effort=reasoning_effort,
+                include_initial_image=include_initial_image,
+                initial_image_count=initial_image_count,
+                system_prompt=system_prompt,
+                tool_declarations=tool_declarations,
+            )
         if self.name == "glm5_next":
             return build_glm5_multiturn_prompt(
                 initial_prompt,
@@ -1013,18 +1320,31 @@ class ModelFamilyAdapter:
         vllm_dir: Path | str,
         *,
         overwrite: bool = False,
+        allow_vision_lora: bool = False,
     ) -> dict[str, Any]:
         """Export a vLLM-ready adapter copy with verified manifest for this family."""
-        return export_vllm_adapter(hf_dir, vllm_dir, self.name, overwrite=overwrite)
+        return export_vllm_adapter(
+            hf_dir,
+            vllm_dir,
+            self.name,
+            overwrite=overwrite,
+            allow_vision_lora=allow_vision_lora,
+        )
 
     def verify_vllm_adapter_export(
         self,
         vllm_dir: Path | str,
         *,
         expected_hf_dir: Path | str | None = None,
+        allow_vision_lora: bool | None = None,
     ) -> dict[str, Any]:
         """Verify an exported vLLM adapter against this family."""
-        return verify_vllm_adapter_export(vllm_dir, self.name, expected_hf_dir=expected_hf_dir)
+        return verify_vllm_adapter_export(
+            vllm_dir,
+            self.name,
+            expected_hf_dir=expected_hf_dir,
+            allow_vision_lora=allow_vision_lora,
+        )
 
 
 INKLING2_LOOP_ADAPTER = ModelFamilyAdapter(
@@ -1127,6 +1447,34 @@ QWEN35_MOE_ADAPTER = ModelFamilyAdapter(
     supports_preserve_thinking=True,
 )
 
+QWEN4_MOE_ADAPTER = ModelFamilyAdapter(
+    name="qwen4_moe",
+    model_types=("qwen4_moe", "qwen4_moe_text"),
+    default_lora_preset="qwen4-attn-gdn-indexer-shared",
+    default_attn_implementation="sdpa",
+    is_moe=True,
+    is_inkling=False,
+    requires_vllm_key_remap=False,
+    stop_token_ids=QWEN4_STOP_TOKEN_IDS,
+    raw_completion_eos_token="<|im_end|>",
+    thinking_style="xml_think",
+    prefills_open_think_tag=True,
+    router_class_names=("Qwen4MoeTextTopKRouter",),
+    r3_scoring_func="softmax",
+    r3_cast_weights_to_logits_dtype=True,
+    r3_norm_topk_prob=True,
+    default_moe_layout=QWEN4_MOE_35B_LAYOUT,
+    image_marker_token_id=QWEN4_VISION_START_TOKEN_ID,
+    image_pad_token_id=QWEN4_IMAGE_PAD_TOKEN_ID,
+    image_end_token_id=QWEN4_VISION_END_TOKEN_ID,
+    video_pad_token_id=QWEN4_VIDEO_PAD_TOKEN_ID,
+    min_image_pads=4,
+    max_image_pads=16384,
+    supports_preserve_thinking=True,
+    default_trust_remote_code=True,
+    reasoning_efforts=QWEN4_REASONING_EFFORTS,
+)
+
 GLM5_NEXT_ADAPTER = ModelFamilyAdapter(
     name="glm5_next",
     model_types=("glm5_next", "glm5_next_text", "glm5_next_moe"),
@@ -1156,6 +1504,7 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilyAdapter] = {
     "inkling2_loop": INKLING2_LOOP_ADAPTER,
     "qwen3_5": QWEN35_ADAPTER,
     "qwen3_5_moe": QWEN35_MOE_ADAPTER,
+    "qwen4_moe": QWEN4_MOE_ADAPTER,
     "glm5_next": GLM5_NEXT_ADAPTER,
     "inkling2": INKLING2_ADAPTER,
 }
@@ -1252,6 +1601,84 @@ def resolve_model_family(
 # ---------------------------------------------------------------------------
 
 
+def resolve_trust_remote_code(
+    requested: bool | None = None,
+    *,
+    family: ModelFamilyAdapter | str | None = None,
+    config: Any | None = None,
+    weights_dir: str | Path | None = None,
+) -> bool:
+    """Resolve ``trust_remote_code``: explicit override wins, else ``True`` for ``qwen4_moe``."""
+    if requested is not None:
+        return bool(requested)
+    adapter: ModelFamilyAdapter | None = None
+    if isinstance(family, ModelFamilyAdapter):
+        adapter = family
+    elif isinstance(family, str) and family in MODEL_FAMILY_REGISTRY:
+        adapter = MODEL_FAMILY_REGISTRY[family]
+    if adapter is None:
+        adapter = detect_model_family(config, weights_dir=weights_dir)
+    return bool(adapter.default_trust_remote_code) if adapter is not None else False
+
+
+def normalize_qwen4_reasoning_effort(
+    reasoning_effort: str | float | int | None = None,
+    *,
+    enable_thinking: bool | None = None,
+) -> str | None:
+    """Normalize reasoning effort to Qwen4's native ``('xhigh', 'high', 'low', 'off')`` vocabulary.
+
+    Avoids ``Qwen4ChatEncoder.THINKING_MAPPING`` conflicts by resolving ``enable_thinking``
+    and ``reasoning_effort`` into a single canonical Qwen4 effort level.
+    """
+    if enable_thinking is False:
+        return "off"
+    if reasoning_effort is None:
+        return "low" if enable_thinking is True else None
+    if isinstance(reasoning_effort, bool):
+        raise ValueError("reasoning_effort cannot be a boolean")
+    if isinstance(reasoning_effort, (int, float)):
+        num = float(reasoning_effort)
+        if num <= 0.0:
+            resolved = "off"
+        elif num <= 0.4:
+            resolved = "low"
+        elif num <= 0.85:
+            resolved = "high"
+        else:
+            resolved = "xhigh"
+    elif isinstance(reasoning_effort, str):
+        key = reasoning_effort.strip().lower()
+        if not key:
+            raise ValueError("reasoning_effort cannot be empty")
+        alias_map = {
+            "off": "off",
+            "none": "off",
+            "minimal": "low",
+            "low": "low",
+            "medium": "high",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "xhigh",
+        }
+        if key in alias_map:
+            resolved = alias_map[key]
+        else:
+            try:
+                num = float(key)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Unsupported Qwen4 reasoning_effort {reasoning_effort!r}; "
+                    f"expected one of {QWEN4_REASONING_EFFORTS}"
+                ) from exc
+            resolved = normalize_qwen4_reasoning_effort(num, enable_thinking=None) or "low"
+    else:
+        raise ValueError(f"Unsupported reasoning_effort type: {type(reasoning_effort).__name__}")
+    if enable_thinking is True and resolved == "off":
+        return "low"
+    return resolved
+
+
 def resolve_inkling_effort(
     reasoning_effort: str | float | int | None = None,
     *,
@@ -1299,17 +1726,32 @@ def normalize_family_thinking_kwargs(
         effort = resolve_inkling_effort(reasoning_effort, enable_thinking=enable_thinking)
         return {"reasoning_effort": effort} if effort is not None else {}
 
+    if adapter.name == "qwen4_moe":
+        q4_effort = normalize_qwen4_reasoning_effort(
+            reasoning_effort, enable_thinking=enable_thinking
+        )
+        kwargs: dict[str, Any] = {}
+        if q4_effort is not None:
+            # Pass reasoning_effort ONLY (not conflicting enable_thinking) per encoding_qwen4.py
+            kwargs["reasoning_effort"] = q4_effort
+        if preserve_thinking is not None:
+            kwargs["preserve_thinking"] = bool(preserve_thinking)
+        return kwargs
+
     if enable_thinking is not None:
         thinking_on: bool | None = bool(enable_thinking)
     elif reasoning_effort is not None:
-        thinking_on = is_thinking_enabled(reasoning_effort, is_inkling=False)
+        if isinstance(reasoning_effort, str) and reasoning_effort.strip().lower() == "off":
+            thinking_on = False
+        else:
+            thinking_on = is_thinking_enabled(reasoning_effort, is_inkling=False)
     else:
         thinking_on = None
 
     caps = inspect_chat_template_capabilities(
         chat_template if chat_template is not None else processor
     )
-    kwargs: dict[str, Any] = {}
+    kwargs = {}
     if caps["known"]:
         if caps["accepts_enable_thinking"] and thinking_on is not None:
             kwargs["enable_thinking"] = thinking_on
@@ -1332,6 +1774,224 @@ def normalize_family_thinking_kwargs(
         if preserve_thinking is not None and adapter.supports_preserve_thinking:
             kwargs["preserve_thinking"] = bool(preserve_thinking)
     return kwargs
+
+
+def _resolve_qwen4_chat_encoder(processor: Any) -> Any | None:
+    """Return a ``Qwen4ChatEncoder`` instance when loaded via remote Qwen4 tokenizer code."""
+    tok = getattr(processor, "tokenizer", processor)
+    if tok is None:
+        return None
+    direct = getattr(tok, "chat_encoder", None)
+    if direct is not None and callable(getattr(direct, "to_tokens_and_labels", None)):
+        return direct
+    if not callable(getattr(tok, "tokenize_segment", None)):
+        return None
+    mod = inspect.getmodule(type(tok))
+    if mod is not None:
+        encoder_cls = getattr(mod, "Qwen4ChatEncoder", None)
+        if encoder_cls is not None:
+            try:
+                return encoder_cls(tok)
+            except Exception:
+                return None
+    return None
+
+
+def encode_qwen4_chat_tokens(
+    processor: Any,
+    messages: list[dict[str, Any]],
+    *,
+    reasoning_effort: str | float | int | None = None,
+    enable_thinking: bool | None = None,
+    preserve_thinking: bool | None = None,
+    tools: Sequence[Mapping[str, Any]] | None = None,
+    add_generation_prompt: bool = True,
+) -> list[int]:
+    """Tokenize a Qwen4 conversation natively via ``encoding_qwen4.py`` (anti-injection path).
+
+    Calls ``apply_chat_template(..., tokenize=True)`` on the native Qwen4 processor/tokenizer
+    (never re-tokenizing a flat rendered string!).
+    """
+    extra = normalize_family_thinking_kwargs(
+        QWEN4_MOE_ADAPTER,
+        processor=processor,
+        reasoning_effort=reasoning_effort,
+        enable_thinking=enable_thinking,
+        preserve_thinking=preserve_thinking,
+    )
+    tok = getattr(processor, "tokenizer", processor)
+    target = (
+        tok
+        if (tok is not None and callable(getattr(tok, "apply_chat_template", None)))
+        else processor
+    )
+    template_kwargs: dict[str, Any] = {
+        "tokenize": True,
+        "add_generation_prompt": bool(add_generation_prompt),
+        **extra,
+    }
+    if tools:
+        template_kwargs["tools"] = [dict(t) for t in tools]
+    filtered = _filter_apply_chat_template_kwargs(target, template_kwargs)
+    out = target.apply_chat_template(messages, **filtered)
+    if isinstance(out, Mapping) and "input_ids" in out:
+        out = out["input_ids"]
+    if hasattr(out, "tolist"):
+        out = out.tolist()
+    if isinstance(out, list) and out and isinstance(out[0], list):
+        out = out[0]
+    return [int(t) for t in out]
+
+
+def encode_qwen4_sft_tokens_and_labels(
+    processor: Any,
+    prompt_messages: list[dict[str, Any]],
+    target_text: str,
+    *,
+    reasoning_effort: str | float | int | None = None,
+    enable_thinking: bool | None = None,
+    raw_completion: bool = False,
+    preserve_thinking: bool | None = None,
+    tools: Sequence[Mapping[str, Any]] | None = None,
+    images: Sequence[Any] | None = None,
+    loss_mode: str = "assistant",
+    image_processor_kwargs: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Native token-space SFT encoder for Qwen4 (``encoding_qwen4.py`` + ``Qwen4VLProcessor``).
+
+    Preserves anti-injection segment boundaries and uses ``Qwen4ChatEncoder.to_tokens_and_labels``
+    when available, expanding visual placeholder pads via ``processor(input_ids=..., images=...)``
+    without re-tokenizing flat strings.
+    """
+    import torch
+
+    from nlop.data import build_loss_labels, build_mm_token_type_ids
+
+    extra = normalize_family_thinking_kwargs(
+        QWEN4_MOE_ADAPTER,
+        processor=processor,
+        reasoning_effort=reasoning_effort,
+        enable_thinking=enable_thinking,
+        preserve_thinking=preserve_thinking,
+    )
+    tok = getattr(processor, "tokenizer", processor)
+    tools_list = [dict(t) for t in tools] if tools else None
+    img_list = list(images) if images else []
+    proc_extra = dict(image_processor_kwargs or {})
+
+    prompt_ids_unexp = encode_qwen4_chat_tokens(
+        processor,
+        prompt_messages,
+        reasoning_effort=reasoning_effort,
+        enable_thinking=enable_thinking,
+        preserve_thinking=preserve_thinking,
+        tools=tools,
+        add_generation_prompt=True,
+    )
+
+    unexp_labels: list[int] | None = None
+    if raw_completion:
+        eos_token = QWEN4_MOE_ADAPTER.resolve_raw_completion_eos(processor)
+        completion_str = _append_family_eos(target_text, eos_token)
+        if callable(getattr(tok, "tokenize_segment", None)):
+            comp_ids = [int(t) for t in tok.tokenize_segment(completion_str, allow_special=True)]
+        else:
+            comp_ids = [int(t) for t in tok.encode(completion_str, add_special_tokens=False)]
+        full_ids_unexp = prompt_ids_unexp + comp_ids
+    else:
+        full_messages = [*prompt_messages, {"role": "assistant", "content": target_text}]
+        encoder = _resolve_qwen4_chat_encoder(processor)
+        if encoder is not None and loss_mode == "assistant":
+            enc_kwargs = {
+                "add_generation_prompt": False,
+                **{
+                    k: v
+                    for k, v in extra.items()
+                    if k in ("reasoning_effort", "enable_thinking", "preserve_thinking")
+                },
+            }
+            segs = encoder.encode(full_messages, tools=tools_list, **enc_kwargs)
+            full_ids_unexp, unexp_labels = encoder.to_tokens_and_labels(segs)
+            full_ids_unexp = [int(t) for t in full_ids_unexp]
+            unexp_labels = [int(t) for t in unexp_labels]
+        else:
+            full_ids_unexp = encode_qwen4_chat_tokens(
+                processor,
+                full_messages,
+                reasoning_effort=reasoning_effort,
+                enable_thinking=enable_thinking,
+                preserve_thinking=preserve_thinking,
+                tools=tools,
+                add_generation_prompt=False,
+            )
+            if full_ids_unexp[: len(prompt_ids_unexp)] != prompt_ids_unexp:
+                eos_token = QWEN4_MOE_ADAPTER.resolve_raw_completion_eos(processor)
+                close_prefix = (
+                    "</think>"
+                    if (extra.get("reasoning_effort") != "off" and "</think>" not in target_text)
+                    else ""
+                )
+                comp_str = _append_family_eos(close_prefix + target_text, eos_token)
+                if callable(getattr(tok, "tokenize_segment", None)):
+                    comp_ids = [int(t) for t in tok.tokenize_segment(comp_str, allow_special=True)]
+                else:
+                    comp_ids = [int(t) for t in tok.encode(comp_str, add_special_tokens=False)]
+                full_ids_unexp = prompt_ids_unexp + comp_ids
+
+    if img_list:
+        proc_prompt = processor(
+            input_ids=prompt_ids_unexp,
+            images=img_list,
+            return_tensors="pt",
+            **proc_extra,
+        )
+        proc_full = processor(
+            input_ids=full_ids_unexp,
+            images=img_list,
+            return_tensors="pt",
+            **proc_extra,
+        )
+        prompt_ids_exp = proc_prompt["input_ids"][0].tolist()
+        full_ids_exp = proc_full["input_ids"][0].tolist()
+        batch: dict[str, Any] = {k: v for k, v in proc_full.items()}
+        if batch.get("mm_token_type_ids") is None:
+            batch["mm_token_type_ids"] = build_mm_token_type_ids(
+                batch["input_ids"],
+                image_token_id=QWEN4_IMAGE_PAD_TOKEN_ID,
+                video_token_id=QWEN4_VIDEO_PAD_TOKEN_ID,
+            )
+    else:
+        prompt_ids_exp = prompt_ids_unexp
+        full_ids_exp = full_ids_unexp
+        batch = {
+            "input_ids": torch.tensor([full_ids_exp], dtype=torch.long),
+            "attention_mask": torch.ones((1, len(full_ids_exp)), dtype=torch.long),
+        }
+
+    if (
+        unexp_labels is not None
+        and loss_mode == "assistant"
+        and len(full_ids_exp) == len(unexp_labels)
+    ):
+        labels_list = unexp_labels
+        if sum(1 for tok_lbl in labels_list[1:] if tok_lbl != -100) <= 0:
+            labels_list = build_loss_labels(prompt_ids_exp, full_ids_exp, loss_mode=loss_mode)
+    elif unexp_labels is not None and loss_mode == "assistant" and img_list:
+        # Images live in the prompt prefix; preserve exact trailing completion labels from to_tokens_and_labels
+        delta = len(full_ids_exp) - len(full_ids_unexp)
+        tail_start = len(prompt_ids_unexp)
+        if delta >= 0 and full_ids_exp[tail_start + delta :] == full_ids_unexp[tail_start:]:
+            labels_list = ([-100] * (tail_start + delta)) + unexp_labels[tail_start:]
+        else:
+            labels_list = build_loss_labels(prompt_ids_exp, full_ids_exp, loss_mode=loss_mode)
+    else:
+        labels_list = build_loss_labels(prompt_ids_exp, full_ids_exp, loss_mode=loss_mode)
+
+    batch["labels"] = torch.tensor([labels_list], dtype=torch.long)
+    batch["prompt_token_count"] = len(prompt_ids_exp)
+    batch["total_token_count"] = len(full_ids_exp)
+    batch["supervised_tokens"] = sum(1 for tok_lbl in labels_list[1:] if tok_lbl != -100)
+    return batch
 
 
 def render_family_chat_prompt(
@@ -1468,10 +2128,15 @@ def render_family_sft_pair(
         return prompt_text, prompt_text + suffix
 
     if prompt_text.rstrip().endswith("<think>") and "</think>" not in target_text:
-        after_close = "\n\n" if adapter.name.startswith("qwen3_5") else "\n"
-        close_prefix = (
-            f"</think>{after_close}" if prompt_text.endswith("\n") else f"\n</think>{after_close}"
-        )
+        if adapter.name == "qwen4_moe":
+            close_prefix = "</think>"
+        else:
+            after_close = "\n\n" if adapter.name.startswith("qwen3_5") else "\n"
+            close_prefix = (
+                f"</think>{after_close}"
+                if prompt_text.endswith("\n")
+                else f"\n</think>{after_close}"
+            )
         completion = _append_family_eos(close_prefix + target_text, eos_token)
     else:
         completion = _avoid_boundary_newline_bpe_merge(
@@ -1576,8 +2241,10 @@ def build_family_hf_prompt_for_rl(
     processor: Any,
     user_prompt: str,
     include_image: bool,
+    image_count: int | None = None,
     reasoning_effort: str | float | int | None = "0.2",
     enable_thinking: bool | None = None,
+    preserve_thinking: bool | None = None,
     system_prompt: str | None = None,
     tool_declarations: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[str, str]:
@@ -1604,9 +2271,13 @@ def build_family_hf_prompt_for_rl(
         )
         return hf_prompt, vllm_prompt
 
-    content: Any = (
-        [{"type": "image"}, {"type": "text", "text": user_prompt}] if include_image else user_prompt
-    )
+    n_imgs = int(image_count) if image_count is not None else (1 if include_image else 0)
+    if n_imgs > 0:
+        content: Any = [{"type": "image"} for _ in range(n_imgs)] + [
+            {"type": "text", "text": user_prompt}
+        ]
+    else:
+        content = user_prompt
     messages: list[dict[str, Any]] = []
     if system_prompt:
         messages.append({"role": "system", "content": system_prompt})
@@ -1618,6 +2289,7 @@ def build_family_hf_prompt_for_rl(
         reasoning_effort=reasoning_effort,
         enable_thinking=enable_thinking,
         raw_completion=False,
+        preserve_thinking=preserve_thinking,
         tools=tool_declarations,
     )
     return rendered, rendered
@@ -1628,21 +2300,37 @@ def build_family_hf_prompt_for_rl(
 # ---------------------------------------------------------------------------
 
 
-def _assert_no_vision_keys(keys: Sequence[Any], *, context: str) -> None:
+def _assert_no_vision_keys(
+    keys: Sequence[Any],
+    *,
+    context: str,
+    allow_vision_lora: bool = False,
+) -> None:
     for key in keys:
         if not isinstance(key, str) or not key:
             raise ValueError(f"Invalid empty or non-string {context} entry: {key!r}")
+        if allow_vision_lora:
+            continue
         lower = key.lower()
         if "vision" in lower or "visual" in lower:
             raise ValueError(f"Vision key is not permitted in language {context}: {key!r}")
 
 
-def _extract_native_target_modules(cfg: Mapping[str, Any], tensor_keys: Sequence[str]) -> list[str]:
+def _extract_native_target_modules(
+    cfg: Mapping[str, Any],
+    tensor_keys: Sequence[str],
+    *,
+    allow_vision_lora: bool = False,
+) -> list[str]:
     modules_to_save = cfg.get("modules_to_save")
     if isinstance(modules_to_save, str):
-        _assert_no_vision_keys([modules_to_save], context="modules_to_save")
+        _assert_no_vision_keys(
+            [modules_to_save], context="modules_to_save", allow_vision_lora=allow_vision_lora
+        )
     elif isinstance(modules_to_save, Sequence):
-        _assert_no_vision_keys(list(modules_to_save), context="modules_to_save")
+        _assert_no_vision_keys(
+            list(modules_to_save), context="modules_to_save", allow_vision_lora=allow_vision_lora
+        )
     elif modules_to_save is not None:
         raise ValueError("adapter_config.json modules_to_save must be a sequence, string, or null")
 
@@ -1662,7 +2350,7 @@ def _extract_native_target_modules(cfg: Mapping[str, Any], tensor_keys: Sequence
         raise ValueError("adapter_config.json target_modules must be a sequence, string, or null")
     if not items:
         raise ValueError("adapter_config.json target_modules cannot be empty")
-    _assert_no_vision_keys(items, context="target_modules")
+    _assert_no_vision_keys(items, context="target_modules", allow_vision_lora=allow_vision_lora)
     return sorted(set(items))
 
 
@@ -1672,6 +2360,7 @@ def _export_native_hf_peft_passthrough(
     adapter: ModelFamilyAdapter,
     *,
     overwrite: bool = False,
+    allow_vision_lora: bool = False,
 ) -> dict[str, Any]:
     source_dir = Path(hf_dir)
     dest_dir = Path(vllm_dir)
@@ -1693,11 +2382,17 @@ def _export_native_hf_peft_passthrough(
         raise ValueError("adapter_config.json must contain a JSON object")
 
     tensors, _metadata, payload = _parse_safetensors_bytes(source_weights_bytes)
-    _assert_no_vision_keys(list(tensors.keys()), context="LoRA tensor key")
-    recorded_targets = _extract_native_target_modules(cfg, list(tensors.keys()))
+    _assert_no_vision_keys(
+        list(tensors.keys()),
+        context="LoRA tensor key",
+        allow_vision_lora=allow_vision_lora,
+    )
+    recorded_targets = _extract_native_target_modules(
+        cfg, list(tensors.keys()), allow_vision_lora=allow_vision_lora
+    )
 
     payload_sha256 = hashlib.sha256(payload).hexdigest()
-    manifest = {
+    manifest: dict[str, Any] = {
         "schema_version": _EXPORT_MANIFEST_SCHEMA,
         "format": NATIVE_VLLM_EXPORT_FORMAT,
         "model_family": adapter.name,
@@ -1727,6 +2422,8 @@ def _export_native_hf_peft_passthrough(
             },
         },
     }
+    if allow_vision_lora:
+        manifest["allow_vision_lora"] = True
     manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
     dest_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -1758,6 +2455,7 @@ def _verify_native_hf_peft_passthrough(
     *,
     expected_hf_dir: Path | str | None = None,
     expected_family: ModelFamilyAdapter | None = None,
+    allow_vision_lora: bool | None = None,
 ) -> dict[str, Any]:
     root = Path(vllm_dir)
     if root.is_symlink() or not root.is_dir():
@@ -1781,6 +2479,12 @@ def _verify_native_hf_peft_passthrough(
             f"Export manifest model_family {manifest.get('model_family')!r} disagrees with "
             f"expected {expected_family.name!r}"
         )
+
+    effective_allow_vision = (
+        bool(manifest.get("allow_vision_lora", False))
+        if allow_vision_lora is None
+        else bool(allow_vision_lora)
+    )
 
     output_files = manifest.get("output_files")
     expected_members = {"adapter_model.safetensors", "adapter_config.json"}
@@ -1811,12 +2515,18 @@ def _verify_native_hf_peft_passthrough(
         "payload_sha256"
     ):
         raise ValueError("Exported adapter tensor payload digest disagrees with manifest")
-    _assert_no_vision_keys(list(tensors.keys()), context="exported adapter key")
+    _assert_no_vision_keys(
+        list(tensors.keys()),
+        context="exported adapter key",
+        allow_vision_lora=effective_allow_vision,
+    )
 
     cfg = json.loads(raw_files["adapter_config.json"].decode("utf-8"))
     if not isinstance(cfg, dict):
         raise ValueError("Exported adapter_config.json must be a JSON object")
-    recorded_targets = _extract_native_target_modules(cfg, list(tensors.keys()))
+    recorded_targets = _extract_native_target_modules(
+        cfg, list(tensors.keys()), allow_vision_lora=effective_allow_vision
+    )
     if manifest.get("target_modules") != recorded_targets:
         raise ValueError("Exported adapter target_modules disagrees with manifest")
 
@@ -1847,6 +2557,7 @@ def _verify_native_hf_peft_passthrough(
         "target_modules": recorded_targets,
         "payload_sha256": manifest["payload_sha256"],
         "manifest_sha256": _sha256_bytes(manifest_bytes),
+        "allow_vision_lora": effective_allow_vision,
     }
 
 
@@ -1856,12 +2567,19 @@ def export_vllm_adapter(
     family: ModelFamilyAdapter | str,
     *,
     overwrite: bool = False,
+    allow_vision_lora: bool = False,
 ) -> dict[str, Any]:
     """Export a vLLM-ready adapter copy with verified manifest for any supported family."""
     adapter = get_model_family(family)
     if adapter.requires_vllm_key_remap:
         return remap_hf_lora_to_vllm(hf_dir, vllm_dir, overwrite=overwrite)
-    return _export_native_hf_peft_passthrough(hf_dir, vllm_dir, adapter, overwrite=overwrite)
+    return _export_native_hf_peft_passthrough(
+        hf_dir,
+        vllm_dir,
+        adapter,
+        overwrite=overwrite,
+        allow_vision_lora=allow_vision_lora,
+    )
 
 
 def verify_vllm_adapter_export(
@@ -1869,6 +2587,7 @@ def verify_vllm_adapter_export(
     family: ModelFamilyAdapter | str | None = None,
     *,
     expected_hf_dir: Path | str | None = None,
+    allow_vision_lora: bool | None = None,
 ) -> dict[str, Any]:
     """Verify an exported vLLM adapter (Inkling remap, native pass-through, or registered ext)."""
     adapter = get_model_family(family) if family is not None else None
@@ -1905,6 +2624,9 @@ def verify_vllm_adapter_export(
         return {"format": INKLING_VLLM_EXPORT_FORMAT, **result}
     if fmt == NATIVE_VLLM_EXPORT_FORMAT:
         return _verify_native_hf_peft_passthrough(
-            vllm_dir, expected_hf_dir=expected_hf_dir, expected_family=adapter
+            vllm_dir,
+            expected_hf_dir=expected_hf_dir,
+            expected_family=adapter,
+            allow_vision_lora=allow_vision_lora,
         )
     raise ValueError(f"Unsupported vLLM adapter export manifest format: {fmt!r}")
