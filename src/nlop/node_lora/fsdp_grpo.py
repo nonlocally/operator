@@ -1250,13 +1250,23 @@ def run_node_multiturn_rollout_step(
                             "done": False,
                         }
                     else:
-                        tool_resp = _invoke_tool_callback(
-                            tool_executor,
-                            tool_name=cur_call.name,
-                            args=cur_call.args,
-                            task_id=traj["task_id"],
-                            turn=turn,
-                        )
+                        try:
+                            tool_resp = _invoke_tool_callback(
+                                tool_executor,
+                                tool_name=cur_call.name,
+                                args=cur_call.args,
+                                task_id=traj["task_id"],
+                                turn=turn,
+                            )
+                        except Exception as exc:
+                            if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower():
+                                tool_resp = {
+                                    "ok": False,
+                                    "output": f"Tool execution timed out: {exc}",
+                                    "done": False,
+                                }
+                            else:
+                                raise
                     obs_images = materialize_tool_response_images(
                         tool_resp,
                         scratch_dir=step_ipc_dir / "tool_images",
