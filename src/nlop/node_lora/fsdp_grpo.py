@@ -1224,25 +1224,11 @@ def run_node_multiturn_rollout_step(
                 all_obs_images: list[Path] = []
                 tool_msg_parts: list[str] = []
                 tool_turn_msgs: list[dict[str, Any]] = []
-                asst_tc_specs: list[dict[str, Any]] = []
                 any_done = False
                 last_tool_resp: dict[str, Any] = {}
 
                 for c_idx_in_turn, cur_call in enumerate(calls):
                     tc_id = f"call_{traj['candidate_id']}_t{turn}_{c_idx_in_turn}"
-                    asst_tc_specs.append(
-                        {
-                            "id": tc_id,
-                            "type": "function",
-                            "function": {
-                                "name": cur_call.name,
-                                "arguments": json.dumps(
-                                    cur_call.args if cur_call.valid_json else {},
-                                    ensure_ascii=False,
-                                ),
-                            },
-                        }
-                    )
                     if not cur_call.valid_json:
                         tool_resp = {
                             "ok": False,
@@ -1364,24 +1350,55 @@ def run_node_multiturn_rollout_step(
                     continue
 
                 obs_strs = [str(p) for p in all_obs_images]
-                if obs_strs:
-                    traj["image_paths"].extend(obs_strs)
-                    traj["tool_image_paths"].extend(obs_strs)
+                will_have_images = bool(traj["image_paths"] or obs_strs)
                 if adapter.name == "qwen4_moe":
                     parsed_prev = adapter.parse_thinking_trace(
                         raw_for_parse,
                         prefilled_open=bool(traj.get("prefilled_open", False)),
                     )
-                    vis_prefix = parsed_prev.final_text.split("<tool_call>")[0].strip()
+                    # Keep the exact raw `<tool_call>...</tool_call>` XML verbatim in `content`
+                    # (omitting `tool_calls`) so vLLM does NOT re-serialize JSON floats like
+                    # `0.80 -> 0.8` or reorder keys, preserving bit-exact token alignment with
+                    # `traj["cur_prompt_ids"]` on multimodal multi-turn continuations.
                     asst_turn_msg: dict[str, Any] = {
                         "role": "assistant",
-                        "content": vis_prefix,
-                        "tool_calls": asst_tc_specs,
+                        "content": parsed_prev.final_text,
                     }
                     if parsed_prev.thinking_text:
                         asst_turn_msg["reasoning_content"] = parsed_prev.thinking_text
+                    # Guard multimodal chat-template continuations against rare boundary
+                    # whitespace around `<think>`/`</think>` that vLLM's template `.strip()`s:
+                    # rather than crashing the batch on a 1-token whitespace strip, end only
+                    # that single trajectory cleanly before mutating image/token state.
+                    if will_have_images:
+                        raw_body = raw_for_parse
+                        for stop_str in ("<|im_end|>", "<|endoftext|>"):
+                            if raw_body.endswith(stop_str):
+                                raw_body = raw_body[: -len(stop_str)]
+                        if raw_body.startswith("<think>"):
+                            raw_body = raw_body[len("<think>") :]
+                        canon_body = (
+                            f"{parsed_prev.thinking_text}</think>{parsed_prev.final_text}"
+                            if parsed_prev.thinking_text
+                            else (
+                                f"</think>{parsed_prev.final_text}"
+                                if raw_body.startswith("</think>")
+                                else parsed_prev.final_text
+                            )
+                        )
+                        if raw_body != canon_body:
+                            traj["full_raw_chunks"].pop()
+                            traj["active"] = False
+                            traj["stop_reason"] = "multimodal_boundary_whitespace"
+                            continue
+                    if obs_strs:
+                        traj["image_paths"].extend(obs_strs)
+                        traj["tool_image_paths"].extend(obs_strs)
                     traj["messages"].append(asst_turn_msg)
                 else:
+                    if obs_strs:
+                        traj["image_paths"].extend(obs_strs)
+                        traj["tool_image_paths"].extend(obs_strs)
                     traj["messages"].append({"role": "assistant", "content": last_raw})
                 traj["messages"].extend(tool_turn_msgs)
 
