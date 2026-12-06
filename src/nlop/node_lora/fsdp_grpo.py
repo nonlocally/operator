@@ -1224,11 +1224,25 @@ def run_node_multiturn_rollout_step(
                 all_obs_images: list[Path] = []
                 tool_msg_parts: list[str] = []
                 tool_turn_msgs: list[dict[str, Any]] = []
+                asst_tc_specs: list[dict[str, Any]] = []
                 any_done = False
                 last_tool_resp: dict[str, Any] = {}
 
                 for c_idx_in_turn, cur_call in enumerate(calls):
                     tc_id = f"call_{traj['candidate_id']}_t{turn}_{c_idx_in_turn}"
+                    asst_tc_specs.append(
+                        {
+                            "id": tc_id,
+                            "type": "function",
+                            "function": {
+                                "name": cur_call.name,
+                                "arguments": json.dumps(
+                                    cur_call.args if cur_call.valid_json else {},
+                                    ensure_ascii=False,
+                                ),
+                            },
+                        }
+                    )
                     if not cur_call.valid_json:
                         tool_resp = {
                             "ok": False,
@@ -1356,41 +1370,52 @@ def run_node_multiturn_rollout_step(
                         raw_for_parse,
                         prefilled_open=bool(traj.get("prefilled_open", False)),
                     )
-                    # Keep the exact raw `<tool_call>...</tool_call>` XML verbatim in `content`
-                    # (omitting `tool_calls`) so vLLM does NOT re-serialize JSON floats like
-                    # `0.80 -> 0.8` or reorder keys, preserving bit-exact token alignment with
-                    # `traj["cur_prompt_ids"]` on multimodal multi-turn continuations.
+                    vis_prefix = parsed_prev.final_text.split("<tool_call>")[0].strip()
                     asst_turn_msg: dict[str, Any] = {
                         "role": "assistant",
-                        "content": parsed_prev.final_text,
+                        "content": vis_prefix,
+                        "tool_calls": asst_tc_specs,
                     }
                     if parsed_prev.thinking_text:
                         asst_turn_msg["reasoning_content"] = parsed_prev.thinking_text
-                    # Guard multimodal chat-template continuations against rare boundary
-                    # whitespace around `<think>`/`</think>` that vLLM's template `.strip()`s:
-                    # rather than crashing the batch on a 1-token whitespace strip, end only
-                    # that single trajectory cleanly before mutating image/token state.
-                    if will_have_images:
-                        raw_body = raw_for_parse
-                        for stop_str in ("<|im_end|>", "<|endoftext|>"):
-                            if raw_body.endswith(stop_str):
-                                raw_body = raw_body[: -len(stop_str)]
-                        if raw_body.startswith("<think>"):
-                            raw_body = raw_body[len("<think>") :]
-                        canon_body = (
-                            f"{parsed_prev.thinking_text}</think>{parsed_prev.final_text}"
-                            if parsed_prev.thinking_text
-                            else (
-                                f"</think>{parsed_prev.final_text}"
-                                if raw_body.startswith("</think>")
-                                else parsed_prev.final_text
-                            )
+                    # Multimodal Qwen4 continuations go through `/v1/chat/completions`, which
+                    # re-renders `tool_calls` using special `<tool_call>` tokens (248058/248059)
+                    # and canonical JSON formatting (e.g. `0.80 -> 0.8`). Pre-verify exact token
+                    # equality with the native Qwen4 chat template so a rare non-canonical float
+                    # or boundary whitespace in one rollout cleanly ends only that trajectory
+                    # instead of failing strict prompt-token alignment for the whole batch.
+                    if (
+                        will_have_images
+                        and processor is not None
+                        and is_native_qwen4_processor(processor)
+                    ):
+                        _probe_prefix = encode_qwen4_chat_tokens(
+                            processor,
+                            [{"role": "user", "content": ""}],
+                            reasoning_effort=reasoning_effort,
+                            enable_thinking=think_enabled,
+                            add_generation_prompt=True,
                         )
-                        if raw_body != canon_body:
-                            traj["full_raw_chunks"].pop()
-                            traj["active"] = False
-                            traj["stop_reason"] = "multimodal_boundary_whitespace"
-                            continue
+                        _probe_full = encode_qwen4_chat_tokens(
+                            processor,
+                            [{"role": "user", "content": ""}, asst_turn_msg],
+                            reasoning_effort=reasoning_effort,
+                            enable_thinking=think_enabled,
+                            add_generation_prompt=False,
+                        )
+                        if _probe_full[: len(_probe_prefix)] == _probe_prefix:
+                            _expected_asst_ids = list(_probe_full[len(_probe_prefix) :])
+                            if (
+                                _expected_asst_ids
+                                and _expected_asst_ids[-1] == 198
+                                and (not last_toks or int(last_toks[-1]) != 198)
+                            ):
+                                _expected_asst_ids = _expected_asst_ids[:-1]
+                            if [int(t) for t in last_toks] != _expected_asst_ids:
+                                traj["full_raw_chunks"].pop()
+                                traj["active"] = False
+                                traj["stop_reason"] = "multimodal_toolcall_noncanonical"
+                                continue
                     if obs_strs:
                         traj["image_paths"].extend(obs_strs)
                         traj["tool_image_paths"].extend(obs_strs)
