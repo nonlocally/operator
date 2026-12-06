@@ -71,7 +71,7 @@ cleanup() {
 }
 trap cleanup EXIT TERM INT
 
-# 1. Launch vLLM rollout server on GPUs VLLM_GPUS (NEVER pass --reasoning-parser for RL!)
+# 1. Launch vLLM rollout server on GPUs VLLM_GPUS (NEVER pass --reasoning-parser or HF_OVERLAY to vLLM!)
 VLLM_CMD=(
   vllm serve "${WEIGHTS_DIR}"
   --served-model-name qwen4-moe
@@ -79,9 +79,12 @@ VLLM_CMD=(
   --port "${VLLM_PORT}"
   --tensor-parallel-size "${VLLM_TP_SIZE}"
   --max-model-len "${MAX_LENGTH}"
+  --max-num-seqs "${VLLM_MAX_NUM_SEQS:-64}"
   --kv-cache-dtype "${KV_CACHE_DTYPE}"
   --gpu-memory-utilization "${VLLM_GPU_MEM_UTIL:-0.85}"
   --trust-remote-code
+  --enable-auto-tool-choice
+  --tool-call-parser qwen4
   --enable-return-routed-experts
   --enable-lora
   --max-loras 2

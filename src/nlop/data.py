@@ -234,7 +234,8 @@ def load_rows(
             if isinstance(raw_images, (str, bytes)) or not isinstance(raw_images, list):
                 raise ValueError(f"Row {row['id']} 'images' must be a list of relative image paths")
             if raw_image is not None and raw_image != "":
-                raise ValueError(f"Row {row['id']} cannot specify both 'image' and 'images'")
+                if not raw_images or raw_image != raw_images[0]:
+                    raise ValueError(f"Row {row['id']} cannot specify both 'image' and 'images'")
         if vision:
             assert data_dir is not None
             if raw_images is not None:

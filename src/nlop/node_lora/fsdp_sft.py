@@ -165,6 +165,12 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Reasoning effort (for GLM-5.3: strictly one of {'low', 'high', 'max'}; default 'low').",
     )
     parser.add_argument(
+        "--per-row-reasoning-effort",
+        action="store_true",
+        default=False,
+        help="Honor per-row 'reasoning_effort' when present (fallback to --reasoning-effort).",
+    )
+    parser.add_argument(
         "--raw-completion",
         action="store_true",
         help="Supervise raw thinking-trace completions (RFT) preserving/appending EOS.",
@@ -514,6 +520,89 @@ def _device_batch(batch: Mapping[str, Any], device: Any) -> dict[str, Any]:
     }
 
 
+def _prepare_qwen4_sft_messages(
+    row: Mapping[str, Any],
+    *,
+    vision: bool,
+    row_image_paths: Sequence[Any],
+) -> list[dict[str, Any]] | None:
+    """Normalize optional full multi-turn ``row['messages']`` for native Qwen4 SFT encoding."""
+    raw_messages = row.get("messages")
+    if not isinstance(raw_messages, list) or not raw_messages:
+        return None
+    if not any(isinstance(m, Mapping) and m.get("role") == "assistant" for m in raw_messages):
+        return None
+
+    normalized: list[dict[str, Any]] = []
+    explicit_img_slots = 0
+    for msg in raw_messages:
+        if not isinstance(msg, Mapping):
+            continue
+        role = str(msg.get("role") or "")
+        content = msg.get("content")
+        msg_imgs = msg.get("images")
+        has_msg_imgs = isinstance(msg_imgs, list) and len(msg_imgs) > 0
+        if has_msg_imgs and not vision:
+            raise ValueError(f"Non-vision row {row['id']} message cannot include 'images'")
+
+        if isinstance(content, list):
+            parts = [dict(p) if isinstance(p, Mapping) else p for p in content]
+            existing_imgs = sum(
+                1 for p in parts if isinstance(p, Mapping) and p.get("type") == "image"
+            )
+            if has_msg_imgs and existing_imgs == 0:
+                parts = [*({"type": "image"} for _ in msg_imgs), *parts]
+                explicit_img_slots += len(msg_imgs)
+            else:
+                explicit_img_slots += existing_imgs
+            norm_content: Any = parts
+        else:
+            text_val = "" if content is None else str(content)
+            if has_msg_imgs:
+                norm_content = [
+                    *({"type": "image"} for _ in msg_imgs),
+                    {"type": "text", "text": text_val},
+                ]
+                explicit_img_slots += len(msg_imgs)
+            else:
+                norm_content = text_val
+
+        out_msg: dict[str, Any] = {"role": role, "content": norm_content}
+        if msg.get("reasoning_content") is not None:
+            out_msg["reasoning_content"] = msg["reasoning_content"]
+        elif msg.get("reasoning") is not None:
+            out_msg["reasoning_content"] = msg["reasoning"]
+        if msg.get("tool_calls"):
+            out_msg["tool_calls"] = msg["tool_calls"]
+        if msg.get("tool_call_id") is not None:
+            out_msg["tool_call_id"] = msg["tool_call_id"]
+        if msg.get("name") is not None:
+            out_msg["name"] = msg["name"]
+        normalized.append(out_msg)
+
+    expected_imgs = len(row_image_paths) if vision else 0
+    if expected_imgs > 0 and explicit_img_slots == 0:
+        for out_msg in normalized:
+            if out_msg["role"] == "user":
+                c = out_msg["content"]
+                if isinstance(c, list):
+                    out_msg["content"] = [*({"type": "image"} for _ in range(expected_imgs)), *c]
+                else:
+                    out_msg["content"] = [
+                        *({"type": "image"} for _ in range(expected_imgs)),
+                        {"type": "text", "text": str(c)},
+                    ]
+                explicit_img_slots = expected_imgs
+                break
+
+    if expected_imgs != explicit_img_slots:
+        raise ValueError(
+            f"Row {row['id']}: message image placeholders ({explicit_img_slots}) disagree with "
+            f"row images ({expected_imgs})"
+        )
+    return normalized
+
+
 def encode_node_sft_example(
     row: Mapping[str, Any],
     processor: Any,
@@ -525,6 +614,7 @@ def encode_node_sft_example(
     raw_completion: bool = False,
     enable_thinking: bool | None = None,
     loss_mode: str = "assistant",
+    per_row_reasoning_effort: bool = False,
 ) -> dict[str, Any]:
     """Encode one SFT/RFT/CPT example with optional images and strict ``-100`` masking."""
     import torch
@@ -679,17 +769,36 @@ def encode_node_sft_example(
                 images.append(source.convert("RGB"))
 
     if use_native_qwen4_tokens:
+        eff_effort = reasoning_effort
+        if per_row_reasoning_effort:
+            raw_row_effort = row.get("reasoning_effort")
+            if isinstance(raw_row_effort, str) and raw_row_effort.strip():
+                eff_effort = normalize_qwen4_reasoning_effort(
+                    raw_row_effort, enable_thinking=enable_thinking
+                )
+        q4_full_messages = (
+            _prepare_qwen4_sft_messages(row, vision=vision, row_image_paths=image_paths)
+            if not raw_completion
+            else None
+        )
+        raw_rc = row.get("reasoning_content")
+        if not raw_rc:
+            raw_rc = row.get("thinking")
+        q4_rc = str(raw_rc).strip() if isinstance(raw_rc, str) and raw_rc.strip() else None
+        q4_preserve = True if (q4_full_messages is not None) else (False if history else None)
         q4_encoded = encode_qwen4_sft_tokens_and_labels(
             processor,
             prompt_messages,
             str(row["target"]),
-            reasoning_effort=reasoning_effort,
+            reasoning_effort=eff_effort,
             enable_thinking=enable_thinking,
             raw_completion=raw_completion,
-            preserve_thinking=False if history else None,
+            preserve_thinking=q4_preserve,
             tools=tool_declarations,
             images=images if has_any_image else None,
             loss_mode=loss_mode,
+            full_messages=q4_full_messages,
+            reasoning_content=q4_rc,
         )
         length = int(q4_encoded["total_token_count"])
         if length > max_length:
@@ -1197,6 +1306,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                         raw_completion=args.raw_completion,
                         enable_thinking=args.enable_thinking,
                         loss_mode=args.loss_mode,
+                        per_row_reasoning_effort=args.per_row_reasoning_effort,
                     )
                     # Drop unused duplicate prompt pixel_values to halve host RAM footprint.
                     encoded.pop("prompt", None)
@@ -1214,6 +1324,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 raw_completion=args.raw_completion,
                 enable_thinking=args.enable_thinking,
                 loss_mode=args.loss_mode,
+                per_row_reasoning_effort=args.per_row_reasoning_effort,
             )
             encoded.pop("prompt", None)
             eval_data.append(encoded)
@@ -1388,6 +1499,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                     raw_completion=args.raw_completion,
                     enable_thinking=args.enable_thinking,
                     loss_mode=args.loss_mode,
+                    per_row_reasoning_effort=args.per_row_reasoning_effort,
                 )
                 return {
                     "id": str(row_copy["id"]),
@@ -1509,6 +1621,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                             raw_completion=args.raw_completion,
                             enable_thinking=args.enable_thinking,
                             loss_mode=args.loss_mode,
+                            per_row_reasoning_effort=args.per_row_reasoning_effort,
                         )
                         encoded.pop("prompt", None)
                         batch_examples.append(encoded)
@@ -1557,14 +1670,49 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                     scaled = loss.nan_to_num(0.0) * 0.0
                 scaled.backward()
 
+            step_has_vision = any(bool(ex.get("has_image")) for ex in batch_examples)
             if lazy_mode:
                 del batch_examples, waves
 
-            local_nonfinite_grad = any(
-                p.grad is not None and not bool(torch.isfinite(_param_local_view(p.grad)).all())
-                for p in trainable.values()
-            )
-            local_missing_grad = any(p.grad is None for p in trainable.values())
+            nonfinite_grad_names = [
+                name
+                for name, p in trainable.items()
+                if p.grad is not None and not bool(torch.isfinite(_param_local_view(p.grad)).all())
+            ]
+            local_nonfinite_grad = bool(nonfinite_grad_names)
+            if local_nonfinite_grad:
+                import sys
+
+                print(
+                    f"[rank {rank}] Nonfinite LoRA gradients at step {step_idx} "
+                    f"({len(nonfinite_grad_names)} params, sample={nonfinite_grad_names[:5]})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+            def _is_optional_grad_param(param_name: str) -> bool:
+                low = param_name.lower()
+                if ".indexer." in low:
+                    return True
+                if not step_has_vision and ("vision" in low or "visual" in low):
+                    return True
+                return False
+
+            missing_grad_names = [
+                name
+                for name, p in trainable.items()
+                if p.grad is None and not _is_optional_grad_param(name)
+            ]
+            local_missing_grad = bool(missing_grad_names)
+            if local_missing_grad:
+                import sys
+
+                print(
+                    f"[rank {rank}] Missing LoRA gradients at step {step_idx} "
+                    f"({len(missing_grad_names)} params, sample={missing_grad_names[:5]})",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
             bad_flags = torch.tensor(
                 [

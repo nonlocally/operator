@@ -1797,6 +1797,37 @@ def _resolve_qwen4_chat_encoder(processor: Any) -> Any | None:
     return None
 
 
+def canonicalize_qwen4_openai_tools(
+    tools: Sequence[Mapping[str, Any]] | None,
+) -> list[dict[str, Any]] | None:
+    """Canonicalize tool specs to exact OpenAI / vLLM-rs struct order for 0-drift token parity.
+
+    Rust ``vllm-frontend-rs`` serializes ``Tool`` as ``{"type": "function", "function": {"name",
+    "description", "parameters"}}`` with ``serde_json::Value`` (BTreeMap -> sorted keys) inside
+    ``parameters``. Canonicalizing both HF and vLLM-rs payloads to this exact key order guarantees
+    100% prompt_token_ids equality across engines.
+    """
+    if not tools:
+        return None
+    out: list[dict[str, Any]] = []
+    for t in tools:
+        if not isinstance(t, Mapping):
+            continue
+        raw_fn = t.get("function") if isinstance(t.get("function"), Mapping) else t
+        fn: dict[str, Any] = {}
+        if raw_fn.get("name") is not None:
+            fn["name"] = str(raw_fn["name"])
+        if raw_fn.get("description") is not None:
+            fn["description"] = str(raw_fn["description"])
+        if raw_fn.get("parameters") is not None:
+            fn["parameters"] = json.loads(json.dumps(raw_fn["parameters"], sort_keys=True))
+        for k in sorted(raw_fn):
+            if k not in ("name", "description", "parameters", "type"):
+                fn[k] = json.loads(json.dumps(raw_fn[k], sort_keys=True))
+        out.append({"type": "function", "function": fn})
+    return out or None
+
+
 def encode_qwen4_chat_tokens(
     processor: Any,
     messages: list[dict[str, Any]],
@@ -1830,8 +1861,9 @@ def encode_qwen4_chat_tokens(
         "add_generation_prompt": bool(add_generation_prompt),
         **extra,
     }
-    if tools:
-        template_kwargs["tools"] = [dict(t) for t in tools]
+    canon_tools = canonicalize_qwen4_openai_tools(tools)
+    if canon_tools:
+        template_kwargs["tools"] = canon_tools
     filtered = _filter_apply_chat_template_kwargs(target, template_kwargs)
     out = target.apply_chat_template(messages, **filtered)
     if isinstance(out, Mapping) and "input_ids" in out:
@@ -1841,6 +1873,59 @@ def encode_qwen4_chat_tokens(
     if isinstance(out, list) and out and isinstance(out[0], list):
         out = out[0]
     return [int(t) for t in out]
+
+
+def _align_qwen4_expanded_image_labels(
+    unexp_ids: Sequence[int],
+    unexp_labels: Sequence[int],
+    exp_ids: Sequence[int],
+    *,
+    image_pad_id: int = QWEN4_IMAGE_PAD_TOKEN_ID,
+    video_pad_id: int = QWEN4_VIDEO_PAD_TOKEN_ID,
+) -> list[int] | None:
+    """Align ``to_tokens_and_labels`` across expanded visual/video pad runs at any turn position."""
+    if len(unexp_ids) != len(unexp_labels):
+        return None
+    aligned: list[int] = []
+    i = 0
+    j = 0
+    n_unexp = len(unexp_ids)
+    n_exp = len(exp_ids)
+    media_ids = (int(image_pad_id), int(video_pad_id))
+    while i < n_unexp:
+        u_tok_i = int(unexp_ids[i])
+        if u_tok_i in media_ids:
+            u_run = 0
+            while i < n_unexp and int(unexp_ids[i]) == u_tok_i:
+                i += 1
+                u_run += 1
+            e_run = 0
+            while j < n_exp and int(exp_ids[j]) == u_tok_i:
+                aligned.append(-100)
+                j += 1
+                e_run += 1
+            if e_run < u_run:
+                return None
+        else:
+            if j >= n_exp or int(exp_ids[j]) != u_tok_i:
+                return None
+            aligned.append(int(unexp_labels[i]))
+            i += 1
+            j += 1
+    if j != n_exp:
+        return None
+    return aligned
+
+
+def _count_message_image_placeholders(messages: Sequence[Mapping[str, Any]]) -> int:
+    count = 0
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, Mapping) and part.get("type") == "image":
+                    count += 1
+    return count
 
 
 def encode_qwen4_sft_tokens_and_labels(
@@ -1856,12 +1941,15 @@ def encode_qwen4_sft_tokens_and_labels(
     images: Sequence[Any] | None = None,
     loss_mode: str = "assistant",
     image_processor_kwargs: Mapping[str, Any] | None = None,
+    full_messages: list[dict[str, Any]] | None = None,
+    reasoning_content: str | None = None,
 ) -> dict[str, Any]:
     """Native token-space SFT encoder for Qwen4 (``encoding_qwen4.py`` + ``Qwen4VLProcessor``).
 
     Preserves anti-injection segment boundaries and uses ``Qwen4ChatEncoder.to_tokens_and_labels``
     when available, expanding visual placeholder pads via ``processor(input_ids=..., images=...)``
-    without re-tokenizing flat strings.
+    without re-tokenizing flat strings. Supports single-turn ``reasoning_content`` and full
+    multi-turn ``full_messages`` conversations (including tool calls and mid-conversation images).
     """
     import torch
 
@@ -1875,13 +1963,22 @@ def encode_qwen4_sft_tokens_and_labels(
         preserve_thinking=preserve_thinking,
     )
     tok = getattr(processor, "tokenizer", processor)
-    tools_list = [dict(t) for t in tools] if tools else None
+    tools_list = canonicalize_qwen4_openai_tools(tools)
     img_list = list(images) if images else []
     proc_extra = dict(image_processor_kwargs or {})
 
+    effective_prompt_messages = prompt_messages
+    if full_messages is not None and not raw_completion:
+        first_asst = next(
+            (i for i, m in enumerate(full_messages) if m.get("role") == "assistant"),
+            len(full_messages),
+        )
+        if first_asst > 0:
+            effective_prompt_messages = list(full_messages[:first_asst])
+
     prompt_ids_unexp = encode_qwen4_chat_tokens(
         processor,
-        prompt_messages,
+        effective_prompt_messages,
         reasoning_effort=reasoning_effort,
         enable_thinking=enable_thinking,
         preserve_thinking=preserve_thinking,
@@ -1899,7 +1996,13 @@ def encode_qwen4_sft_tokens_and_labels(
             comp_ids = [int(t) for t in tok.encode(completion_str, add_special_tokens=False)]
         full_ids_unexp = prompt_ids_unexp + comp_ids
     else:
-        full_messages = [*prompt_messages, {"role": "assistant", "content": target_text}]
+        if full_messages is not None:
+            conv_messages = full_messages
+        else:
+            asst_msg: dict[str, Any] = {"role": "assistant", "content": target_text}
+            if reasoning_content and str(reasoning_content).strip():
+                asst_msg["reasoning_content"] = str(reasoning_content).strip()
+            conv_messages = [*prompt_messages, asst_msg]
         encoder = _resolve_qwen4_chat_encoder(processor)
         if encoder is not None and loss_mode == "assistant":
             enc_kwargs = {
@@ -1910,14 +2013,14 @@ def encode_qwen4_sft_tokens_and_labels(
                     if k in ("reasoning_effort", "enable_thinking", "preserve_thinking")
                 },
             }
-            segs = encoder.encode(full_messages, tools=tools_list, **enc_kwargs)
+            segs = encoder.encode(conv_messages, tools=tools_list, **enc_kwargs)
             full_ids_unexp, unexp_labels = encoder.to_tokens_and_labels(segs)
             full_ids_unexp = [int(t) for t in full_ids_unexp]
             unexp_labels = [int(t) for t in unexp_labels]
         else:
             full_ids_unexp = encode_qwen4_chat_tokens(
                 processor,
-                full_messages,
+                conv_messages,
                 reasoning_effort=reasoning_effort,
                 enable_thinking=enable_thinking,
                 preserve_thinking=preserve_thinking,
@@ -1939,19 +2042,25 @@ def encode_qwen4_sft_tokens_and_labels(
                 full_ids_unexp = prompt_ids_unexp + comp_ids
 
     if img_list:
-        proc_prompt = processor(
-            input_ids=prompt_ids_unexp,
-            images=img_list,
-            return_tensors="pt",
-            **proc_extra,
-        )
+        n_prompt_imgs = _count_message_image_placeholders(effective_prompt_messages)
+        if n_prompt_imgs <= 0:
+            n_prompt_imgs = sum(1 for t in prompt_ids_unexp if int(t) == QWEN4_IMAGE_PAD_TOKEN_ID)
+        if n_prompt_imgs > 0:
+            proc_prompt = processor(
+                input_ids=prompt_ids_unexp,
+                images=img_list[:n_prompt_imgs],
+                return_tensors="pt",
+                **proc_extra,
+            )
+            prompt_ids_exp = proc_prompt["input_ids"][0].tolist()
+        else:
+            prompt_ids_exp = prompt_ids_unexp
         proc_full = processor(
             input_ids=full_ids_unexp,
             images=img_list,
             return_tensors="pt",
             **proc_extra,
         )
-        prompt_ids_exp = proc_prompt["input_ids"][0].tolist()
         full_ids_exp = proc_full["input_ids"][0].tolist()
         batch: dict[str, Any] = {k: v for k, v in proc_full.items()}
         if batch.get("mm_token_type_ids") is None:
@@ -1977,13 +2086,25 @@ def encode_qwen4_sft_tokens_and_labels(
         if sum(1 for tok_lbl in labels_list[1:] if tok_lbl != -100) <= 0:
             labels_list = build_loss_labels(prompt_ids_exp, full_ids_exp, loss_mode=loss_mode)
     elif unexp_labels is not None and loss_mode == "assistant" and img_list:
-        # Images live in the prompt prefix; preserve exact trailing completion labels from to_tokens_and_labels
-        delta = len(full_ids_exp) - len(full_ids_unexp)
-        tail_start = len(prompt_ids_unexp)
-        if delta >= 0 and full_ids_exp[tail_start + delta :] == full_ids_unexp[tail_start:]:
-            labels_list = ([-100] * (tail_start + delta)) + unexp_labels[tail_start:]
+        aligned = _align_qwen4_expanded_image_labels(
+            full_ids_unexp,
+            unexp_labels,
+            full_ids_exp,
+            image_pad_id=QWEN4_IMAGE_PAD_TOKEN_ID,
+            video_pad_id=QWEN4_VIDEO_PAD_TOKEN_ID,
+        )
+        if aligned is not None:
+            for p_idx in range(min(len(aligned), len(prompt_ids_exp))):
+                aligned[p_idx] = -100
+        if aligned is not None and sum(1 for tok_lbl in aligned[1:] if tok_lbl != -100) > 0:
+            labels_list = aligned
         else:
-            labels_list = build_loss_labels(prompt_ids_exp, full_ids_exp, loss_mode=loss_mode)
+            delta = len(full_ids_exp) - len(full_ids_unexp)
+            tail_start = len(prompt_ids_unexp)
+            if delta >= 0 and full_ids_exp[tail_start + delta :] == full_ids_unexp[tail_start:]:
+                labels_list = ([-100] * (tail_start + delta)) + unexp_labels[tail_start:]
+            else:
+                labels_list = build_loss_labels(prompt_ids_exp, full_ids_exp, loss_mode=loss_mode)
     else:
         labels_list = build_loss_labels(prompt_ids_exp, full_ids_exp, loss_mode=loss_mode)
 

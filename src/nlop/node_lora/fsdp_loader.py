@@ -145,15 +145,6 @@ def _default_linear_predicate() -> Callable[[Any], bool]:
 QWEN4_FP32_STRICT_PATTERNS: tuple[str, ...] = (
     "linear_attn.A_log",
     "linear_attn.dt_bias",
-    "A_log",
-    "dt_bias",
-    "hyper_connection",
-    "gated_residual",
-    "input_layernorm",
-    "post_attention_layernorm",
-    "q_norm",
-    "k_norm",
-    "norm",
 )
 
 
@@ -965,7 +956,7 @@ def _install_cpu_embedding_offload_hooks(emb_mod: Any) -> None:
 def _materialize_and_reattach_ple_embeddings(
     detached: list[tuple[str, Any, Any]],
     *,
-    pin_memory: bool = True,
+    pin_memory: bool = False,
 ) -> dict[str, Any]:
     """Materialize detached PLE ``ngram_embedding`` tables on CPU RAM (pinned if CUDA available)."""
     import torch
@@ -1110,6 +1101,31 @@ def load_qwen4_checkpoint_into_fsdp2(
                 f"FP8 tensor {src_key!r} is missing its corresponding _scale_inv tensor"
             )
         return tensor
+
+    def _prefetch_shards_to_page_cache(paths: list[Path], max_workers: int = 8) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _read_one(p: Path) -> None:
+            buf = bytearray(16 * 1024 * 1024)
+            with p.open("rb") as fh:
+                while fh.readinto(buf):
+                    pass
+
+        if not paths:
+            return
+        workers = max(1, min(max_workers, len(paths)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(_read_one, paths))
+
+    active_shards = [
+        ckpt_root / s
+        for s in shard_order
+        if (direct_by_shard.get(s) or ple_by_shard.get(s)) and (ckpt_root / s).is_file()
+    ]
+    if rank == 0 and len(active_shards) > 1:
+        _prefetch_shards_to_page_cache(active_shards, max_workers=8)
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        torch.distributed.barrier()
 
     for shard_name in shard_order:
         shard_direct = direct_by_shard.get(shard_name) or []
@@ -1817,7 +1833,7 @@ def build_fsdp2_lora_model(
         "ple_cpu_pinned": False,
     }
     if detached_ple:
-        ple_offload_stats = _materialize_and_reattach_ple_embeddings(detached_ple, pin_memory=True)
+        ple_offload_stats = _materialize_and_reattach_ple_embeddings(detached_ple, pin_memory=False)
 
     load_stats = spec.load_weights_into_fsdp2(
         model, model_path, device=device, config=config, rank=rank
@@ -3255,12 +3271,70 @@ INKLING2_NODE_LOADER = NodeModelLoaderSpec(
     use_chunked_lm_head=True,
 )
 
+
+def install_qwen4_fsdp_compat_patches(model: Any) -> dict[str, int]:
+    """Ensure FSDP2-wrapped Qwen4 MoE blocks never return a view tensor during training.
+
+    ``Qwen4MoeTextSparseMoeBlock.forward`` ends with ``expert_output.reshape(...)``, which
+    returns a view tensor. PyTorch FSDP2 warns that returning a view from a ``fully_shard``
+    module can drop its pre-backward hook and skip the all-gather during backward, leading to
+    corrupted/nonfinite gradients. Cloning view outputs when grad is enabled eliminates this.
+
+    IMPORTANT: Never patch ``Qwen4MoeTextDecoderLayer.forward`` as an instance attribute!
+    ``Qwen4MoeTextDecoderLayer`` inherits ``GradientCheckpointingLayer``, whose
+    ``__init_subclass__`` checks ``type(self).forward is forward_with_checkpointing``;
+    shadowing ``forward`` in ``mod.__dict__`` breaks gradient checkpointing once ``fully_shard``
+    dynamically subclasses the layer into ``FSDPQwen4MoeTextDecoderLayer``.
+    """
+    import types
+
+    import torch
+
+    patched = 0
+    for mod in model.modules():
+        cls_name = type(mod).__name__
+        if cls_name != "Qwen4MoeTextSparseMoeBlock":
+            continue
+        if getattr(mod, "_nlop_qwen4_view_clone_patched", False):
+            continue
+        orig_forward = mod.forward
+
+        def _make_safe_forward(fn: Any) -> Any:
+            def _safe_forward(self: Any, *args: Any, **kwargs: Any) -> Any:
+                out = fn(*args, **kwargs)
+                if not torch.is_grad_enabled():
+                    return out
+                if isinstance(out, torch.Tensor):
+                    return out.clone() if out._base is not None else out
+                if isinstance(out, tuple):
+                    changed = False
+                    items = []
+                    for item in out:
+                        if isinstance(item, torch.Tensor) and item._base is not None:
+                            items.append(item.clone())
+                            changed = True
+                        else:
+                            items.append(item)
+                    return tuple(items) if changed else out
+                return out
+
+            return _safe_forward
+
+        mod.forward = types.MethodType(_make_safe_forward(orig_forward), mod)
+        mod._nlop_qwen4_view_clone_patched = True
+        patched += 1
+    return {"qwen4_view_clone_patched": patched}
+
+
 QWEN4_MOE_NODE_LOADER = NodeModelLoaderSpec(
     family_name="qwen4_moe",
-    default_attn_implementation="sdpa",
+    # Eager attention avoids PyTorch 2.14 SM100 (B200) cuDNN SDPA backward NaNs on Qwen4's
+    # sparse top-k QSA attention mask (30/40 layers are linear GDN; verified live on 2xB200).
+    default_attn_implementation="eager",
     default_vision_attn_implementation="sdpa",
     select_lora_targets=select_qwen4_lora_targets,
     pre_build_patch=None,
+    post_peft_patch=install_qwen4_fsdp_compat_patches,
     load_weights_into_fsdp2=load_qwen4_checkpoint_into_fsdp2,
     export_vllm_adapter=export_qwen4_vllm_adapter,
     verify_vllm_adapter=verify_qwen4_vllm_adapter,

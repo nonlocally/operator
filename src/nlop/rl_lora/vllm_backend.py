@@ -433,9 +433,12 @@ def verify_prompt_token_alignment(
         (i for i, (a, b) in enumerate(zip(v_ids, h_ids)) if a != b),
         min(len(v_ids), len(h_ids)),
     )
+    lo = max(0, mismatch_idx - 2)
+    hi = mismatch_idx + 6
     raise VLLMRolloutError(
         f"Prompt token alignment failed: len(vllm)={len(v_ids)} vs len(hf)={len(h_ids)}, "
-        f"first mismatch at index {mismatch_idx}"
+        f"first mismatch at index {mismatch_idx} "
+        f"(vllm[{lo}:{hi}]={v_ids[lo:hi]} vs hf[{lo}:{hi}]={h_ids[lo:hi]})"
     )
 
 

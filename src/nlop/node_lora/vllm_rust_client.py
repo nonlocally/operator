@@ -648,7 +648,7 @@ def _validate_choice_tokens(
         )
     eos_observed = stop_pos is not None
     truncated = finish_reason == "length" or (not eos_observed and len(token_ids) == max_tokens)
-    if not eos_observed and not truncated and finish_reason != "stop":
+    if not eos_observed and not truncated and finish_reason not in ("stop", "tool_calls"):
         raise VLLMRolloutError(
             f"vLLM-rs stopped early (len={len(token_ids)} < max={max_tokens}) without EOS or "
             f"stop reason (finish_reason={finish_reason!r})"
@@ -668,6 +668,32 @@ def _strip_xml_think_markers(text: str) -> str:
             return cleaned
 
 
+def _reconstruct_tool_calls_xml(tool_calls: Any) -> str:
+    if not isinstance(tool_calls, list) or not tool_calls:
+        return ""
+    blocks: list[str] = []
+    for tc in tool_calls:
+        if not isinstance(tc, Mapping):
+            continue
+        fn = tc.get("function") if isinstance(tc.get("function"), Mapping) else tc
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        raw_args = fn.get("arguments")
+        if isinstance(raw_args, str):
+            try:
+                args_obj: Any = json.loads(raw_args) if raw_args.strip() else {}
+            except json.JSONDecodeError:
+                args_obj = {"raw": raw_args}
+        elif isinstance(raw_args, Mapping):
+            args_obj = dict(raw_args)
+        else:
+            args_obj = {}
+        payload = json.dumps({"name": name, "arguments": args_obj}, ensure_ascii=False)
+        blocks.append(f"<tool_call>\n{payload}\n</tool_call>")
+    return "\n".join(blocks)
+
+
 def _extract_choice_raw_text(choice: Mapping[str, Any], *, is_inkling: bool = False) -> str:
     msg = choice.get("message")
     if not isinstance(msg, Mapping):
@@ -677,6 +703,8 @@ def _extract_choice_raw_text(choice: Mapping[str, Any], *, is_inkling: bool = Fa
         raise VLLMRolloutError("vLLM-rs chat choice missing message object")
     content = msg.get("content")
     reasoning = msg.get("reasoning_content") or msg.get("reasoning")
+    tool_calls = msg.get("tool_calls")
+    tc_block = "" if is_inkling else _reconstruct_tool_calls_xml(tool_calls)
     has_content = isinstance(content, str) and bool(content.strip())
     if isinstance(reasoning, str) and reasoning:
         # RL servers must NOT use --reasoning-parser, but if a reasoning field appears,
@@ -694,11 +722,19 @@ def _extract_choice_raw_text(choice: Mapping[str, Any], *, is_inkling: bool = Fa
             safe_reasoning = _strip_xml_think_markers(reasoning)
             if safe_reasoning:
                 if has_content:
-                    return f"<think>{safe_reasoning}</think>\n{content}"
+                    base = f"<think>{safe_reasoning}</think>\n{content}"
+                    if tc_block and "<tool_call>" not in base:
+                        return f"{base}\n{tc_block}"
+                    return base
+                if tc_block:
+                    return f"<think>{safe_reasoning}</think>\n{tc_block}"
                 return f"<think>{safe_reasoning}"
     if content is None or (isinstance(content, str) and not content.strip()):
-        return ""
-    return str(content)
+        return tc_block
+    base = str(content)
+    if tc_block and "<tool_call>" not in base:
+        return f"{base}\n{tc_block}"
+    return base
 
 
 class VLLMRustClient:
@@ -935,7 +971,11 @@ class VLLMRustClient:
                 payload["chat_template_kwargs"] = chat_template_kwargs
             tools = task.get("tool_declarations") or task.get("tools")
             if tools:
-                payload["tools"] = [dict(t) for t in tools]
+                from nlop.model_families import canonicalize_qwen4_openai_tools
+
+                canon_tools = canonicalize_qwen4_openai_tools(tools)
+                if canon_tools:
+                    payload["tools"] = canon_tools
             if return_routed_experts:
                 payload["return_routed_experts"] = True
                 payload["routed_experts_prompt_start"] = 0

@@ -591,15 +591,15 @@ def test_qwen4_fsdp_loader_128shard_ple_numerical_order_mtp_drop_fp32_and_cpu_of
 
     model = _build_synthetic_qwen4_module()
 
-    # Check FP32 strict patterns keep A_log, dt_bias, hyper_connection, and norms in FP32
+    # Check FP32 strict patterns keep A_log and dt_bias in FP32 while linear weights stay BF16
     _cast_meta_model_dtypes(
         model,
         extra_patterns=QWEN4_FP32_STRICT_PATTERNS,
     )
     assert model.model.language_model.layers[0].linear_attn.A_log.dtype == torch.float32
     assert model.model.language_model.layers[0].linear_attn.dt_bias.dtype == torch.float32
-    assert model.model.language_model.layers[0].hyper_connection.alpha.dtype == torch.float32
-    assert model.model.language_model.layers[0].input_layernorm.weight.dtype == torch.float32
+    assert model.model.language_model.layers[0].hyper_connection.alpha.dtype == torch.bfloat16
+    assert model.model.language_model.layers[0].input_layernorm.weight.dtype == torch.bfloat16
     assert model.model.language_model.layers[1].self_attn.q_proj.weight.dtype == torch.bfloat16
 
     # Create a real checkpoint dir containing all persistent model parameters/buffers,
@@ -1717,3 +1717,175 @@ def test_qwen4_slurm_templates_exist_and_zero_leakage():
     assert "#SBATCH --signal=B:TERM@180" in preempt_text
     assert "--resume" in preempt_text
     assert "checkpoint-latest.json" in preempt_text
+
+
+def test_install_qwen4_fsdp_compat_patches_clones_moe_view_without_breaking_gc():
+    torch = pytest.importorskip("torch")
+    import functools
+
+    from nlop.node_lora.fsdp_loader import install_qwen4_fsdp_compat_patches
+
+    gc_calls: list[str] = []
+
+    class FakeGradientCheckpointingLayer(torch.nn.Module):
+        gradient_checkpointing = True
+
+        def __init_subclass__(cls, **kwargs):
+            super().__init_subclass__(**kwargs)
+            orig_fwd = cls.forward
+
+            @functools.wraps(orig_fwd)
+            def forward_with_checkpointing(self, *args, **kwargs):
+                is_outermost = type(self).forward is forward_with_checkpointing
+                if self.gradient_checkpointing and self.training and is_outermost:
+                    gc_calls.append(type(self).__name__)
+                return orig_fwd(self, *args, **kwargs)
+
+            cls.forward = forward_with_checkpointing
+
+    class Qwen4MoeTextSparseMoeBlock(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return (x + 1.0).reshape(x.shape[0], -1)
+
+    class Qwen4MoeTextDecoderLayer(FakeGradientCheckpointingLayer):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mlp = Qwen4MoeTextSparseMoeBlock()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + self.mlp(x)
+
+    layer = Qwen4MoeTextDecoderLayer()
+    stats = install_qwen4_fsdp_compat_patches(layer)
+    assert stats == {"qwen4_view_clone_patched": 1}
+    assert "forward" not in layer.__dict__
+
+    # Simulate FSDP2 dynamic subclassing (creates FSDPQwen4MoeTextDecoderLayer)
+    FSDPLayer = type("FSDPQwen4MoeTextDecoderLayer", (Qwen4MoeTextDecoderLayer,), {})
+    layer.__class__ = FSDPLayer
+
+    x = torch.randn(2, 4, requires_grad=True)
+    moe_out = layer.mlp(x)
+    assert moe_out._base is None, "Qwen4MoeTextSparseMoeBlock view output must be cloned"
+
+    layer.train()
+    _ = layer(x)
+    assert gc_calls == ["FSDPQwen4MoeTextDecoderLayer"]
+
+
+def test_qwen4_multiturn_image_label_alignment_and_messages_normalization(tmp_path: Path):
+    from PIL import Image
+
+    from nlop.data import load_rows
+    from nlop.model_families import (
+        QWEN4_IMAGE_PAD_TOKEN_ID,
+        _align_qwen4_expanded_image_labels,
+    )
+    from nlop.node_lora.fsdp_sft import _prepare_qwen4_sft_messages
+
+    # 1. Exact alignment across BOTH turn-1 image AND turn-2 mid-conversation crop image!
+    pad = QWEN4_IMAGE_PAD_TOKEN_ID
+    unexp_ids = [10, pad, 11, 20, 21, 30, pad, 31, 40, 41]
+    # Only assistant turns (20, 21) and (40, 41) are trainable!
+    unexp_labels = [-100, -100, -100, 20, 21, -100, -100, -100, 40, 41]
+    # Processor expands first image to 3 pads and second crop image to 4 pads:
+    exp_ids = [10, pad, pad, pad, 11, 20, 21, 30, pad, pad, pad, pad, 31, 40, 41]
+    aligned = _align_qwen4_expanded_image_labels(unexp_ids, unexp_labels, exp_ids)
+    assert aligned == [
+        -100,
+        -100,
+        -100,
+        -100,
+        -100,
+        20,
+        21,
+        -100,
+        -100,
+        -100,
+        -100,
+        -100,
+        -100,
+        40,
+        41,
+    ]
+    # Mismatched tokens fail closed (returns None)
+    assert _align_qwen4_expanded_image_labels(unexp_ids, unexp_labels, [10, 999]) is None
+
+    # 2. _prepare_qwen4_sft_messages converts per-message images cleanly
+    row_multi = {
+        "id": "vis_crop_01",
+        "messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "inspect plot", "images": ["images/p1.png"]},
+            {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "zoom in on panel b",
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "crop", "arguments": "{}"},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "c1", "name": "crop", "content": "ok"},
+            {"role": "user", "content": "here is crop", "images": ["images/p2.png"]},
+            {"role": "assistant", "content": "42", "reasoning_content": "reads 42"},
+        ],
+    }
+    norm = _prepare_qwen4_sft_messages(
+        row_multi, vision=True, row_image_paths=[tmp_path / "p1.png", tmp_path / "p2.png"]
+    )
+    assert norm is not None
+    assert norm[1]["content"] == [{"type": "image"}, {"type": "text", "text": "inspect plot"}]
+    assert norm[4]["content"] == [{"type": "image"}, {"type": "text", "text": "here is crop"}]
+    assert "images" not in norm[1] and "images" not in norm[4]
+    with pytest.raises(ValueError, match="image placeholders"):
+        _prepare_qwen4_sft_messages(row_multi, vision=True, row_image_paths=[tmp_path / "p1.png"])
+
+    # 3. load_rows allows image == images[0] while rejecting conflicting image != images[0]
+    img_dir = tmp_path / "images"
+    img_dir.mkdir()
+    Image.new("RGB", (16, 16), (255, 255, 255)).save(img_dir / "a.png")
+    Image.new("RGB", (16, 16), (0, 0, 0)).save(img_dir / "b.png")
+    (tmp_path / "train.jsonl").write_text(
+        json.dumps(
+            {
+                "id": "r1",
+                "split": "train",
+                "prompt": "p1",
+                "target": "t1",
+                "image": "images/a.png",
+                "images": ["images/a.png", "images/b.png"],
+            }
+        )
+        + "\n"
+        + json.dumps({"id": "r2", "split": "eval", "prompt": "p2", "target": "t2"})
+        + "\n",
+        encoding="utf-8",
+    )
+    train, ev, _ = load_rows(tmp_path, vision=True, optional_images=True)
+    assert len(train) == 1 and len(train[0]["image_paths"]) == 2
+    assert len(ev) == 1
+
+    bad_dir = tmp_path / "bad"
+    (bad_dir / "images").mkdir(parents=True)
+    Image.new("RGB", (16, 16), (255, 255, 255)).save(bad_dir / "images" / "a.png")
+    Image.new("RGB", (16, 16), (0, 0, 0)).save(bad_dir / "images" / "b.png")
+    (bad_dir / "train.jsonl").write_text(
+        json.dumps(
+            {
+                "id": "r_bad",
+                "split": "train",
+                "prompt": "p1",
+                "target": "t1",
+                "image": "images/b.png",
+                "images": ["images/a.png", "images/b.png"],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="cannot specify both"):
+        load_rows(bad_dir, vision=True, optional_images=True, require_eval=False)

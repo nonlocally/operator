@@ -1173,19 +1173,43 @@ def run_node_multiturn_rollout_step(
                     traj["stop_reason"] = "length"
                     continue
 
-                call = adapter.parse_tool_call(
-                    last_raw,
-                    prefilled_open_think=bool(traj.get("prefilled_open", False)),
-                )
-                if call is None:
+                last_toks = last_cand.get("token_ids") or []
+                raw_for_parse = last_raw
+                if adapter.name == "qwen4_moe" and processor is not None and last_toks:
+                    tok_dec = getattr(processor, "tokenizer", processor)
+                    if callable(getattr(tok_dec, "decode", None)):
+                        try:
+                            decoded_raw = str(
+                                tok_dec.decode(
+                                    [int(t) for t in last_toks], skip_special_tokens=False
+                                )
+                            )
+                            if decoded_raw:
+                                raw_for_parse = decoded_raw
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                if adapter.name == "qwen4_moe":
+                    calls = adapter.parse_tool_calls(
+                        raw_for_parse,
+                        prefilled_open_think=bool(traj.get("prefilled_open", False)),
+                    )
+                else:
+                    single_call = adapter.parse_tool_call(
+                        raw_for_parse,
+                        prefilled_open_think=bool(traj.get("prefilled_open", False)),
+                    )
+                    calls = [single_call] if single_call is not None else []
+                if not calls:
                     traj["active"] = False
                     traj["stop_reason"] = "final_answer"
                     continue
-                if not call.complete:
+                if any(not c.complete for c in calls):
                     traj["active"] = False
                     traj["stop_reason"] = "truncated_tool_call"
                     continue
 
+                call = calls[0]
                 traj["turns"][-1]["tool_call"] = {
                     "name": call.name,
                     "args": call.args if call.valid_json else {},
@@ -1197,65 +1221,129 @@ def run_node_multiturn_rollout_step(
                     traj["stop_reason"] = "max_turns"
                     continue
 
-                if not call.valid_json:
-                    tool_resp = {
-                        "ok": False,
-                        "output": f"Invalid tool JSON arguments: {call.parse_error}",
-                        "done": False,
-                    }
-                else:
-                    tool_resp = _invoke_tool_callback(
-                        tool_executor,
-                        tool_name=call.name,
-                        args=call.args,
-                        task_id=traj["task_id"],
-                        turn=turn,
-                    )
-                obs_images = materialize_tool_response_images(
-                    tool_resp,
-                    scratch_dir=step_ipc_dir / "tool_images",
-                    prefix=f"{traj['candidate_id']}_t{turn}",
-                )
-                traj["turns"][-1]["tool_response"] = {
-                    **dict(tool_resp),
-                    **({"materialized_images": [str(p) for p in obs_images]} if obs_images else {}),
-                }
-                traj["tool_calls_executed"] += 1
+                all_obs_images: list[Path] = []
+                tool_msg_parts: list[str] = []
+                tool_turn_msgs: list[dict[str, Any]] = []
+                asst_tc_specs: list[dict[str, Any]] = []
+                any_done = False
+                last_tool_resp: dict[str, Any] = {}
 
-                tool_msg = adapter.format_tool_response(
-                    call.name,
-                    tool_resp["output"],
-                    is_error=False,
-                    image_count=len(obs_images),
-                    enable_thinking=think_enabled,
-                    include_image_pad=False,
+                for c_idx_in_turn, cur_call in enumerate(calls):
+                    tc_id = f"call_{traj['candidate_id']}_t{turn}_{c_idx_in_turn}"
+                    asst_tc_specs.append(
+                        {
+                            "id": tc_id,
+                            "type": "function",
+                            "function": {
+                                "name": cur_call.name,
+                                "arguments": json.dumps(
+                                    cur_call.args if cur_call.valid_json else {},
+                                    ensure_ascii=False,
+                                ),
+                            },
+                        }
+                    )
+                    if not cur_call.valid_json:
+                        tool_resp = {
+                            "ok": False,
+                            "output": f"Invalid tool JSON arguments: {cur_call.parse_error}",
+                            "done": False,
+                        }
+                    else:
+                        tool_resp = _invoke_tool_callback(
+                            tool_executor,
+                            tool_name=cur_call.name,
+                            args=cur_call.args,
+                            task_id=traj["task_id"],
+                            turn=turn,
+                        )
+                    obs_images = materialize_tool_response_images(
+                        tool_resp,
+                        scratch_dir=step_ipc_dir / "tool_images",
+                        prefix=f"{traj['candidate_id']}_t{turn}_{c_idx_in_turn}",
+                    )
+                    all_obs_images.extend(obs_images)
+                    traj["tool_calls_executed"] += 1
+                    last_tool_resp = dict(tool_resp)
+                    if tool_resp.get("done"):
+                        any_done = True
+
+                    is_last_call = c_idx_in_turn == len(calls) - 1
+                    part_msg = adapter.format_tool_response(
+                        cur_call.name,
+                        tool_resp["output"],
+                        is_error=False,
+                        image_count=len(obs_images),
+                        enable_thinking=think_enabled,
+                        include_image_pad=False,
+                    )
+                    if not is_last_call and adapter.name == "qwen4_moe":
+                        asst_hdr = "<|im_start|>assistant\n"
+                        if asst_hdr in part_msg:
+                            part_msg = part_msg.split(asst_hdr, 1)[0]
+                    tool_msg_parts.append(part_msg)
+
+                    obs_part_strs = [str(p) for p in obs_images]
+                    if obs_part_strs:
+                        tool_content: Any = [
+                            *[
+                                {
+                                    "type": "image_url",
+                                    "image_url": {"url": encode_image_data_url(image_path=p)},
+                                }
+                                for p in obs_part_strs
+                            ],
+                            {"type": "text", "text": str(tool_resp["output"])},
+                        ]
+                    else:
+                        tool_content = str(tool_resp["output"])
+                    t_msg_dict: dict[str, Any] = {
+                        "role": "tool",
+                        "name": cur_call.name,
+                        "content": tool_content,
+                    }
+                    if adapter.name == "qwen4_moe":
+                        t_msg_dict["tool_call_id"] = tc_id
+                    tool_turn_msgs.append(t_msg_dict)
+
+                traj["turns"][-1]["tool_response"] = {
+                    **last_tool_resp,
+                    **(
+                        {"materialized_images": [str(p) for p in all_obs_images]}
+                        if all_obs_images
+                        else {}
+                    ),
+                }
+                tool_msg = "".join(tool_msg_parts)
+                ended_with_im_end = raw_for_parse.rstrip(" ").endswith("<|im_end|>") or (
+                    bool(last_toks) and int(last_toks[-1]) in adapter.stop_token_ids
                 )
                 if (
                     adapter.name in ("qwen4_moe", "qwen3_5", "qwen3_5_moe")
-                    and last_raw.rstrip(" ").endswith("<|im_end|>")
-                    and not last_raw.endswith("\n")
+                    and ended_with_im_end
+                    and not raw_for_parse.endswith("\n")
                     and tool_msg.startswith("<|im_start|>")
                 ):
                     tool_msg = "\n" + tool_msg
                 traj["full_raw_chunks"].append(tool_msg)
 
-                if tool_resp["done"]:
+                if any_done:
                     traj["active"] = False
                     traj["stop_reason"] = "tool_done"
                     if not traj["last_turn_cand"].get("final_text"):
-                        traj["last_turn_cand"]["final_text"] = tool_resp["output"]
-                        traj["last_turn_cand"]["completion"] = tool_resp["output"]
+                        traj["last_turn_cand"]["final_text"] = last_tool_resp["output"]
+                        traj["last_turn_cand"]["completion"] = last_tool_resp["output"]
                     continue
 
-                if obs_images:
+                if all_obs_images:
                     if encode_tool_obs_fn is not None:
                         tool_token_ids = [
-                            int(tok) for tok in encode_tool_obs_fn(tool_msg, obs_images)
+                            int(tok) for tok in encode_tool_obs_fn(tool_msg, all_obs_images)
                         ]
                     else:
                         tool_token_ids = encode_visual_tool_observation(
                             tool_msg,
-                            obs_images,
+                            all_obs_images,
                             processor=processor,
                             tokenize_fn=tokenize_fn,
                         )
@@ -1275,27 +1363,27 @@ def run_node_multiturn_rollout_step(
                     traj["stop_reason"] = "max_length"
                     continue
 
-                obs_strs = [str(p) for p in obs_images]
+                obs_strs = [str(p) for p in all_obs_images]
                 if obs_strs:
                     traj["image_paths"].extend(obs_strs)
                     traj["tool_image_paths"].extend(obs_strs)
-                traj["messages"].append({"role": "assistant", "content": last_raw})
-                if obs_strs:
-                    tool_content: Any = [
-                        *[
-                            {
-                                "type": "image_url",
-                                "image_url": {"url": encode_image_data_url(image_path=p)},
-                            }
-                            for p in obs_strs
-                        ],
-                        {"type": "text", "text": str(tool_resp["output"])},
-                    ]
+                if adapter.name == "qwen4_moe":
+                    parsed_prev = adapter.parse_thinking_trace(
+                        raw_for_parse,
+                        prefilled_open=bool(traj.get("prefilled_open", False)),
+                    )
+                    vis_prefix = parsed_prev.final_text.split("<tool_call>")[0].strip()
+                    asst_turn_msg: dict[str, Any] = {
+                        "role": "assistant",
+                        "content": vis_prefix,
+                        "tool_calls": asst_tc_specs,
+                    }
+                    if parsed_prev.thinking_text:
+                        asst_turn_msg["reasoning_content"] = parsed_prev.thinking_text
+                    traj["messages"].append(asst_turn_msg)
                 else:
-                    tool_content = str(tool_resp["output"])
-                traj["messages"].append(
-                    {"role": "tool", "name": call.name, "content": tool_content}
-                )
+                    traj["messages"].append({"role": "assistant", "content": last_raw})
+                traj["messages"].extend(tool_turn_msgs)
 
                 traj["rollout_token_ids"].extend(tool_token_ids)
                 traj["assistant_mask"].extend([0] * len(tool_token_ids))
@@ -2395,13 +2483,45 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                     model.eval()
 
                 # 2c. Collective fail-closed parity & gradient barrier BEFORE optimizer.step()!
-                local_nonfinite_grad = any(
-                    p.grad is not None and not bool(torch.isfinite(_param_local_view(p.grad)).all())
-                    for p in trainable.values()
+                nonfinite_grad_names = [
+                    name
+                    for name, p in trainable.items()
+                    if p.grad is not None
+                    and not bool(torch.isfinite(_param_local_view(p.grad)).all())
+                ]
+                local_nonfinite_grad = bool(nonfinite_grad_names)
+                if local_nonfinite_grad:
+                    import sys
+
+                    print(
+                        f"[rank {rank}] Nonfinite LoRA gradients at step {global_step} "
+                        f"({len(nonfinite_grad_names)} params, sample={nonfinite_grad_names[:5]})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                step_has_vision = any(
+                    bool(it.get("has_image")) for w in waves for it in w if it is not None
                 )
-                local_missing_grad = nonzero_var_groups > 0 and any(
-                    p.grad is None for p in trainable.values()
-                )
+                missing_grad_names = [
+                    name
+                    for name, p in trainable.items()
+                    if p.grad is None
+                    and ".indexer." not in name.lower()
+                    and (
+                        step_has_vision
+                        or ("vision" not in name.lower() and "visual" not in name.lower())
+                    )
+                ]
+                local_missing_grad = nonzero_var_groups > 0 and bool(missing_grad_names)
+                if local_missing_grad:
+                    import sys
+
+                    print(
+                        f"[rank {rank}] Missing LoRA gradients at step {global_step} "
+                        f"({len(missing_grad_names)} params, sample={missing_grad_names[:5]})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 barrier_res = collective_fail_closed_barrier(
                     local_parity_failed=local_parity_failed,
                     local_nonfinite_grad=local_nonfinite_grad,
