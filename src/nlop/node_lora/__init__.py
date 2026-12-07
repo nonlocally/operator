@@ -14,6 +14,7 @@ _SUBMODULES: frozenset[str] = frozenset(
     {
         "glm5_patches",
         "inkling2_patches",
+        "qwen4_patches",
         "fsdp_loader",
         "fsdp_sft",
         "fsdp_grpo",
@@ -149,6 +150,11 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "verify_inkling2_vllm_adapter": (
         "nlop.node_lora.inkling2_patches",
         "verify_inkling2_vllm_adapter",
+    ),
+    # qwen4_patches
+    "install_qwen4_mem_efficient_attention": (
+        "nlop.node_lora.qwen4_patches",
+        "install_qwen4_mem_efficient_attention",
     ),
     # fsdp_loader
     "GLM5_NEXT_NODE_LOADER": ("nlop.node_lora.fsdp_loader", "GLM5_NEXT_NODE_LOADER"),

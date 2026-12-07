@@ -78,6 +78,7 @@ from nlop.node_lora.glm5_patches import (
 from nlop.node_lora.inkling2_patches import (
     export_inkling2_vllm_adapter,
     infer_inkling2_lora_preset_from_targets,
+    install_inkling2_chunked_lm_head,
     install_inkling2_mem_efficient_attention,
     install_inkling2_post_peft_patches,
     install_inkling2_quantized_experts,
@@ -86,6 +87,7 @@ from nlop.node_lora.inkling2_patches import (
     select_inkling2_lora_targets,
     verify_inkling2_vllm_adapter,
 )
+from nlop.node_lora.qwen4_patches import install_qwen4_mem_efficient_attention
 from nlop.rl_lora.checkpoint import (
     CheckpointError,
     _verify_sft_checkpoint_snapshot,
@@ -1799,10 +1801,12 @@ def build_fsdp2_lora_model(
             else:
                 param.requires_grad_(False)
 
-    if kda_patched and spec.pre_build_patch is not None:
-        spec.pre_build_patch(model=model)
+    if install_kda_patch and spec.pre_build_patch is not None:
+        kda_patched = bool(spec.pre_build_patch(model=model)) or kda_patched
     if spec.post_peft_patch is not None:
         spec.post_peft_patch(model)
+    if spec.use_chunked_lm_head:
+        install_inkling2_chunked_lm_head(model)
 
     if gradient_checkpointing:
         assert_zero_lora_dropout(model)
@@ -3330,15 +3334,18 @@ QWEN4_MOE_NODE_LOADER = NodeModelLoaderSpec(
     family_name="qwen4_moe",
     # Eager attention avoids PyTorch 2.14 SM100 (B200) cuDNN SDPA backward NaNs on Qwen4's
     # sparse top-k QSA attention mask (30/40 layers are linear GDN; verified live on 2xB200).
+    # Q-tiled QSA attention + indexer avoids the 60-68 GiB full-sequence eager mask/softmax OOM
+    # at 32k-65k context lengths while preserving exact forward & backward numerical parity.
     default_attn_implementation="eager",
     default_vision_attn_implementation="sdpa",
     select_lora_targets=select_qwen4_lora_targets,
-    pre_build_patch=None,
+    pre_build_patch=install_qwen4_mem_efficient_attention,
     post_peft_patch=install_qwen4_fsdp_compat_patches,
     load_weights_into_fsdp2=load_qwen4_checkpoint_into_fsdp2,
     export_vllm_adapter=export_qwen4_vllm_adapter,
     verify_vllm_adapter=verify_qwen4_vllm_adapter,
     recompute_non_persistent_buffers=recompute_qwen4_non_persistent_buffers,
+    use_chunked_lm_head=True,
     extra_fp32_strict_patterns=QWEN4_FP32_STRICT_PATTERNS,
 )
 

@@ -220,6 +220,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "nlop.node_lora.inkling2_patches",
         "verify_inkling2_vllm_adapter",
     ),
+    "install_qwen4_mem_efficient_attention": (
+        "nlop.node_lora.qwen4_patches",
+        "install_qwen4_mem_efficient_attention",
+    ),
     "GLM5_NEXT_NODE_LOADER": ("nlop.node_lora.fsdp_loader", "GLM5_NEXT_NODE_LOADER"),
     "INKLING2_NODE_LOADER": ("nlop.node_lora.fsdp_loader", "INKLING2_NODE_LOADER"),
     "NODE_LOADER_SPECS": ("nlop.node_lora.fsdp_loader", "NODE_LOADER_SPECS"),
