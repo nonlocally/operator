@@ -1264,3 +1264,382 @@ def test_pack_sequences_messages_omitted_split_and_parquet(
     pq_packs = stream_pq.take_packs(1)
     assert len(pq_packs) == 1
     assert set(pq_packs[0]["doc_ids"]) == {str(r["id"]) for r in loaded_pq_train}
+
+
+# ---------------------------------------------------------------------------
+# 7. --activation-offload & --fsdp-cpu-offload toggles + export parity
+# ---------------------------------------------------------------------------
+
+
+def test_activation_offload_and_fsdp_cpu_offload_cli_and_fsdp2_wiring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import nlop
+    import nlop.node_lora
+
+    assert len(nlop.__all__) == 142
+    assert len(nlop.node_lora.__all__) == 74
+
+    base = ["--model", "Qwen/Qwen3.8-27B", "--output-dir", str(tmp_path / "out_cli")]
+    defaults = fsdp_sft.arguments(base)
+    assert defaults.activation_offload is False
+    assert defaults.fsdp_cpu_offload is False
+
+    enabled = fsdp_sft.arguments(base + ["--activation-offload", "--fsdp-cpu-offload"])
+    assert enabled.activation_offload is True
+    assert enabled.fsdp_cpu_offload is True
+
+    disabled = fsdp_sft.arguments(
+        base + ["--activation-offload", "--no-activation-offload", "--no-fsdp-cpu-offload"]
+    )
+    assert disabled.activation_offload is False
+    assert disabled.fsdp_cpu_offload is False
+
+    torch = pytest.importorskip("torch")
+    import torch.distributed as dist
+    import torch.distributed.fsdp as fsdp_mod
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import CPUOffloadPolicy
+    from transformers import AutoModelForCausalLM
+    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+
+    model_dir = tmp_path / "tiny_qwen35_offload"
+    model_dir.mkdir()
+    cfg = Qwen3_5TextConfig(
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        linear_conv_kernel_dim=2,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        linear_num_key_heads=1,
+        linear_num_value_heads=2,
+        vocab_size=64,
+        tie_word_embeddings=True,
+    )
+    cfg.save_pretrained(model_dir)
+    with torch.device("cpu"):
+        init_m = AutoModelForCausalLM.from_config(cfg, attn_implementation="sdpa")
+    _make_safetensors_file(
+        model_dir / "model.safetensors",
+        {
+            k: v.detach().to(torch.bfloat16).contiguous()
+            for k, v in init_m.state_dict().items()
+            if k != "lm_head.weight"
+        },
+    )
+
+    if dist.is_initialized():
+        dist.destroy_process_group()
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(_free_port())
+    dist.init_process_group("gloo", rank=0, world_size=1)
+    try:
+        mesh = init_device_mesh("cpu", (1,))
+        orig_fully_shard = fsdp_mod.fully_shard
+        recorded_offload: list[Any] = []
+
+        def _spy_fully_shard(mod: Any, *args: Any, **kwargs: Any) -> Any:
+            recorded_offload.append(kwargs.get("offload_policy", "OMITTED"))
+            return orig_fully_shard(mod, *args, **kwargs)
+
+        monkeypatch.setattr(fsdp_mod, "fully_shard", _spy_fully_shard)
+
+        # Default cpu_offload=False omits offload_policy completely
+        built_off = fsdp_loader.build_fsdp2_lora_model(
+            model_dir,
+            mesh=mesh,
+            device=torch.device("cpu"),
+            gradient_checkpointing=True,
+            model_family="qwen3_5",
+            rank=0,
+            full_ft=True,
+            cpu_offload=False,
+        )
+        assert built_off["cpu_offload"] is False
+        assert recorded_offload and all(pol == "OMITTED" for pol in recorded_offload)
+
+        # cpu_offload=True passes CPUOffloadPolicy(pin_memory=True) to every fully_shard()
+        recorded_offload.clear()
+        built_on = fsdp_loader.build_fsdp2_lora_model(
+            model_dir,
+            mesh=mesh,
+            device=torch.device("cpu"),
+            gradient_checkpointing=True,
+            model_family="qwen3_5",
+            rank=0,
+            full_ft=True,
+            cpu_offload=True,
+        )
+        assert built_on["cpu_offload"] is True
+        assert recorded_offload and all(
+            isinstance(pol, CPUOffloadPolicy) and pol.pin_memory is True for pol in recorded_offload
+        )
+
+        # Verify forward + backward + _clip_grad_norm(cpu_offload=True) + AdamW + checkpoint + save_on_cpu
+        m = built_on["model"]
+        opt = torch.optim.AdamW(built_on["trainable"].values(), lr=1e-3, weight_decay=0.0)
+        sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=lambda _s: 1.0)
+        inp = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+        logits = m(input_ids=inp, use_cache=False).logits
+        loss = logits.float().square().mean()
+        loss.backward()
+        gnorm = fsdp_sft._clip_grad_norm(
+            list(built_on["trainable"].values()),
+            1.0,
+            cpu_offload=True,
+            device=torch.device("cpu"),
+        )
+        assert gnorm > 0.0
+        opt.step()
+        sched.step()
+        opt.zero_grad(set_to_none=True)
+
+        ckpt_dir, _meta = fsdp_loader.save_fsdp_sft_checkpoint(
+            tmp_path / "ckpts_cpu_offload",
+            step=1,
+            model=m,
+            optimizer=opt,
+            scheduler=sched,
+            state={"global_step": 1},
+            identity={"workflow": "node_sft_rft", "full_ft": True},
+            rank=0,
+            world_size=1,
+            full_ft=True,
+        )
+        assert (ckpt_dir / "shards" / "rank_0000_model.pt").is_file()
+        hf_dir = fsdp_loader.save_on_cpu(
+            m, tmp_path / "hf_cpu_offload", config=cfg, rank=0, overwrite=True
+        )
+        assert (hf_dir / "model.safetensors").is_file()
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def test_activation_offload_wraps_only_forward_not_backward(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    torch = pytest.importorskip("torch")
+    import torch.distributed as dist
+    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+
+    tok = _build_bpe_chat_tokenizer()
+    proc = _SyntheticQwen35ChatProcessor(tok)
+
+    model_dir = tmp_path / "mock_qwen35"
+    model_dir.mkdir()
+    cfg = Qwen3_5TextConfig(
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        linear_conv_kernel_dim=2,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        linear_num_key_heads=1,
+        linear_num_value_heads=2,
+        vocab_size=64,
+        tie_word_embeddings=True,
+    )
+    cfg.save_pretrained(model_dir)
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    train_row = {
+        "id": "t1",
+        "split": "train",
+        "messages": [
+            {"role": "user", "content": "Prove 1+1=2"},
+            {"role": "assistant", "content": "by rfl", "loss": "all"},
+        ],
+    }
+    eval_row = {
+        "id": "e1",
+        "split": "eval",
+        "messages": [
+            {"role": "user", "content": "Prove 2+2=4"},
+            {"role": "assistant", "content": "by rfl", "loss": "all"},
+        ],
+    }
+    (data_dir / "train.jsonl").write_text(json.dumps(train_row) + "\n", encoding="utf-8")
+    (data_dir / "eval.jsonl").write_text(json.dumps(eval_row) + "\n", encoding="utf-8")
+
+    class _TinyMod(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.ones(4, dtype=torch.float32))
+
+    tiny_model = _TinyMod()
+    events: list[str] = []
+
+    def _fake_loss_fn(*_args: Any, **_kwargs: Any) -> Any:
+        events.append("forward")
+        t = (tiny_model.w**2).sum()
+
+        class _LossProxy:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def detach(self) -> Any:
+                return self._inner.detach()
+
+            def __mul__(self, other: Any) -> "_LossProxy":
+                return _LossProxy(self._inner * other)
+
+            def nan_to_num(self, val: float = 0.0) -> "_LossProxy":
+                return _LossProxy(self._inner.nan_to_num(val))
+
+            def backward(self) -> None:
+                events.append("backward")
+                self._inner.backward()
+
+            @property
+            def shape(self) -> Any:
+                return self._inner.shape
+
+            @property
+            def dtype(self) -> Any:
+                return self._inner.dtype
+
+            def item(self) -> float:
+                return float(self._inner.item())
+
+            def isfinite(self) -> Any:
+                return torch.isfinite(self._inner)
+
+        proxy = _LossProxy(t)
+        return proxy
+
+    orig_isfinite = torch.isfinite
+    monkeypatch.setattr(
+        torch,
+        "isfinite",
+        lambda x: x.isfinite() if hasattr(x, "_inner") else orig_isfinite(x),
+    )
+
+    class _SpySaveOnCpu:
+        def __init__(self, *, pin_memory: bool = False, **_kw: Any) -> None:
+            events.append(f"enter_save_on_cpu(pin_memory={pin_memory})")
+
+        def __enter__(self) -> "_SpySaveOnCpu":
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            events.append("exit_save_on_cpu")
+
+    monkeypatch.setattr(torch.autograd.graph, "save_on_cpu", _SpySaveOnCpu)
+    monkeypatch.setattr(fsdp_sft, "completion_only_ce_loss_fsdp", _fake_loss_fn)
+    monkeypatch.setattr(
+        fsdp_sft,
+        "evaluate_fsdp_sft",
+        lambda *_a, **_kw: {"loss": 1.0, "perplexity": 2.71, "supervised_tokens": 2, "examples": 1},
+    )
+    monkeypatch.setattr(
+        fsdp_sft,
+        "_init_distributed",
+        lambda: (0, 0, 1, torch.device("cpu"), None, False),
+    )
+    monkeypatch.setattr(
+        fsdp_sft,
+        "build_fsdp2_lora_model",
+        lambda *_a, **kw: {
+            "model": tiny_model,
+            "config": cfg,
+            "family": resolve_model_family("qwen3_5"),
+            "loader_spec": fsdp_loader.get_node_loader_spec("qwen3_5"),
+            "target_modules": [],
+            "trainable": {"w": tiny_model.w},
+            "full_ft": bool(kw.get("full_ft", False)),
+            "lora_rank": 0,
+            "lora_alpha": 0,
+            "lora_targets_preset": "full_ft",
+            "attn_implementation": "sdpa",
+            "vision_attn_implementation": None,
+            "kda_patched": False,
+            "trust_remote_code": False,
+            "allow_vision_lora": False,
+            "vision_lora_scope": None,
+            "ple_cpu_offload": False,
+            "cpu_offload": bool(kw.get("cpu_offload", False)),
+            "load_stats": {},
+        },
+    )
+    monkeypatch.setattr(fsdp_sft, "save_on_cpu", lambda *_a, **kw: tmp_path / "hf_out")
+    monkeypatch.setattr(dist, "all_reduce", lambda tensor, op=None: tensor, raising=False)
+    monkeypatch.setattr(dist, "barrier", lambda: None, raising=False)
+    monkeypatch.setattr(torch.cuda, "manual_seed_all", lambda _s: None)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda _d=None: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _d=None: None)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _d=None: 0)
+
+    import transformers
+
+    monkeypatch.setattr(
+        transformers.AutoConfig,
+        "from_pretrained",
+        classmethod(lambda cls, *_a, **_kw: cfg),
+    )
+    monkeypatch.setattr(
+        transformers.AutoTokenizer,
+        "from_pretrained",
+        classmethod(lambda cls, *_a, **_kw: proc),
+    )
+
+    out_dir = tmp_path / "exp_act_offload"
+    args = fsdp_sft.arguments(
+        [
+            "--model",
+            str(model_dir),
+            "--data-dir",
+            str(data_dir),
+            "--output-dir",
+            str(out_dir),
+            "--steps",
+            "1",
+            "--batch-size",
+            "1",
+            "--full-ft",
+            "--activation-offload",
+        ]
+    )
+    metrics = fsdp_sft.experiment(args)
+    assert events == [
+        "enter_save_on_cpu(pin_memory=True)",
+        "forward",
+        "exit_save_on_cpu",
+        "backward",
+    ]
+    assert metrics["activation_offload"] is True
+    assert metrics["fsdp_cpu_offload"] is False
+    cfg_written = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+    assert cfg_written["activation_offload"] is True
+    assert cfg_written["fsdp_cpu_offload"] is False
+
+    # Disabled: save_on_cpu context manager MUST NOT be entered
+    events.clear()
+    out_dir_off = tmp_path / "exp_no_offload"
+    args_off = fsdp_sft.arguments(
+        [
+            "--model",
+            str(model_dir),
+            "--data-dir",
+            str(data_dir),
+            "--output-dir",
+            str(out_dir_off),
+            "--steps",
+            "1",
+            "--batch-size",
+            "1",
+            "--full-ft",
+        ]
+    )
+    metrics_off = fsdp_sft.experiment(args_off)
+    assert events == ["forward", "backward"]
+    assert metrics_off["activation_offload"] is False
+    assert metrics_off["fsdp_cpu_offload"] is False

@@ -1776,6 +1776,7 @@ def build_fsdp2_lora_model(
     vision_top_blocks: int = 6,
     ple_cpu_offload: bool = False,
     full_ft: bool = False,
+    cpu_offload: bool = False,
 ) -> dict[str, Any]:
     """Build a meta-initialized, granularly FSDP2-sharded BF16/packed-quant+LoRA (or full-FT) model and stream weights.
 
@@ -1785,6 +1786,9 @@ def build_fsdp2_lora_model(
       3. ``fully_shard(block, mesh=mesh, mp_policy=mp, reshard_after_forward=True)`` for vision blocks
       4. ``fully_shard(model, mesh=mesh, mp_policy=mp, reshard_after_forward=True)``
     with ``MixedPrecisionPolicy(param_dtype=None, reduce_dtype=torch.float32)``.
+    When ``cpu_offload=True``, every ``fully_shard(...)`` call receives
+    ``offload_policy=CPUOffloadPolicy(pin_memory=True)`` so sharded parameters and
+    gradients reside in pinned CPU RAM when not actively executing forward/backward.
     When ``ple_cpu_offload=True``, Qwen4's frozen ``ple_embedding.ngram_embedding`` table
     is detached before ``fully_shard``/``to_empty(device)``, materialized on host CPU RAM,
     and re-attached so GPU resident weights drop by ~40.96 GB.
@@ -1793,7 +1797,7 @@ def build_fsdp2_lora_model(
     """
     import torch
     from peft import LoraConfig, get_peft_model
-    from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+    from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy, fully_shard
     from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText
 
     if full_ft and init_adapter is not None:
@@ -1978,6 +1982,13 @@ def build_fsdp2_lora_model(
 
     # Granular FSDP2 wrapping: layer.mlp BEFORE layer on every decoder layer!
     mp_policy = MixedPrecisionPolicy(param_dtype=None, reduce_dtype=torch.float32)
+    shard_kwargs: dict[str, Any] = {
+        "mesh": mesh,
+        "mp_policy": mp_policy,
+        "reshard_after_forward": True,
+    }
+    if cpu_offload:
+        shard_kwargs["offload_policy"] = CPUOffloadPolicy(pin_memory=True)
     inner_base = model.get_base_model() if hasattr(model, "get_base_model") else model
     detached_ple: list[tuple[str, Any, Any]] = []
     if ple_cpu_offload:
@@ -1985,11 +1996,11 @@ def build_fsdp2_lora_model(
     decoder_layers, vision_blocks = _locate_decoder_layers_and_vision_blocks(inner_base)
     for layer in decoder_layers:
         if hasattr(layer, "mlp") and layer.mlp is not None:
-            fully_shard(layer.mlp, mesh=mesh, mp_policy=mp_policy, reshard_after_forward=True)
-        fully_shard(layer, mesh=mesh, mp_policy=mp_policy, reshard_after_forward=True)
+            fully_shard(layer.mlp, **shard_kwargs)
+        fully_shard(layer, **shard_kwargs)
     for block in vision_blocks:
-        fully_shard(block, mesh=mesh, mp_policy=mp_policy, reshard_after_forward=True)
-    fully_shard(model, mesh=mesh, mp_policy=mp_policy, reshard_after_forward=True)
+        fully_shard(block, **shard_kwargs)
+    fully_shard(model, **shard_kwargs)
 
     # Materialize sharded local tensors on GPU, re-attach CPU-offloaded PLE tables, stream weights.
     model.to_empty(device=device)
@@ -2053,6 +2064,7 @@ def build_fsdp2_lora_model(
         "allow_vision_lora": bool(allow_vision_lora),
         "vision_lora_scope": vision_lora_scope if allow_vision_lora else None,
         "ple_cpu_offload": bool(ple_offload_stats["ple_cpu_offload"]),
+        "cpu_offload": bool(cpu_offload),
         "load_stats": load_stats,
     }
 

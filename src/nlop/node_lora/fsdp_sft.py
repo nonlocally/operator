@@ -24,6 +24,7 @@ Importing this module uses ONLY the Python standard library and stdlib-only
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import math
@@ -224,6 +225,24 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Enable activation/gradient checkpointing (default: on).",
+    )
+    parser.add_argument(
+        "--activation-offload",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Wrap forward/loss construction in torch.autograd.graph.save_on_cpu(pin_memory=True) "
+            "to offload gradient-checkpoint boundary activations to pinned CPU RAM (default: off)."
+        ),
+    )
+    parser.add_argument(
+        "--fsdp-cpu-offload",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Pass CPUOffloadPolicy(pin_memory=True) to FSDP2 fully_shard() so sharded parameters "
+            "and gradients reside in pinned CPU RAM between layer passes (default: off)."
+        ),
     )
     parser.add_argument(
         "--save-every",
@@ -550,6 +569,52 @@ def _full_scalar(val: Any) -> float:
     if hasattr(val, "item"):
         return float(val.item())
     return float(val)
+
+
+def _clip_grad_norm(
+    trainable_params: Sequence[Any],
+    max_grad_norm: float,
+    *,
+    cpu_offload: bool = False,
+    device: Any = None,
+) -> float:
+    import torch
+    import torch.distributed as dist
+
+    if not cpu_offload:
+        raw_norm = torch.nn.utils.clip_grad_norm_(list(trainable_params), max_grad_norm)
+        return _full_scalar(raw_norm)
+
+    sharded_sq_sum = 0.0
+    replicated_sq_sum = 0.0
+    grads: list[Any] = []
+    for p in trainable_params:
+        g = getattr(p, "grad", None)
+        if g is None:
+            continue
+        local_g = _param_local_view(g)
+        grads.append(local_g)
+        sq = float(local_g.detach().to(dtype=torch.float64).pow(2).sum().item())
+        placements = getattr(g, "placements", None) or ()
+        if any(hasattr(pl, "is_shard") and pl.is_shard() for pl in placements):
+            sharded_sq_sum += sq
+        else:
+            replicated_sq_sum += sq
+
+    if dist.is_available() and dist.is_initialized() and device is not None:
+        sq_t = torch.tensor([sharded_sq_sum], dtype=torch.float64, device=device)
+        dist.all_reduce(sq_t, op=dist.ReduceOp.SUM)
+        global_sq_sum = float(sq_t.item()) + replicated_sq_sum
+    else:
+        global_sq_sum = sharded_sq_sum + replicated_sq_sum
+
+    total_norm = math.sqrt(global_sq_sum) if global_sq_sum >= 0.0 else float("nan")
+    if max_grad_norm > 0.0 and math.isfinite(total_norm) and total_norm > 0.0:
+        clip_coef = float(max_grad_norm) / (total_norm + 1e-6)
+        if clip_coef < 1.0:
+            for local_g in grads:
+                local_g.mul_(clip_coef)
+    return total_norm
 
 
 def _device_batch(batch: Mapping[str, Any], device: Any) -> dict[str, Any]:
@@ -1862,6 +1927,8 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
         save_on_cpu_arg = getattr(args, "save_on_cpu", None)
         eff_save_on_cpu = bool(full_ft) if save_on_cpu_arg is None else bool(save_on_cpu_arg)
         grad_ckpt = bool(getattr(args, "gradient_checkpointing", True))
+        eff_activation_offload = bool(getattr(args, "activation_offload", False))
+        eff_fsdp_cpu_offload = bool(getattr(args, "fsdp_cpu_offload", False))
         step_schedule: list[list[int]] = []
         train_by_idx: dict[int, dict[str, Any]] = {}
         if not args.pack_sequences:
@@ -1931,6 +1998,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             vision_lora_scope=vision_lora_scope,
             ple_cpu_offload=ple_cpu_offload,
             full_ft=full_ft,
+            cpu_offload=eff_fsdp_cpu_offload,
         )
         load_s = time.perf_counter() - t_load0
 
@@ -1990,6 +2058,8 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             "save_on_cpu": eff_save_on_cpu,
             "sft_all_turns": sft_all_turns,
             "gradient_checkpointing": grad_ckpt,
+            "activation_offload": eff_activation_offload,
+            "fsdp_cpu_offload": eff_fsdp_cpu_offload,
             "lora_rank": built["lora_rank"],
             "lora_alpha": built["lora_alpha"],
             "lora_target_count": len(built["target_modules"]),
@@ -2242,28 +2312,34 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                     if use_completion_only_logits and example.get("prompt_tokens") is not None
                     else None
                 )
-                loss = completion_only_ce_loss_fsdp(
-                    model,
-                    example["full"],
-                    prompt_tokens=pt,
-                    device=device,
-                    completion_only_logits=use_completion_only_logits,
-                    chunked_lm_head=use_chunked_lm_head,
-                    lm_head_chunk_size=args.lm_head_chunk_size,
+                act_ctx = (
+                    torch.autograd.graph.save_on_cpu(pin_memory=True)
+                    if eff_activation_offload
+                    else contextlib.nullcontext()
                 )
-                if is_real:
-                    if not bool(torch.isfinite(loss)):
-                        local_nonfinite_loss = True
-                        scaled = loss.nan_to_num(0.0) * 0.0
+                with act_ctx:
+                    loss = completion_only_ce_loss_fsdp(
+                        model,
+                        example["full"],
+                        prompt_tokens=pt,
+                        device=device,
+                        completion_only_logits=use_completion_only_logits,
+                        chunked_lm_head=use_chunked_lm_head,
+                        lm_head_chunk_size=args.lm_head_chunk_size,
+                    )
+                    if is_real:
+                        if not bool(torch.isfinite(loss)):
+                            local_nonfinite_loss = True
+                            scaled = loss.nan_to_num(0.0) * 0.0
+                        else:
+                            sup_toks = int(example["supervised_tokens"])
+                            weight = compute_dp_token_loss_weight(
+                                sup_toks, global_sup_tokens, world_size
+                            )
+                            local_weighted_nll += float(loss.detach().item()) * float(sup_toks)
+                            scaled = loss * weight
                     else:
-                        sup_toks = int(example["supervised_tokens"])
-                        weight = compute_dp_token_loss_weight(
-                            sup_toks, global_sup_tokens, world_size
-                        )
-                        local_weighted_nll += float(loss.detach().item()) * float(sup_toks)
-                        scaled = loss * weight
-                else:
-                    scaled = loss.nan_to_num(0.0) * 0.0
+                        scaled = loss.nan_to_num(0.0) * 0.0
                 scaled.backward()
 
             step_has_vision = any(bool(ex.get("has_image")) for ex in batch_examples)
@@ -2330,8 +2406,12 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 optimizer.zero_grad(set_to_none=True)
                 raise RuntimeError(f"Missing LoRA gradients at step {step_idx}")
 
-            raw_norm = torch.nn.utils.clip_grad_norm_(list(trainable.values()), args.max_grad_norm)
-            grad_norm = _full_scalar(raw_norm)
+            grad_norm = _clip_grad_norm(
+                list(trainable.values()),
+                args.max_grad_norm,
+                cpu_offload=eff_fsdp_cpu_offload,
+                device=device,
+            )
             if _collective_any_flag(not math.isfinite(grad_norm) or grad_norm == 0.0, device):
                 optimizer.zero_grad(set_to_none=True)
                 raise RuntimeError(
@@ -2534,6 +2614,8 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             "full_ft": full_ft,
             "save_on_cpu": eff_save_on_cpu,
             "sft_all_turns": sft_all_turns,
+            "activation_offload": eff_activation_offload,
+            "fsdp_cpu_offload": eff_fsdp_cpu_offload,
             **({"hf_model_dir": str(hf_export_dir)} if hf_export_dir is not None else {}),
             **reload_report,
             "steps": args.steps,
