@@ -1161,6 +1161,7 @@ def run_node_multiturn_rollout_step(
     encode_tool_obs_fn: Callable[[str, Sequence[str | Path]], Sequence[int]] | None = None,
     load_routed_fn: Callable[[str], Any] | None = None,
     save_routed_fn: Callable[[str, Any], None] | None = None,
+    defer_rollout_cleanup: bool = False,
 ) -> dict[str, Any]:
     """Execute single-turn or bounded multi-turn tool (+ visual observation) rollouts via ``VLLMRustClient``."""
     if max_turns < 1:
@@ -1807,7 +1808,8 @@ def run_node_multiturn_rollout_step(
                     }
                 )
     finally:
-        _cleanup_tool_rollouts(tool_executor, all_rollout_ids)
+        if not defer_rollout_cleanup:
+            _cleanup_tool_rollouts(tool_executor, all_rollout_ids)
 
     final_tasks: list[dict[str, Any]] = []
     for t_idx, (prompt_info, task_trajs) in enumerate(zip(step_prompts, trajs, strict=True)):
@@ -1880,6 +1882,7 @@ def run_node_multiturn_rollout_step(
 
     return {
         "tasks": final_tasks,
+        "rollout_ids": list(all_rollout_ids),
         "elapsed_seconds": round(total_elapsed, 3),
         "total_completion_tokens": total_out_tokens,
         "throughput_tok_per_s": round(total_out_tokens / max(total_elapsed, 1e-6), 2),
@@ -2605,25 +2608,31 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                         family=family,
                         enable_thinking=args.enable_thinking,
                         processor=processor,
+                        defer_rollout_cleanup=True,
                     )
                     t_roll = float(vllm_resp["elapsed_seconds"])
                     vllm_tok_per_s = float(vllm_resp["throughput_tok_per_s"])
 
                     t_sc0 = time.perf_counter()
-                    scored_pack = _collect_valid_step_items(
-                        step_prompts=step_prompts_r0,
-                        vllm_tasks=vllm_resp["tasks"],
-                        reward_backend=reward_backend,
-                        global_step=global_step,
-                        policy_version=cursor_state["policy_version"],
-                        advantage_norm=args.advantage_norm,
-                        on_control_fault=args.on_control_fault,
-                        max_consecutive_control_faults=args.max_consecutive_control_faults,
-                        identity_box=identity_box,
-                        consecutive_control_faults=consecutive_control_faults,
-                        family=family,
-                        enable_thinking=args.enable_thinking,
-                    )
+                    try:
+                        scored_pack = _collect_valid_step_items(
+                            step_prompts=step_prompts_r0,
+                            vllm_tasks=vllm_resp["tasks"],
+                            reward_backend=reward_backend,
+                            global_step=global_step,
+                            policy_version=cursor_state["policy_version"],
+                            advantage_norm=args.advantage_norm,
+                            on_control_fault=args.on_control_fault,
+                            max_consecutive_control_faults=args.max_consecutive_control_faults,
+                            identity_box=identity_box,
+                            consecutive_control_faults=consecutive_control_faults,
+                            family=family,
+                            enable_thinking=args.enable_thinking,
+                        )
+                    finally:
+                        _cleanup_tool_rollouts(
+                            tool_client, list(vllm_resp.get("rollout_ids") or [])
+                        )
                     consecutive_control_faults = scored_pack["consecutive_control_faults"]
                     t_score = time.perf_counter() - t_sc0
 
