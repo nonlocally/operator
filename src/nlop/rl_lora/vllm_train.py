@@ -212,7 +212,9 @@ def normalize_vllm_urls(vllm_url: str, vllm_urls: Sequence[str] | str | None = N
     urls: list[str] = []
     seen: set[str] = set()
     for item in raw_items:
-        cleaned = item.rstrip("/")
+        cleaned = item.strip().rstrip("/")
+        if cleaned.endswith("/v1"):
+            cleaned = cleaned[:-3].rstrip("/")
         if not cleaned:
             continue
         parsed = urllib.parse.urlparse(cleaned)

@@ -1451,3 +1451,45 @@ def test_gate2_bug5_prefetch_resample_cursor_no_collision_and_dict_session_unwra
         processor=tok,
     )
     assert closed_fsdp == ["dict-sid-d0"]
+
+
+def test_vllm_url_normalization_strips_trailing_v1_and_hits_root_health():
+    from nlop.node_lora.vllm_rust_client import VLLMRustClient, VLLMRustClientConfig
+    from nlop.rl_lora.vllm_backend import VLLMServerConfig
+
+    seen_requests: list[tuple[str, str]] = []
+
+    def _recording_transport(method: str, url: str, _headers: Any, _body: Any, _timeout: float):
+        seen_requests.append((method, url))
+        if url.endswith("/health"):
+            return 200, b"ok"
+        if url.endswith("/v1/models"):
+            return 200, b'{"data": [{"id": "base-model"}]}'
+        return 404, b"not found"
+
+    for raw_url in ("http://127.0.0.1:8100/v1", "http://127.0.0.1:8100/v1/"):
+        seen_requests.clear()
+        cfg = VLLMRustClientConfig(base_url=raw_url, base_model="base-model")
+        assert cfg.normalized_base_url == "http://127.0.0.1:8100"
+        client = VLLMRustClient(cfg, transport=_recording_transport)
+        res = client.health()
+        assert res == {"healthy": True, "models": ["base-model"]}
+        assert seen_requests == [
+            ("GET", "http://127.0.0.1:8100/health"),
+            ("GET", "http://127.0.0.1:8100/v1/models"),
+        ]
+
+    # Do not strip non-/v1 path suffixes (e.g. /v10) or root URLs without /v1
+    assert VLLMRustClientConfig(base_url="http://127.0.0.1:8100/v10").normalized_base_url == (
+        "http://127.0.0.1:8100/v10"
+    )
+    assert VLLMServerConfig(base_url="http://127.0.0.1:8100/v1").normalized_base_url == (
+        "http://127.0.0.1:8100"
+    )
+    assert VLLMServerConfig(base_url="http://127.0.0.1:8100/v1/").normalized_base_url == (
+        "http://127.0.0.1:8100"
+    )
+    assert vllm_train.normalize_vllm_urls(
+        "http://127.0.0.1:8100/v1",
+        ["http://127.0.0.1:8100/v1/", "http://127.0.0.1:8101/v1"],
+    ) == ["http://127.0.0.1:8100", "http://127.0.0.1:8101"]

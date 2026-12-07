@@ -593,7 +593,10 @@ class VLLMRustClientConfig:
 
     @property
     def normalized_base_url(self) -> str:
-        return self.base_url.rstrip("/")
+        cleaned = self.base_url.strip().rstrip("/")
+        if cleaned.endswith("/v1"):
+            cleaned = cleaned[:-3].rstrip("/")
+        return cleaned
 
     @property
     def family_adapter(self) -> ModelFamilyAdapter:
