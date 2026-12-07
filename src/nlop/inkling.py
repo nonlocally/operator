@@ -8,6 +8,7 @@ adapter remapping work without Torch, Transformers, PEFT, or safetensors install
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -597,6 +598,55 @@ def _needs_inkling_direct_prefill(
     )
 
 
+def _filter_apply_chat_template_kwargs(processor: Any, kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    """Forward all kwargs when apply_chat_template accepts **kwargs, else filter to signature."""
+    fn = getattr(processor, "apply_chat_template", None)
+    if not callable(fn):
+        return dict(kwargs)
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return dict(kwargs)
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return dict(kwargs)
+    return {k: v for k, v in kwargs.items() if k in sig.parameters}
+
+
+def _inject_inkling_tool_declarations_if_missing(
+    rendered: str,
+    *,
+    tools: Sequence[Mapping[str, Any]] | None,
+    is_inkling: bool,
+) -> str:
+    """Ensure Inkling ``<|message_system|>tool_declare<|content_xml|>...`` is present when ``tools`` is given."""
+    if not tools:
+        return rendered
+    tool_marker = f"{INKLING_SYSTEM_MARKER}{INKLING_TOOL_DECLARE_NAME}{INKLING_XML_MARKER}"
+    if tool_marker in rendered:
+        return rendered
+    inkling_formatted = is_inkling or (
+        INKLING_USER_MARKER in rendered and INKLING_END_MESSAGE_TOKEN in rendered
+    )
+    if not inkling_formatted:
+        return rendered
+    tool_block = format_inkling_tool_declarations(tools)
+    if not tool_block:
+        return rendered
+    effort_prefix = f"{INKLING_SYSTEM_MARKER}{INKLING_TEXT_MARKER}{_INKLING_EFFORT_PREFIX}"
+    if effort_prefix in rendered:
+        start = rendered.find(effort_prefix)
+        end_pos = rendered.find(INKLING_END_MESSAGE_TOKEN, start)
+        if end_pos >= 0:
+            insert_at = end_pos + len(INKLING_END_MESSAGE_TOKEN)
+            return rendered[:insert_at] + tool_block + rendered[insert_at:]
+    for anchor in (INKLING_USER_MARKER, INKLING_MODEL_MARKER):
+        pos = rendered.find(anchor)
+        if pos >= 0:
+            return rendered[:pos] + tool_block + rendered[pos:]
+    return tool_block + rendered
+
+
 def render_chat_prompt(
     processor: Any,
     prompt_messages: list[dict[str, Any]],
@@ -604,13 +654,20 @@ def render_chat_prompt(
     is_inkling: bool = False,
     reasoning_effort: str | float | int | None = None,
     raw_completion: bool = False,
+    tools: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
     """Render a generation prompt, accounting for Inkling's lack of add_generation_prompt."""
     effort = normalize_reasoning_effort(reasoning_effort)
     template_kwargs: dict[str, Any] = {"tokenize": False, "add_generation_prompt": True}
     if effort is not None:
         template_kwargs["reasoning_effort"] = effort
-    rendered = processor.apply_chat_template(prompt_messages, **template_kwargs)
+    if tools:
+        template_kwargs["tools"] = [dict(t) for t in tools]
+    filtered = _filter_apply_chat_template_kwargs(processor, template_kwargs)
+    rendered = processor.apply_chat_template(prompt_messages, **filtered)
+    rendered = _inject_inkling_tool_declarations_if_missing(
+        rendered, tools=tools, is_inkling=is_inkling
+    )
     if _needs_inkling_direct_prefill(
         rendered, is_inkling=is_inkling, reasoning_effort=effort, raw_completion=raw_completion
     ):
@@ -626,6 +683,7 @@ def render_sft_pair(
     is_inkling: bool = False,
     reasoning_effort: str | float | int | None = None,
     raw_completion: bool = False,
+    tools: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[str, str]:
     """Render ``(prompt_text, full_text)`` for standard chat SFT or raw thinking-trace SFT."""
     effort = normalize_reasoning_effort(reasoning_effort)
@@ -635,6 +693,7 @@ def render_sft_pair(
         is_inkling=is_inkling,
         reasoning_effort=effort,
         raw_completion=raw_completion,
+        tools=tools,
     )
     if raw_completion:
         completion = target_text
@@ -649,7 +708,13 @@ def render_sft_pair(
     template_kwargs: dict[str, Any] = {"tokenize": False, "add_generation_prompt": False}
     if effort is not None:
         template_kwargs["reasoning_effort"] = effort
-    full_text = processor.apply_chat_template(full_messages, **template_kwargs)
+    if tools:
+        template_kwargs["tools"] = [dict(t) for t in tools]
+    filtered = _filter_apply_chat_template_kwargs(processor, template_kwargs)
+    full_text = processor.apply_chat_template(full_messages, **filtered)
+    full_text = _inject_inkling_tool_declarations_if_missing(
+        full_text, tools=tools, is_inkling=is_inkling
+    )
     return prompt_text, full_text
 
 
@@ -1065,8 +1130,12 @@ def parse_qwen4_tool_calls(
             fn_name = xml_match.group(1).strip()
             params_body = xml_match.group(2)
             parsed_args: dict[str, Any] = {}
+            blank_key = False
             for pm in _QWEN4_XML_PARAM_RE.finditer(params_body):
                 p_key = pm.group(1).strip()
+                if not p_key:
+                    blank_key = True
+                    break
                 p_val_raw = pm.group(2)
                 if p_val_raw.startswith("\n"):
                     p_val_raw = p_val_raw[1:]
@@ -1082,6 +1151,17 @@ def parse_qwen4_tool_calls(
                         valid_json=False,
                         complete=True,
                         parse_error="empty function name in <tool_call>",
+                    )
+                )
+            elif blank_key:
+                calls.append(
+                    ParsedToolCall(
+                        name=fn_name,
+                        args={},
+                        raw_args=body,
+                        valid_json=False,
+                        complete=True,
+                        parse_error="empty <parameter=> name in <tool_call>",
                     )
                 )
             else:
@@ -1207,6 +1287,259 @@ def parse_qwen4_tool_call(
 ) -> ParsedToolCall | None:
     """Return the first Qwen4/Qwen3.5 ``<tool_call>`` in ``raw_text``, or ``None``."""
     calls = parse_qwen4_tool_calls(raw_text, prefilled_open_think=prefilled_open_think)
+    return calls[0] if calls else None
+
+
+_GLM5_ARG_PAIR_RE = re.compile(
+    r"<arg_key>(.*?)</arg_key>\s*<arg_value>(.*?)</arg_value>",
+    re.DOTALL,
+)
+_GLM5_BARE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
+
+
+def _parse_json_tool_call_body(body: str) -> ParsedToolCall:
+    try:
+        decoded = json.loads(body, parse_constant=_reject_nonfinite_json)
+    except (ValueError, RecursionError) as exc:
+        return ParsedToolCall(
+            name="<invalid>",
+            args={},
+            raw_args=body,
+            valid_json=False,
+            complete=True,
+            parse_error=str(exc),
+        )
+    if not isinstance(decoded, dict):
+        return ParsedToolCall(
+            name="<invalid>",
+            args={},
+            raw_args=body,
+            valid_json=False,
+            complete=True,
+            parse_error=f"tool call payload must be a JSON object, got {type(decoded).__name__}",
+        )
+    fn_name_val = decoded.get("name")
+    if not isinstance(fn_name_val, str) or not fn_name_val.strip():
+        return ParsedToolCall(
+            name="<missing>",
+            args={},
+            raw_args=body,
+            valid_json=False,
+            complete=True,
+            parse_error="JSON <tool_call> requires non-empty string 'name'",
+        )
+    raw_fn_args = decoded.get("arguments")
+    if raw_fn_args is None and "args" in decoded:
+        raw_fn_args = decoded.get("args")
+    if raw_fn_args is None:
+        fn_args: dict[str, Any] = {}
+    elif isinstance(raw_fn_args, str):
+        stripped_args = raw_fn_args.strip()
+        if not stripped_args:
+            fn_args = {}
+        else:
+            try:
+                loaded_args = json.loads(stripped_args, parse_constant=_reject_nonfinite_json)
+            except (ValueError, RecursionError) as exc:
+                return ParsedToolCall(
+                    name=fn_name_val.strip(),
+                    args={},
+                    raw_args=body,
+                    valid_json=False,
+                    complete=True,
+                    parse_error=f"invalid JSON in tool arguments: {exc}",
+                )
+            if not isinstance(loaded_args, dict):
+                return ParsedToolCall(
+                    name=fn_name_val.strip(),
+                    args={},
+                    raw_args=body,
+                    valid_json=False,
+                    complete=True,
+                    parse_error="tool arguments JSON string must decode to an object",
+                )
+            fn_args = loaded_args
+    elif isinstance(raw_fn_args, dict):
+        fn_args = raw_fn_args
+    else:
+        return ParsedToolCall(
+            name=fn_name_val.strip(),
+            args={},
+            raw_args=body,
+            valid_json=False,
+            complete=True,
+            parse_error=f"tool arguments must be dict or JSON string, got {type(raw_fn_args).__name__}",
+        )
+    return ParsedToolCall(
+        name=fn_name_val.strip(),
+        args=fn_args,
+        raw_args=body,
+        valid_json=True,
+        complete=True,
+        parse_error=None,
+    )
+
+
+def parse_glm5_tool_calls(
+    raw_text: str,
+    *,
+    prefilled_open_think: bool = False,
+) -> list[ParsedToolCall]:
+    """Extract all GLM-5.3 ``<tool_call>fn_name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>`` calls (with JSON fallback).
+
+    Never parses tool calls inside an unclosed ``<think>`` region.
+    """
+    if prefilled_open_think and "</think>" not in raw_text:
+        return []
+    visible, truncated_in_think = _strip_leading_think_region(raw_text)
+    if truncated_in_think or QWEN4_TOOL_CALL_OPEN not in visible:
+        return []
+
+    calls: list[ParsedToolCall] = []
+    pos = 0
+    while True:
+        start = visible.find(QWEN4_TOOL_CALL_OPEN, pos)
+        if start < 0:
+            break
+        body_start = start + len(QWEN4_TOOL_CALL_OPEN)
+        end = visible.find(QWEN4_TOOL_CALL_CLOSE, body_start)
+        if end < 0:
+            raw_fragment = visible[body_start:].strip()
+            func_hint = ""
+            if "<arg_key>" in raw_fragment:
+                func_hint = raw_fragment.split("<arg_key>", 1)[0].strip()
+            else:
+                m_json_name = re.search(r'"name"\s*:\s*"([^"]+)"', raw_fragment)
+                if m_json_name is not None:
+                    func_hint = m_json_name.group(1).strip()
+                elif raw_fragment and not raw_fragment.startswith("{"):
+                    first_line = raw_fragment.splitlines()[0].strip()
+                    if _GLM5_BARE_NAME_RE.fullmatch(first_line):
+                        func_hint = first_line
+            calls.append(
+                ParsedToolCall(
+                    name=func_hint or "<truncated>",
+                    args={},
+                    raw_args=raw_fragment,
+                    valid_json=False,
+                    complete=False,
+                    parse_error="truncated tool call before </tool_call>",
+                )
+            )
+            break
+
+        body = visible[body_start:end].strip()
+        pos = end + len(QWEN4_TOOL_CALL_CLOSE)
+        if not body:
+            calls.append(
+                ParsedToolCall(
+                    name="<empty>",
+                    args={},
+                    raw_args="",
+                    valid_json=False,
+                    complete=True,
+                    parse_error="empty <tool_call> block",
+                )
+            )
+            continue
+
+        if "<arg_key>" in body or "<arg_value>" in body:
+            tag_indices = [
+                idx for idx in (body.find("<arg_key>"), body.find("<arg_value>")) if idx >= 0
+            ]
+            first_tag = min(tag_indices)
+            fn_name = body[:first_tag].strip()
+            args_part = body[first_tag:]
+            if not fn_name:
+                calls.append(
+                    ParsedToolCall(
+                        name="<empty>",
+                        args={},
+                        raw_args=body,
+                        valid_json=False,
+                        complete=True,
+                        parse_error="empty function name in <tool_call>",
+                    )
+                )
+                continue
+            matches = list(_GLM5_ARG_PAIR_RE.finditer(args_part))
+            if (
+                not matches
+                or len(matches) != args_part.count("<arg_key>")
+                or len(matches) != args_part.count("<arg_value>")
+            ):
+                calls.append(
+                    ParsedToolCall(
+                        name=fn_name,
+                        args={},
+                        raw_args=body,
+                        valid_json=False,
+                        complete=True,
+                        parse_error="malformed <arg_key>/<arg_value> pair in <tool_call>",
+                    )
+                )
+                continue
+            parsed_args: dict[str, Any] = {}
+            blank_key = False
+            for pm in matches:
+                p_key = pm.group(1).strip()
+                if not p_key:
+                    blank_key = True
+                    break
+                p_val_raw = pm.group(2)
+                if p_val_raw.startswith("\n"):
+                    p_val_raw = p_val_raw[1:]
+                if p_val_raw.endswith("\n"):
+                    p_val_raw = p_val_raw[:-1]
+                parsed_args[p_key] = _decode_qwen4_param_value(p_val_raw)
+            if blank_key:
+                calls.append(
+                    ParsedToolCall(
+                        name=fn_name,
+                        args={},
+                        raw_args=body,
+                        valid_json=False,
+                        complete=True,
+                        parse_error="empty <arg_key> in <tool_call>",
+                    )
+                )
+                continue
+            calls.append(
+                ParsedToolCall(
+                    name=fn_name,
+                    args=parsed_args,
+                    raw_args=body,
+                    valid_json=True,
+                    complete=True,
+                    parse_error=None,
+                )
+            )
+            continue
+
+        if _GLM5_BARE_NAME_RE.fullmatch(body):
+            calls.append(
+                ParsedToolCall(
+                    name=body,
+                    args={},
+                    raw_args=body,
+                    valid_json=True,
+                    complete=True,
+                    parse_error=None,
+                )
+            )
+            continue
+
+        calls.append(_parse_json_tool_call_body(body))
+    return calls
+
+
+def parse_glm5_tool_call(
+    raw_text: str,
+    *,
+    prefilled_open_think: bool = False,
+) -> ParsedToolCall | None:
+    """Return the first GLM-5.3 ``<tool_call>`` in ``raw_text``, or ``None``."""
+    calls = parse_glm5_tool_calls(raw_text, prefilled_open_think=prefilled_open_think)
     return calls[0] if calls else None
 
 

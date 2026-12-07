@@ -45,6 +45,12 @@ from nlop.inkling import (
     _parse_safetensors_bytes,
     _sha256_bytes,
 )
+from nlop.inkling import (
+    parse_glm5_tool_call as parse_glm5_tool_call,
+)
+from nlop.inkling import (
+    parse_glm5_tool_calls as parse_glm5_tool_calls,
+)
 from nlop.model_families import register_vllm_export_verifier
 
 # ---------------------------------------------------------------------------
@@ -177,6 +183,7 @@ def render_glm5_chat_prompt(
     *,
     reasoning_effort: str = "low",
     clear_thinking: bool = True,
+    tools: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
     """Render a GLM-5.3 generation prompt using strict ``reasoning_effort`` validation."""
     effort = normalize_glm5_reasoning_effort(reasoning_effort)
@@ -186,6 +193,8 @@ def render_glm5_chat_prompt(
         "reasoning_effort": effort,
         "clear_thinking": bool(clear_thinking),
     }
+    if tools:
+        template_kwargs["tools"] = [dict(t) for t in tools]
     filtered = _filter_apply_chat_template_kwargs(processor, template_kwargs)
     return str(processor.apply_chat_template(list(prompt_messages), **filtered))
 
@@ -198,6 +207,7 @@ def render_glm5_sft_pair(
     reasoning_effort: str = "low",
     raw_completion: bool = False,
     clear_thinking: bool = True,
+    tools: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[str, str]:
     """Render ``(prompt_text, full_text)`` for GLM-5.3 direct SFT or Thinking-RFT.
 
@@ -218,6 +228,7 @@ def render_glm5_sft_pair(
         messages,
         reasoning_effort=effort,
         clear_thinking=clear_thinking,
+        tools=tools,
     )
 
     if raw_completion:
@@ -233,6 +244,8 @@ def render_glm5_sft_pair(
             "reasoning_effort": effort,
             "clear_thinking": bool(clear_thinking),
         }
+        if tools:
+            template_kwargs["tools"] = [dict(t) for t in tools]
         filtered = _filter_apply_chat_template_kwargs(processor, template_kwargs)
         rendered_full = str(processor.apply_chat_template(full_messages, **filtered))
         if rendered_full.startswith(prompt_text):

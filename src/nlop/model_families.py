@@ -52,6 +52,8 @@ from nlop.inkling import (
     is_thinking_enabled,
     normalize_inkling_wire_effort,
     normalize_reasoning_effort,
+    parse_glm5_tool_call,
+    parse_glm5_tool_calls,
     parse_inkling_thinking_trace,
     parse_inkling_tool_call,
     parse_inkling_tool_calls,
@@ -711,16 +713,57 @@ def build_qwen4_multiturn_prompt(
     return "".join(parts), extra_images
 
 
+def _format_glm5_system_header(
+    system_prompt: str | None,
+    tool_declarations: Sequence[Mapping[str, Any]] | None,
+) -> str:
+    if not system_prompt and not tool_declarations:
+        return ""
+    sys_chunks: list[str] = []
+    if system_prompt:
+        sys_chunks.append(system_prompt)
+    if tool_declarations:
+        tools_lines = [
+            "# Tools\n\n"
+            "You may call one or more functions to assist with the user query.\n\n"
+            "You are provided with function signatures within <tools></tools> XML tags:\n"
+            "<tools>"
+        ]
+        for td in tool_declarations:
+            tools_lines.append(json.dumps(dict(td), ensure_ascii=False))
+        tools_lines.append("</tools>")
+        sys_chunks.append("\n".join(tools_lines))
+    return "<|system|>\n" + "\n\n".join(sys_chunks)
+
+
 def build_glm5_prompt(
     user_prompt: str,
     *,
     enable_thinking: bool = True,
     include_image: bool = True,
+    system_prompt: str | None = None,
+    tool_declarations: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
     """Build GLM-5.3 single-turn prompt matching GLM chat template conventions."""
+    sys_header = _format_glm5_system_header(system_prompt, tool_declarations)
     img_prefix = "<|begin_of_image|><|image|><|end_of_image|>" if include_image else ""
     think_suffix = "<think>\n" if enable_thinking else "<think></think>\n"
-    return f"[gMASK]<sop><|user|>\n{img_prefix}{user_prompt}<|assistant|>\n{think_suffix}"
+    return (
+        f"[gMASK]<sop>{sys_header}<|user|>\n{img_prefix}{user_prompt}<|assistant|>\n{think_suffix}"
+    )
+
+
+def _format_glm5_tool_call_xml(name: str, args: Any) -> str:
+    if isinstance(args, Mapping):
+        items = args.items()
+    else:
+        items = ()
+    parts = [f"<tool_call>{name}"]
+    for k, v in items:
+        v_text = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+        parts.append(f"<arg_key>{k}</arg_key><arg_value>{v_text}</arg_value>")
+    parts.append("</tool_call>")
+    return "".join(parts)
 
 
 def build_glm5_multiturn_prompt(
@@ -729,21 +772,53 @@ def build_glm5_multiturn_prompt(
     *,
     enable_thinking: bool = True,
     include_initial_image: bool = True,
+    system_prompt: str | None = None,
+    tool_declarations: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[str, list[str]]:
     """Build GLM-5.3 multi-turn prompt with clean assistant history."""
+    sys_header = _format_glm5_system_header(system_prompt, tool_declarations)
     img_prefix = "<|begin_of_image|><|image|><|end_of_image|>" if include_initial_image else ""
-    parts = [f"[gMASK]<sop><|user|>\n{img_prefix}{initial_prompt}"]
+    parts = [f"[gMASK]<sop>{sys_header}<|user|>\n{img_prefix}{initial_prompt}"]
     extra_images: list[str] = []
     for turn in history:
-        reply = history_clean_text(turn)
-        parts.append(f"<|assistant|>\n{reply}")
-        fb_img = turn.get("feedback_image")
-        fb_prefix = ""
-        if fb_img:
-            fb_prefix = "<|begin_of_image|><|image|><|end_of_image|>"
-            extra_images.append(str(fb_img))
-        fb_text = str(turn["feedback_text"])
-        parts.append(f"<|user|>\n{fb_prefix}{fb_text}")
+        is_tool = turn.get("tool_call") is not None or turn.get("tool_result") is not None
+        if is_tool:
+            tc = turn.get("tool_call")
+            tr = turn.get("tool_result")
+            thinking = turn.get("thinking")
+            if isinstance(tc, Mapping):
+                tc_name = str(tc.get("name") or turn.get("tool_name") or "tool")
+                tc_args = tc["args"] if "args" in tc else tc.get("arguments", {})
+                rendered_tc = _format_glm5_tool_call_xml(tc_name, tc_args)
+            else:
+                rendered_tc = str(tc or "")
+            if thinking and "<think>" not in rendered_tc:
+                rendered_tc = f"<think>\n{thinking}\n</think>\n{rendered_tc}"
+            elif "<think>" not in rendered_tc:
+                rendered_tc = f"<think></think>\n{rendered_tc}"
+            parts.append(f"<|assistant|>\n{rendered_tc}")
+            fb_img = turn.get("feedback_image")
+            fb_img_prefix = ""
+            if fb_img:
+                fb_img_prefix = "<|begin_of_image|><|image|><|end_of_image|>"
+                extra_images.append(str(fb_img))
+            tr_body = tr if isinstance(tr, str) else json.dumps(tr, ensure_ascii=False)
+            parts.append(
+                f"<|observation|><tool_response>\n{fb_img_prefix}{tr_body}\n</tool_response>"
+            )
+            fb_text = turn.get("feedback_text")
+            if fb_text is not None and str(fb_text):
+                parts.append(f"<|user|>\n{fb_text}")
+        else:
+            reply = history_clean_text(turn)
+            parts.append(f"<|assistant|>\n{reply}")
+            fb_img = turn.get("feedback_image")
+            fb_prefix = ""
+            if fb_img:
+                fb_prefix = "<|begin_of_image|><|image|><|end_of_image|>"
+                extra_images.append(str(fb_img))
+            fb_text = str(turn["feedback_text"])
+            parts.append(f"<|user|>\n{fb_prefix}{fb_text}")
     think_suffix = "<think>\n" if enable_thinking else "<think></think>\n"
     parts.append(f"<|assistant|>\n{think_suffix}")
     return "".join(parts), extra_images
@@ -811,6 +886,7 @@ class ModelFamilyProtocol(Protocol):
         enable_thinking: bool | None = None,
         raw_completion: bool = False,
         preserve_thinking: bool | None = None,
+        tools: Sequence[Mapping[str, Any]] | None = None,
     ) -> str: ...
 
     def render_sft_pair(
@@ -823,6 +899,7 @@ class ModelFamilyProtocol(Protocol):
         enable_thinking: bool | None = None,
         raw_completion: bool = False,
         preserve_thinking: bool | None = None,
+        tools: Sequence[Mapping[str, Any]] | None = None,
     ) -> tuple[str, str]: ...
 
     def build_hf_prompt_for_rl(
@@ -1077,6 +1154,8 @@ class ModelFamilyAdapter:
         """Parse native tool calls from a raw model completion for this family."""
         if self.is_inkling:
             return parse_inkling_tool_calls(raw_text)
+        if self.name.startswith("glm5"):
+            return parse_glm5_tool_calls(raw_text, prefilled_open_think=prefilled_open_think)
         return parse_qwen4_tool_calls(raw_text, prefilled_open_think=prefilled_open_think)
 
     def parse_tool_call(
@@ -1088,6 +1167,8 @@ class ModelFamilyAdapter:
         """Return the first native tool call in ``raw_text`` for this family, or ``None``."""
         if self.is_inkling:
             return parse_inkling_tool_call(raw_text)
+        if self.name.startswith("glm5"):
+            return parse_glm5_tool_call(raw_text, prefilled_open_think=prefilled_open_think)
         return parse_qwen4_tool_call(raw_text, prefilled_open_think=prefilled_open_think)
 
     def format_tool_response(
@@ -1113,13 +1194,16 @@ class ModelFamilyAdapter:
                 )
                 obs = obs + (img_tok * n_imgs)
             return obs
-        if self.name == "glm5_next":
+        if self.name.startswith("glm5"):
             body = tool_result if isinstance(tool_result, str) else json.dumps(tool_result)
             if is_error and not body.startswith("[tool_error"):
                 body = f"[tool_error:{tool_name.strip()}] {body}"
             img_prefix = "<|begin_of_image|><|image|><|end_of_image|>" * n_imgs
             think_prefix = "<think>\n" if enable_thinking else "<think></think>\n"
-            return f"<|observation|>\n{img_prefix}{body}\n<|assistant|>\n{think_prefix}"
+            return (
+                f"<|observation|><tool_response>\n{img_prefix}{body}\n</tool_response>\n"
+                f"<|assistant|>\n{think_prefix}"
+            )
         return format_qwen4_tool_result(
             tool_name,
             tool_result,
@@ -1167,7 +1251,11 @@ class ModelFamilyAdapter:
             )
         if self.name == "glm5_next":
             return build_glm5_prompt(
-                user_prompt, enable_thinking=think_on, include_image=include_image
+                user_prompt,
+                enable_thinking=think_on,
+                include_image=include_image,
+                system_prompt=system_prompt,
+                tool_declarations=tool_declarations,
             )
         return build_qwen35_prompt(
             user_prompt, enable_thinking=think_on, include_image=include_image
@@ -1217,6 +1305,8 @@ class ModelFamilyAdapter:
                 history,
                 enable_thinking=think_on,
                 include_initial_image=include_initial_image,
+                system_prompt=system_prompt,
+                tool_declarations=tool_declarations,
             )
         return build_qwen35_multiturn_prompt(
             initial_prompt,
@@ -1256,6 +1346,7 @@ class ModelFamilyAdapter:
         enable_thinking: bool | None = None,
         raw_completion: bool = False,
         preserve_thinking: bool | None = None,
+        tools: Sequence[Mapping[str, Any]] | None = None,
     ) -> str:
         """Render a generation prompt via ``processor.apply_chat_template`` for this family."""
         return render_family_chat_prompt(
@@ -1266,6 +1357,7 @@ class ModelFamilyAdapter:
             enable_thinking=enable_thinking,
             raw_completion=raw_completion,
             preserve_thinking=preserve_thinking,
+            tools=tools,
         )
 
     def render_sft_pair(
@@ -1278,6 +1370,7 @@ class ModelFamilyAdapter:
         enable_thinking: bool | None = None,
         raw_completion: bool = False,
         preserve_thinking: bool | None = None,
+        tools: Sequence[Mapping[str, Any]] | None = None,
     ) -> tuple[str, str]:
         """Render ``(prompt_text, full_text)`` with strict prompt-prefix invariance & family EOS."""
         return render_family_sft_pair(
@@ -1289,6 +1382,7 @@ class ModelFamilyAdapter:
             enable_thinking=enable_thinking,
             raw_completion=raw_completion,
             preserve_thinking=preserve_thinking,
+            tools=tools,
         )
 
     def build_hf_prompt_for_rl(
@@ -2134,6 +2228,7 @@ def render_family_chat_prompt(
             is_inkling=False,
             reasoning_effort=reasoning_effort,
             raw_completion=raw_completion,
+            tools=tools,
         )
     adapter = get_model_family(family)
     if adapter.is_inkling:
@@ -2144,6 +2239,7 @@ def render_family_chat_prompt(
             is_inkling=True,
             reasoning_effort=eff,
             raw_completion=raw_completion,
+            tools=tools,
         )
     extra = normalize_family_thinking_kwargs(
         adapter,
@@ -2197,6 +2293,7 @@ def render_family_sft_pair(
             is_inkling=False,
             reasoning_effort=reasoning_effort,
             raw_completion=raw_completion,
+            tools=tools,
         )
     adapter = get_model_family(family)
     if adapter.is_inkling:
@@ -2208,6 +2305,7 @@ def render_family_sft_pair(
             is_inkling=True,
             reasoning_effort=eff,
             raw_completion=raw_completion,
+            tools=tools,
         )
 
     prompt_text = render_family_chat_prompt(
