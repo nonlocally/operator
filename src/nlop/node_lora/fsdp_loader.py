@@ -2306,6 +2306,56 @@ def _atomic_replace_dir(tmp_dir: Path, dest_dir: Path, *, overwrite: bool) -> No
         os.rename(tmp_dir, dest_dir)
 
 
+def _gather_dtensor_to_cpu(val: Any, *, rank: int = 0) -> Any:
+    """Collectively gather a DTensor (including CPU-offloaded CUDA-mesh DTensors) to CPU on rank 0."""
+    import torch
+
+    if not hasattr(val, "full_tensor"):
+        if isinstance(val, torch.Tensor):
+            return val.detach().cpu().contiguous().clone() if rank == 0 else None
+        return copy.deepcopy(val) if rank == 0 else None
+
+    mesh = getattr(val, "device_mesh", None)
+    mesh_dev_type = str(getattr(mesh, "device_type", "") or "")
+    val_dev = getattr(val, "device", None)
+    val_dev_type = str(getattr(val_dev, "type", "") or "")
+
+    full_val = None
+    tmp_dtensor = None
+    local_compute = None
+    try:
+        if (
+            val_dev_type == "cpu"
+            and mesh_dev_type
+            and mesh_dev_type != "cpu"
+            and hasattr(val, "to_local")
+        ):
+            from torch.distributed.tensor import DTensor
+
+            if mesh_dev_type == "cuda":
+                compute_dev = torch.device("cuda", torch.cuda.current_device())
+            else:
+                compute_dev = torch.device(mesh_dev_type)
+            local_compute = val.to_local().detach().to(device=compute_dev)
+            tmp_dtensor = DTensor.from_local(
+                local_compute,
+                mesh,
+                val.placements,
+                run_check=False,
+                shape=val.shape,
+                stride=val.stride(),
+            )
+            full_val = tmp_dtensor.full_tensor()
+        else:
+            full_val = val.full_tensor()
+
+        if rank == 0:
+            return full_val.detach().cpu().contiguous().clone()
+        return None
+    finally:
+        del full_val, tmp_dtensor, local_compute
+
+
 def gather_peft_lora_state_dict(
     model: Any,
     *,
@@ -2330,9 +2380,9 @@ def gather_peft_lora_state_dict(
         if not allow_vision_lora and ("vision" in name.lower() or "visual" in name.lower()):
             raise CheckpointError(f"Refusing to gather vision LoRA parameter: {name!r}")
         st_key = _peft_param_to_safetensors_key(name, adapter_name=adapter_name)
-        full = param.full_tensor() if hasattr(param, "full_tensor") else param
+        cpu_tensor = _gather_dtensor_to_cpu(param, rank=rank)
         if rank == 0:
-            gathered[st_key] = full.detach().cpu().contiguous().clone()
+            gathered[st_key] = cpu_tensor
     return gathered
 
 
@@ -2523,9 +2573,9 @@ def _gather_fsdp_optimizer_state_dict(optimizer: Any, *, rank: int = 0) -> dict[
         for key in sorted(entry):
             val = entry[key]
             if hasattr(val, "full_tensor"):
-                full_val = val.full_tensor()
+                gathered_val = _gather_dtensor_to_cpu(val, rank=rank)
                 if rank == 0:
-                    gathered_entry[key] = full_val.detach().cpu().clone()
+                    gathered_entry[key] = gathered_val
             elif isinstance(val, torch.Tensor):
                 if rank == 0:
                     gathered_entry[key] = val.detach().cpu().clone()

@@ -1794,3 +1794,303 @@ def test_fsdp_cpu_offload_materializes_params_on_cpu_and_buffers_on_compute_devi
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
+
+
+def test_gather_dtensor_to_cpu_handles_cuda_mesh_cpu_offloaded_dtensors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CPU-offloaded DTensors on a cuda-typed mesh must stage onto the compute device before
+    .full_tensor() inside gather_peft_lora_state_dict, _gather_fsdp_optimizer_state_dict,
+    and save_fsdp_sft_checkpoint.
+    """
+    torch = pytest.importorskip("torch")
+    import torch.distributed.tensor as dt_mod
+    from peft import LoraConfig
+
+    class _FakeMesh:
+        device_type = "cuda"
+
+    class _FakeCudaMeshDTensor:
+        def __init__(self, local: Any, dev_type: str = "cpu") -> None:
+            self._local = local
+            self.device = torch.device(dev_type)
+            self.device_mesh = _FakeMesh()
+            self.placements = ("Shard(0)",)
+            self.shape = local.shape
+            self._stride = local.stride()
+
+        def to_local(self) -> Any:
+            return self._local
+
+        def stride(self) -> tuple[int, ...]:
+            return self._stride
+
+        def full_tensor(self) -> Any:
+            if self.device.type == "cpu" and self.device_mesh.device_type == "cuda":
+                raise RuntimeError("No backend type associated with device type cpu")
+            return self._local.detach().clone()
+
+    staged_devices: list[str] = []
+    orig_tensor_to = torch.Tensor.to
+
+    def _mock_to(self_t: Any, *args: Any, **kwargs: Any) -> Any:
+        dev = kwargs.get("device", args[0] if args else None)
+        if dev is not None and str(dev).startswith("cuda"):
+            staged_devices.append(str(dev))
+            return self_t.detach().clone()
+        return orig_tensor_to(self_t, *args, **kwargs)
+
+    class _StagedDTensor:
+        @staticmethod
+        def from_local(
+            local_t: Any,
+            mesh: Any,
+            placements: Any,
+            *,
+            run_check: bool = False,
+            shape: Any = None,
+            stride: Any = None,
+        ) -> _FakeCudaMeshDTensor:
+            assert run_check is False
+            assert mesh.device_type == "cuda"
+            return _FakeCudaMeshDTensor(local_t, dev_type="cuda")
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.Tensor, "to", _mock_to)
+    monkeypatch.setattr(dt_mod, "DTensor", _StagedDTensor)
+
+    w_a = torch.tensor([[1.0, 2.0]], dtype=torch.float32)
+    w_b = torch.tensor([[3.0], [4.0]], dtype=torch.float32)
+    dt_a = _FakeCudaMeshDTensor(w_a, dev_type="cpu")
+    dt_b = _FakeCudaMeshDTensor(w_b, dev_type="cpu")
+    dt_a.requires_grad = True
+    dt_b.requires_grad = True
+
+    class _FakePeftModel:
+        def __init__(self) -> None:
+            self.peft_config = {"default": LoraConfig(r=1, lora_alpha=2, target_modules=["q_proj"])}
+
+        def named_parameters(self):
+            return [
+                ("base_model.model.layers.0.self_attn.q_proj.lora_A.default.weight", dt_a),
+                ("base_model.model.layers.0.self_attn.q_proj.lora_B.default.weight", dt_b),
+            ]
+
+    class _FakeOpt:
+        param_groups = [{"params": [dt_a, dt_b]}]
+
+        def state_dict(self) -> dict[str, Any]:
+            return {
+                "state": {
+                    0: {
+                        "step": torch.tensor(5.0),
+                        "exp_avg": _FakeCudaMeshDTensor(w_a * 0.1, dev_type="cpu"),
+                        "exp_avg_sq": _FakeCudaMeshDTensor(w_a * 0.01, dev_type="cpu"),
+                    },
+                    1: {
+                        "step": torch.tensor(5.0),
+                        "exp_avg": _FakeCudaMeshDTensor(w_b * 0.1, dev_type="cpu"),
+                        "exp_avg_sq": _FakeCudaMeshDTensor(w_b * 0.01, dev_type="cpu"),
+                    },
+                },
+                "param_groups": [{"params": [0, 1], "lr": 1e-4}],
+            }
+
+    class _FakeSched:
+        def state_dict(self) -> dict[str, Any]:
+            return {"last_epoch": 5}
+
+    model = _FakePeftModel()
+    opt = _FakeOpt()
+
+    # Rank 0 gathers full CPU tensors; rank 1 participates in collective without returning payload
+    gathered_lora_r0 = fsdp_loader.gather_peft_lora_state_dict(model, rank=0)
+    gathered_lora_r1 = fsdp_loader.gather_peft_lora_state_dict(model, rank=1)
+    assert gathered_lora_r1 == {}
+    assert torch.equal(
+        gathered_lora_r0["base_model.model.layers.0.self_attn.q_proj.lora_A.weight"], w_a
+    )
+    assert torch.equal(
+        gathered_lora_r0["base_model.model.layers.0.self_attn.q_proj.lora_B.weight"], w_b
+    )
+
+    gathered_opt_r0 = fsdp_loader._gather_fsdp_optimizer_state_dict(opt, rank=0)
+    gathered_opt_r1 = fsdp_loader._gather_fsdp_optimizer_state_dict(opt, rank=1)
+    assert gathered_opt_r1 == {}
+    assert torch.allclose(gathered_opt_r0["state"][0]["exp_avg"], w_a * 0.1)
+    assert torch.allclose(gathered_opt_r0["state"][1]["exp_avg_sq"], w_b * 0.01)
+    assert staged_devices and all(d.startswith("cuda") for d in staged_devices)
+
+    ckpt_dir, _meta = fsdp_loader.save_fsdp_sft_checkpoint(
+        tmp_path / "ckpt_lora_offload",
+        step=5,
+        model=model,
+        optimizer=opt,
+        scheduler=_FakeSched(),
+        state={"global_step": 5},
+        identity={"workflow": "node_sft_rft", "fsdp_cpu_offload": True},
+        rank=0,
+        world_size=2,
+        full_ft=False,
+    )
+    assert (ckpt_dir / "adapter" / "adapter_model.safetensors").is_file()
+    assert (ckpt_dir / "optimizer.pt").is_file()
+
+
+def _gloo_worker_lora_cpu_offload_ckpt_resume_world2(
+    rank: int,
+    port: int,
+    model_dir_str: str,
+    ckpt_root_str: str,
+    result_path_str: str,
+) -> None:
+    import torch
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=2,
+    )
+    try:
+        mesh = init_device_mesh("cpu", (2,))
+        built = fsdp_loader.build_fsdp2_lora_model(
+            model_dir_str,
+            mesh=mesh,
+            device=torch.device("cpu"),
+            lora_rank=4,
+            lora_alpha=8,
+            gradient_checkpointing=True,
+            model_family="qwen3_5",
+            rank=rank,
+            full_ft=False,
+            cpu_offload=True,
+        )
+        model = built["model"]
+        opt = torch.optim.AdamW(built["trainable"].values(), lr=1e-2, weight_decay=0.0)
+        sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=lambda _s: 1.0)
+
+        inp = torch.tensor([[1 + rank, 2, 3, 4]], dtype=torch.long)
+        loss = model(input_ids=inp, use_cache=False).logits.float().square().mean()
+        loss.backward()
+        fsdp_sft._clip_grad_norm(
+            list(built["trainable"].values()), 1.0, cpu_offload=True, device=torch.device("cpu")
+        )
+        opt.step()
+        sched.step()
+        opt.zero_grad(set_to_none=True)
+
+        identity = {"workflow": "node_sft_rft", "model_family": "qwen3_5"}
+        ckpt_dir, _meta = fsdp_loader.save_fsdp_sft_checkpoint(
+            Path(ckpt_root_str),
+            step=1,
+            model=model,
+            optimizer=opt,
+            scheduler=sched,
+            state={"global_step": 1},
+            identity=identity,
+            rank=rank,
+            world_size=2,
+            full_ft=False,
+        )
+        dist.barrier()
+
+        first_name, first_param = sorted(built["trainable"].items())[0]
+        saved_local = first_param.to_local().detach().clone()
+        saved_exp_avg = opt.state[first_param]["exp_avg"].to_local().detach().clone()
+
+        with torch.no_grad():
+            for p in built["trainable"].values():
+                p.to_local().zero_()
+                if p in opt.state:
+                    for v in opt.state[p].values():
+                        if hasattr(v, "to_local"):
+                            v.to_local().zero_()
+
+        loaded = fsdp_loader.load_fsdp_sft_checkpoint(
+            ckpt_dir,
+            model=model,
+            optimizer=opt,
+            scheduler=sched,
+            expected_identity=identity,
+            device=torch.device("cpu"),
+            rank=rank,
+            world_size=2,
+            full_ft=False,
+        )
+        assert loaded["state"] == {"global_step": 1}
+        restored_match = bool(
+            torch.allclose(first_param.to_local(), saved_local, rtol=1e-6, atol=1e-6)
+        )
+        opt_match = bool(
+            torch.allclose(
+                opt.state[first_param]["exp_avg"].to_local(),
+                saved_exp_avg,
+                rtol=1e-6,
+                atol=1e-6,
+            )
+        )
+        if rank == 0:
+            Path(result_path_str).write_text(
+                json.dumps(
+                    {
+                        "param": first_name,
+                        "restored_match": restored_match,
+                        "opt_match": opt_match,
+                    }
+                ),
+                encoding="utf-8",
+            )
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def test_lora_cpu_offload_world_size_2_save_and_resume_checkpoint(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    import torch.multiprocessing as mp
+    from transformers import AutoModelForCausalLM
+    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+
+    model_dir = tmp_path / "tiny_qwen35_lora_w2"
+    model_dir.mkdir()
+    cfg = Qwen3_5TextConfig(
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        linear_conv_kernel_dim=2,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        linear_num_key_heads=1,
+        linear_num_value_heads=2,
+        vocab_size=64,
+        tie_word_embeddings=True,
+    )
+    cfg.save_pretrained(model_dir)
+    with torch.device("cpu"):
+        init_m = AutoModelForCausalLM.from_config(cfg, attn_implementation="sdpa")
+    _make_safetensors_file(
+        model_dir / "model.safetensors",
+        {
+            k: v.detach().to(torch.bfloat16).contiguous()
+            for k, v in init_m.state_dict().items()
+            if k != "lm_head.weight"
+        },
+    )
+
+    ckpt_root = tmp_path / "ckpts_w2_lora"
+    result_path = tmp_path / "w2_resume.json"
+    mp.spawn(
+        _gloo_worker_lora_cpu_offload_ckpt_resume_world2,
+        args=(_free_port(), str(model_dir), str(ckpt_root), str(result_path)),
+        nprocs=2,
+        join=True,
+    )
+    res = json.loads(result_path.read_text(encoding="utf-8"))
+    assert res["restored_match"] is True
+    assert res["opt_match"] is True
