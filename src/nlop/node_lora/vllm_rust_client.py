@@ -523,6 +523,11 @@ def build_vllm_serve_command(
             "--logprobs-mode",
             str(logprobs_mode),
             "--enable-lora",
+            *(
+                ("--enable-tower-connector-lora",)
+                if (allow_vision_lora and family.name == "qwen4_moe")
+                else ()
+            ),
             "--max-lora-rank",
             str(int(max_lora_rank)),
             "--max-loras",
@@ -912,8 +917,13 @@ class VLLMRustClient:
         if group_size < 1:
             raise ValueError("group_size must be >= 1")
         family = self.config.family_adapter
+        eff_reasoning_effort = (
+            task["reasoning_effort"]
+            if "reasoning_effort" in task and task["reasoning_effort"] is not None
+            else reasoning_effort
+        )
         _effort, chat_template_kwargs = _normalize_family_client_effort_and_kwargs(
-            family, reasoning_effort=reasoning_effort, clear_thinking=clear_thinking
+            family, reasoning_effort=eff_reasoning_effort, clear_thinking=clear_thinking
         )
         eff_stop_ids = (
             tuple(int(t) for t in stop_token_ids)
@@ -1008,7 +1018,7 @@ class VLLMRustClient:
             verify_prompt_token_alignment(prompt_ids, expected_prompt_ids)
 
         default_prefilled_open = family.prefills_open_think_tag and family.resolve_enable_thinking(
-            reasoning_effort=reasoning_effort
+            reasoning_effort=eff_reasoning_effort
         )
         prefilled_open = bool(task.get("prefilled_open", default_prefilled_open))
         prefilled_text = bool(task.get("prefilled_text", False))

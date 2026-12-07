@@ -53,6 +53,7 @@ import copy
 import enum
 import errno
 import hashlib
+import inspect
 import io
 import json
 import logging
@@ -2268,15 +2269,17 @@ class ToolHTTPClient:
         args: Mapping[str, Any],
         task_id: str,
         turn: int,
+        rollout_id: str | None = None,
     ) -> dict[str, Any]:
-        payload = normalize_tool_request(
-            {
-                "tool_name": tool_name,
-                "args": dict(args),
-                "task_id": task_id,
-                "turn": int(turn),
-            }
-        )
+        raw_req: dict[str, Any] = {
+            "tool_name": tool_name,
+            "args": dict(args),
+            "task_id": task_id,
+            "turn": int(turn),
+        }
+        if rollout_id is not None:
+            raw_req["rollout_id"] = rollout_id
+        payload = normalize_tool_request(raw_req)
         body = json.dumps(payload, sort_keys=True, allow_nan=False).encode("utf-8")
         headers = {"Content-Type": "application/json"}
         if self.auth_token:
@@ -2292,6 +2295,44 @@ class ToolHTTPClient:
             )
         parsed = parse_strict_json(raw)
         return normalize_tool_response(parsed)
+
+    def cleanup_rollout(self, rollout_ids: str | Sequence[str]) -> dict[str, Any]:
+        """Best-effort ``POST /cleanup_rollout`` for stateful tool session teardown.
+
+        Gracefully absorbs HTTP 404 or transport errors so legacy tool servers that do not
+        implement ``/cleanup_rollout`` never fail a rollout step.
+        """
+        if isinstance(rollout_ids, str):
+            ids = [rollout_ids.strip()] if rollout_ids.strip() else []
+        else:
+            ids = list(
+                dict.fromkeys(
+                    str(rid).strip() for rid in rollout_ids if isinstance(rid, str) and rid.strip()
+                )
+            )
+        if not ids:
+            return {"ok": True, "cleaned": 0}
+        req_payload: dict[str, Any] = {"rollout_ids": ids}
+        if len(ids) == 1:
+            req_payload["rollout_id"] = ids[0]
+        body = json.dumps(req_payload, sort_keys=True, allow_nan=False).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if self.auth_token:
+            headers["Authorization"] = f"Bearer {self.auth_token}"
+        url = f"{self.base_url}/cleanup_rollout"
+        try:
+            status, raw = self._post_raw(url, headers, body)
+        except Exception:  # noqa: BLE001
+            return {"ok": False, "cleaned": 0}
+        if status < 200 or status >= 300:
+            return {"ok": False, "cleaned": 0, "http_status": status}
+        if not raw.strip():
+            return {"ok": True, "cleaned": len(ids)}
+        try:
+            parsed = parse_strict_json(raw)
+        except Exception:  # noqa: BLE001
+            return {"ok": True, "cleaned": 0}
+        return dict(parsed) if isinstance(parsed, Mapping) else {"ok": True, "cleaned": 0}
 
 
 def merge_multiturn_routed_experts(
@@ -2364,14 +2405,68 @@ def _invoke_tool_callback(
     args: Mapping[str, Any],
     task_id: str,
     turn: int,
+    rollout_id: str | None = None,
 ) -> dict[str, Any]:
     if hasattr(tool_executor, "execute_tool") and callable(tool_executor.execute_tool):
-        raw = tool_executor.execute_tool(tool_name=tool_name, args=args, task_id=task_id, turn=turn)
+        target = tool_executor.execute_tool
     elif callable(tool_executor):
-        raw = tool_executor(tool_name=tool_name, args=args, task_id=task_id, turn=turn)
+        target = tool_executor
     else:
         raise TypeError("tool_executor must be callable or expose execute_tool(...)")
+    call_kwargs: dict[str, Any] = {
+        "tool_name": tool_name,
+        "args": args,
+        "task_id": task_id,
+        "turn": turn,
+    }
+    if rollout_id is not None:
+        accepts_rollout_id = False
+        try:
+            sig = inspect.signature(target)
+            accepts_rollout_id = "rollout_id" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_rollout_id = False
+        if accepts_rollout_id:
+            call_kwargs["rollout_id"] = rollout_id
+    raw = target(**call_kwargs)
     return normalize_tool_response(raw)
+
+
+def _cleanup_tool_rollouts(tool_executor: Any, rollout_ids: Sequence[str]) -> None:
+    """Best-effort cleanup of stateful tool sessions for completed rollouts."""
+    if tool_executor is None:
+        return
+    ids = list(
+        dict.fromkeys(
+            str(rid).strip() for rid in rollout_ids if isinstance(rid, str) and rid.strip()
+        )
+    )
+    if not ids:
+        return
+    cleanup_fn = getattr(tool_executor, "cleanup_rollout", None)
+    if not callable(cleanup_fn):
+        return
+    try:
+        try:
+            sig = inspect.signature(cleanup_fn)
+            params = list(sig.parameters.values())
+        except (TypeError, ValueError):
+            params = []
+        param_names = {p.name for p in params}
+        if "rollout_ids" in param_names:
+            cleanup_fn(rollout_ids=ids)
+        elif "rollout_id" in param_names:
+            for rid in ids:
+                try:
+                    cleanup_fn(rollout_id=rid)
+                except Exception:  # noqa: BLE001
+                    pass
+        else:
+            cleanup_fn(ids)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def run_multiturn_rollout_step(
@@ -2612,6 +2707,7 @@ def run_multiturn_rollout_step(
                         args=call.args,
                         task_id=traj["task_id"],
                         turn=turn,
+                        rollout_id=traj["candidate_id"],
                     )
                 obs_images = materialize_tool_response_images(
                     tool_resp,
@@ -3043,6 +3139,7 @@ def _collect_valid_step_items(
     across all valid groups under the fixed ``B * G`` denominator!
     """
     valid_items: list[tuple[Mapping[str, Any], dict[str, Any], float]] = []
+    scored_items: list[tuple[Mapping[str, Any], dict[str, Any], dict[str, Any], float]] = []
     excluded_fault_tasks: list[dict[str, Any]] = []
     task_summaries: list[dict[str, Any]] = []
     all_rewards: list[float] = []
@@ -3185,8 +3282,9 @@ def _collect_valid_step_items(
             advs, has_signal, r_std = compute_group_advantages(rewards, mode=advantage_norm)
         if has_signal:
             nonzero_var_groups += 1
-        for vc, adv in zip(kept_cands, advs, strict=True):
+        for vc, sc, adv in zip(kept_cands, scored, advs, strict=True):
             valid_items.append((prompt, vc, adv))
+            scored_items.append((prompt, vc, dict(sc), adv))
 
         task_summaries.append(
             {
@@ -3217,6 +3315,7 @@ def _collect_valid_step_items(
 
     return {
         "valid_items": valid_items,
+        "scored_items": scored_items,
         "excluded_fault_tasks": excluded_fault_tasks,
         "task_summaries": task_summaries,
         "all_rewards": all_rewards,

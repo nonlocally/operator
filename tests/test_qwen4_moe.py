@@ -903,6 +903,8 @@ def test_vllm_serve_command_family_dispatch_and_qwen4_lora_validation(tmp_path: 
         kv_cache_dtype="nvfp4",
     )
     assert cmd_q4_vis[cmd_q4_vis.index("--kv-cache-dtype") + 1] == "nvfp4"
+    assert "--enable-tower-connector-lora" in cmd_q4_vis
+    assert "--enable-tower-connector-lora" not in cmd_q4
     for vmod in QWEN4_VLLM_VISION_LORA_TARGET_MODULES:
         assert vmod in cmd_q4_vis
 
@@ -1680,7 +1682,9 @@ def test_node_fsdp_grpo_step5_text_then_visual_noncanonical_bpe_retires_cleanly(
                         segs.append(
                             SimpleNamespace(text="<think>", allow_special=True, trainable=True)
                         )
-                        segs.append(SimpleNamespace(text=str(rc), allow_special=False, trainable=True))
+                        segs.append(
+                            SimpleNamespace(text=str(rc), allow_special=False, trainable=True)
+                        )
                         segs.append(
                             SimpleNamespace(text="</think>", allow_special=True, trainable=True)
                         )
@@ -1824,7 +1828,9 @@ def test_node_fsdp_grpo_step5_text_then_visual_noncanonical_bpe_retires_cleanly(
                 elif "Task 1" in txt:
                     tid = "t_canon_vis"
                     raw, toks = _encode_asst_turn(
-                        thinking="use npoints", tool_name="check_circuit", noncanonical_npoints=False
+                        thinking="use npoints",
+                        tool_name="check_circuit",
+                        noncanonical_npoints=False,
                     )
                 elif "Task 2" in txt:
                     tid = "t_noncanon_text"
@@ -1882,9 +1888,7 @@ def test_node_fsdp_grpo_step5_text_then_visual_noncanonical_bpe_retires_cleanly(
                 thinking="inspected render", tool_name=None, final_text="FINAL_CODE"
             )
             routed_b64 = base64.b64encode(
-                encode_npy_bytes_u8(
-                    [[[2, 3]] for _ in range(len(reencoded_ids) + len(toks2) - 1)]
-                )
+                encode_npy_bytes_u8([[[2, 3]] for _ in range(len(reencoded_ids) + len(toks2) - 1)])
             ).decode("ascii")
             return 200, json.dumps(
                 {

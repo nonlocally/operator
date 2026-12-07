@@ -123,6 +123,7 @@ from nlop.rl_lora.vllm_train import (
     TIS_MODES,
     TOKEN_NORM_MODES,
     ToolHTTPClient,
+    _cleanup_tool_rollouts,
     _collect_valid_step_items,
     _invoke_tool_callback,
     _json_bytes,
@@ -133,7 +134,15 @@ from nlop.rl_lora.vllm_train import (
     prune_staging_adapters,
     resolve_token_norm,
 )
-from nlop.telemetry import OptionalWandbLogger, append_jsonl, atomic_write_json
+from nlop.telemetry import (
+    OptionalWandbLogger,
+    append_jsonl,
+    atomic_write_json,
+    normalize_json_value,
+)
+
+DEFAULT_TOP_ROLLOUT_REWARD_THRESHOLD = 0.99
+DEFAULT_MAX_TOP_ROLLOUTS_PER_STEP = 16
 
 # ---------------------------------------------------------------------------
 # CPU-only CLI parser (aligned with nlop.rl_lora.vllm_train)
@@ -315,6 +324,15 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument("--save-every", type=int, default=10)
+    parser.add_argument(
+        "--dump-top-rollouts-every",
+        type=int,
+        default=0,
+        help=(
+            "Every N steps (0 disables), append passed/top-reward trajectories "
+            "(reward >= 0.99 or passed=True) to <output_dir>/top_rollouts.jsonl for Stage-3 SFT."
+        ),
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--sanity-probe", action="store_true")
     parser.add_argument("--signal-exit-on-done", action="store_true")
@@ -429,6 +447,8 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("--warmup-steps must be >= 0")
     if args.staging_keep_last < 0:
         parser.error("--staging-keep-last must be >= 0")
+    if args.dump_top_rollouts_every < 0:
+        parser.error("--dump-top-rollouts-every must be >= 0")
 
     if args.lora_alpha is None:
         args.lora_alpha = args.lora_rank * 2
@@ -995,6 +1015,124 @@ def _encode_qwen4_prompt_ids_for_check(
     return [int(t) for t in batch["input_ids"][0].tolist()]
 
 
+def resolve_row_max_turns(row: Mapping[str, Any], *, default_max_turns: int) -> int:
+    """Resolve optional per-row ``max_turns``, clamped to ``[1, default_max_turns]``."""
+    if (
+        isinstance(default_max_turns, bool)
+        or not isinstance(default_max_turns, int)
+        or default_max_turns < 1
+    ):
+        raise ValueError(f"default_max_turns must be >= 1, got {default_max_turns!r}")
+    raw = row.get("max_turns")
+    if raw is None:
+        return default_max_turns
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        row_id = row.get("id") or row.get("task_id") or "<unknown>"
+        raise ValueError(f"Row {row_id!r} 'max_turns' must be an integer, got {raw!r}")
+    return max(1, min(raw, default_max_turns))
+
+
+def resolve_row_reasoning_effort(
+    row: Mapping[str, Any],
+    *,
+    family: ModelFamilyAdapter,
+    default_reasoning_effort: str | float | int | None,
+    enable_thinking: bool | None = None,
+) -> str | float | int | None:
+    """Resolve optional per-row ``reasoning_effort`` normalized via ``family``."""
+    raw = row.get("reasoning_effort")
+    if raw is None:
+        return default_reasoning_effort
+    if family.name == "glm5_next":
+        return normalize_glm5_reasoning_effort(raw)
+    if family.name == "qwen4_moe":
+        return normalize_qwen4_reasoning_effort(raw, enable_thinking=enable_thinking)
+    if family.is_inkling:
+        normalized = normalize_inkling_effort(raw)
+        return resolve_inkling_effort(normalized, enable_thinking=enable_thinking)
+    ctk = family.normalize_thinking_kwargs(
+        reasoning_effort=raw,
+        enable_thinking=enable_thinking,
+    )
+    return ctk.get("reasoning_effort", raw)
+
+
+def dump_top_rollouts_for_step(
+    path: Path | str,
+    *,
+    scored_items: Sequence[tuple[Mapping[str, Any], Mapping[str, Any], Mapping[str, Any], float]],
+    global_step: int,
+    policy_version: int,
+    reward_threshold: float = DEFAULT_TOP_ROLLOUT_REWARD_THRESHOLD,
+    max_per_step: int = DEFAULT_MAX_TOP_ROLLOUTS_PER_STEP,
+) -> int:
+    """Atomically append passed / top-reward trajectories from one GRPO step to JSONL."""
+    if isinstance(max_per_step, bool) or not isinstance(max_per_step, int) or max_per_step < 1:
+        raise ValueError(f"max_per_step must be a positive integer, got {max_per_step!r}")
+    selected: list[tuple[float, str, dict[str, Any]]] = []
+    for prompt, vc, sc, adv in scored_items:
+        raw_reward = sc.get("reward", 0.0)
+        reward = (
+            float(raw_reward)
+            if (not isinstance(raw_reward, bool) and isinstance(raw_reward, (int, float)))
+            else 0.0
+        )
+        passed = bool(sc.get("passed", False))
+        if not (passed or (math.isfinite(reward) and reward >= reward_threshold)):
+            continue
+        cid = str(vc.get("candidate_id") or "")
+        prompt_imgs = prompt.get("image_paths")
+        if isinstance(prompt_imgs, Sequence) and not isinstance(prompt_imgs, (str, bytes)):
+            image_paths = [str(p) for p in prompt_imgs if p is not None and str(p)]
+        elif prompt.get("image_path"):
+            image_paths = [str(prompt["image_path"])]
+        else:
+            image_paths = []
+        rec: dict[str, Any] = {
+            "step": int(global_step),
+            "policy_version": int(policy_version),
+            "task_id": str(prompt["id"]),
+            "candidate_id": cid,
+            "reward": reward,
+            "passed": passed,
+            "status": str(sc.get("status", "ok")),
+            "advantage": float(adv),
+            "metrics": dict(sc.get("metrics") or {}),
+            "level": prompt.get("level"),
+            "reasoning_effort": prompt.get("reasoning_effort"),
+            "prompt": str(prompt.get("prompt_text") or ""),
+            "system_prompt": prompt.get("system_prompt"),
+            "image_paths": image_paths,
+            "tool_image_paths": [str(p) for p in (vc.get("tool_image_paths") or ())],
+            "completion": str(vc.get("final_text") or vc.get("completion") or ""),
+            "thinking_text": str(vc.get("thinking_text") or ""),
+            "full_raw_text": str(vc.get("full_raw_text") or vc.get("raw_text") or ""),
+            "num_turns": int(vc.get("num_turns", 1)),
+            "tool_calls_executed": int(vc.get("tool_calls_executed", 0)),
+            "stop_reason": vc.get("stop_reason"),
+            "token_count": int(vc.get("token_count", 0)),
+            "turns": list(vc.get("turns") or ()),
+        }
+        selected.append((reward, cid, rec))
+
+    if not selected:
+        return 0
+    selected.sort(key=lambda item: (-item[0], item[1]))
+    capped = selected[:max_per_step]
+    lines = [
+        json.dumps(normalize_json_value(rec), sort_keys=True, allow_nan=False) + "\n"
+        for _reward, _cid, rec in capped
+    ]
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = "".join(lines)
+    with target.open("a", encoding="utf-8") as handle:
+        handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
+    return len(capped)
+
+
 def run_node_multiturn_rollout_step(
     *,
     vllm_client: Any,
@@ -1053,6 +1191,13 @@ def run_node_multiturn_rollout_step(
             entry["system_prompt"] = p["system_prompt"]
         if p.get("tool_declarations"):
             entry["tool_declarations"] = p["tool_declarations"]
+        if p.get("reasoning_effort") is not None:
+            entry["reasoning_effort"] = resolve_row_reasoning_effort(
+                p,
+                family=adapter,
+                default_reasoning_effort=reasoning_effort,
+                enable_thinking=enable_thinking,
+            )
         p_ids_known = p.get("prompt_ids")
         if p_ids_known is not None and max_turns > 1:
             rem0 = max_length - len(p_ids_known)
@@ -1131,6 +1276,18 @@ def run_node_multiturn_rollout_step(
 
     trajs: list[list[dict[str, Any]]] = []
     for t_idx, (prompt_info, v_task) in enumerate(zip(step_prompts, v_tasks0, strict=True)):
+        row_max_turns = resolve_row_max_turns(prompt_info, default_max_turns=max_turns)
+        has_row_effort = prompt_info.get("reasoning_effort") is not None
+        row_effort = resolve_row_reasoning_effort(
+            prompt_info,
+            family=adapter,
+            default_reasoning_effort=reasoning_effort,
+            enable_thinking=enable_thinking,
+        )
+        row_think_enabled = adapter.resolve_enable_thinking(
+            enable_thinking=None if has_row_effort else enable_thinking,
+            reasoning_effort=row_effort,
+        )
         init_prompt_ids = v_task.get("prompt_token_ids") or prompt_info.get("prompt_ids")
         if not init_prompt_ids:
             raise RuntimeError(
@@ -1173,8 +1330,8 @@ def run_node_multiturn_rollout_step(
                     processor,
                     base_messages,
                     init_img_paths,
-                    reasoning_effort=reasoning_effort,
-                    enable_thinking=think_enabled,
+                    reasoning_effort=row_effort,
+                    enable_thinking=row_think_enabled,
                     tools=prompt_info.get("tool_declarations"),
                 )
                 hf_chat_aligned = expected_init_ids == init_prompt_ids
@@ -1197,6 +1354,10 @@ def run_node_multiturn_rollout_step(
                     "cand_idx": c_idx,
                     "task_id": str(prompt_info["id"]),
                     "candidate_id": str(cand0["candidate_id"]),
+                    "max_turns": row_max_turns,
+                    "reasoning_effort": row_effort,
+                    "think_enabled": row_think_enabled,
+                    "has_row_reasoning_effort": has_row_effort,
                     "image_paths": list(init_img_paths),
                     "tool_image_paths": [],
                     "tool_declarations": prompt_info.get("tool_declarations"),
@@ -1231,408 +1392,422 @@ def run_node_multiturn_rollout_step(
             )
         trajs.append(task_trajs)
 
-    for turn in range(max_turns):
-        continuations: list[dict[str, Any]] = []
-        for task_trajs in trajs:
-            for traj in task_trajs:
-                if not traj["active"]:
-                    continue
-                last_cand = traj["last_turn_cand"]
-                last_raw = str(last_cand.get("raw_text") or "")
-                finish_reason = last_cand.get("finish_reason")
-                if finish_reason == "length" or last_cand.get("truncated_in_thinking"):
-                    traj["active"] = False
-                    traj["stop_reason"] = "length"
-                    continue
+    all_rollout_ids = [traj["candidate_id"] for task_trajs in trajs for traj in task_trajs]
+    try:
+        for turn in range(max_turns):
+            continuations: list[dict[str, Any]] = []
+            for task_trajs in trajs:
+                for traj in task_trajs:
+                    if not traj["active"]:
+                        continue
+                    last_cand = traj["last_turn_cand"]
+                    last_raw = str(last_cand.get("raw_text") or "")
+                    finish_reason = last_cand.get("finish_reason")
+                    if finish_reason == "length" or last_cand.get("truncated_in_thinking"):
+                        traj["active"] = False
+                        traj["stop_reason"] = "length"
+                        continue
 
-                last_toks = last_cand.get("token_ids") or []
-                raw_for_parse = last_raw
-                if adapter.name == "qwen4_moe" and processor is not None and last_toks:
-                    tok_dec = getattr(processor, "tokenizer", processor)
-                    if callable(getattr(tok_dec, "decode", None)):
-                        try:
-                            decoded_raw = str(
-                                tok_dec.decode(
-                                    [int(t) for t in last_toks], skip_special_tokens=False
-                                )
-                            )
-                            if decoded_raw:
-                                raw_for_parse = decoded_raw
-                        except Exception:  # noqa: BLE001
-                            pass
-
-                if adapter.name == "qwen4_moe":
-                    calls = adapter.parse_tool_calls(
-                        raw_for_parse,
-                        prefilled_open_think=bool(traj.get("prefilled_open", False)),
-                    )
-                else:
-                    single_call = adapter.parse_tool_call(
-                        raw_for_parse,
-                        prefilled_open_think=bool(traj.get("prefilled_open", False)),
-                    )
-                    calls = [single_call] if single_call is not None else []
-                if not calls:
-                    traj["active"] = False
-                    traj["stop_reason"] = "final_answer"
-                    continue
-                if any(not c.complete for c in calls):
-                    traj["active"] = False
-                    traj["stop_reason"] = "truncated_tool_call"
-                    continue
-
-                call = calls[0]
-                traj["turns"][-1]["tool_call"] = {
-                    "name": call.name,
-                    "args": call.args if call.valid_json else {},
-                    "raw_args": call.raw_args,
-                    "valid_json": call.valid_json,
-                }
-                if turn + 1 >= max_turns:
-                    traj["active"] = False
-                    traj["stop_reason"] = "max_turns"
-                    continue
-
-                all_obs_images: list[Path] = []
-                tool_msg_parts: list[str] = []
-                tool_turn_msgs: list[dict[str, Any]] = []
-                asst_tc_specs: list[dict[str, Any]] = []
-                any_done = False
-                last_tool_resp: dict[str, Any] = {}
-
-                for c_idx_in_turn, cur_call in enumerate(calls):
-                    tc_id = f"call_{traj['candidate_id']}_t{turn}_{c_idx_in_turn}"
-                    asst_tc_specs.append(
-                        {
-                            "id": tc_id,
-                            "type": "function",
-                            "function": {
-                                "name": cur_call.name,
-                                "arguments": json.dumps(
-                                    cur_call.args if cur_call.valid_json else {},
-                                    ensure_ascii=False,
-                                ),
-                            },
-                        }
-                    )
-                    if not cur_call.valid_json:
-                        tool_resp = {
-                            "ok": False,
-                            "output": f"Invalid tool JSON arguments: {cur_call.parse_error}",
-                            "done": False,
-                        }
-                    else:
-                        try:
-                            tool_resp = _invoke_tool_callback(
-                                tool_executor,
-                                tool_name=cur_call.name,
-                                args=cur_call.args,
-                                task_id=traj["task_id"],
-                                turn=turn,
-                            )
-                        except Exception as exc:
-                            if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower():
-                                tool_resp = {
-                                    "ok": False,
-                                    "output": f"Tool execution timed out: {exc}",
-                                    "done": False,
-                                }
-                            else:
-                                raise
-                    obs_images = materialize_tool_response_images(
-                        tool_resp,
-                        scratch_dir=step_ipc_dir / "tool_images",
-                        prefix=f"{traj['candidate_id']}_t{turn}_{c_idx_in_turn}",
-                    )
-                    all_obs_images.extend(obs_images)
-                    traj["tool_calls_executed"] += 1
-                    last_tool_resp = dict(tool_resp)
-                    if tool_resp.get("done"):
-                        any_done = True
-
-                    is_last_call = c_idx_in_turn == len(calls) - 1
-                    part_msg = adapter.format_tool_response(
-                        cur_call.name,
-                        tool_resp["output"],
-                        is_error=False,
-                        image_count=len(obs_images),
-                        enable_thinking=think_enabled,
-                        include_image_pad=False,
-                    )
-                    if not is_last_call and adapter.name == "qwen4_moe":
-                        asst_hdr = "<|im_start|>assistant\n"
-                        if asst_hdr in part_msg:
-                            part_msg = part_msg.split(asst_hdr, 1)[0]
-                    tool_msg_parts.append(part_msg)
-
-                    obs_part_strs = [str(p) for p in obs_images]
-                    if obs_part_strs:
-                        tool_content: Any = [
-                            *[
-                                {
-                                    "type": "image_url",
-                                    "image_url": {"url": encode_image_data_url(image_path=p)},
-                                }
-                                for p in obs_part_strs
-                            ],
-                            {"type": "text", "text": str(tool_resp["output"])},
-                        ]
-                    else:
-                        tool_content = str(tool_resp["output"])
-                    t_msg_dict: dict[str, Any] = {
-                        "role": "tool",
-                        "name": cur_call.name,
-                        "content": tool_content,
-                    }
-                    if adapter.name == "qwen4_moe":
-                        t_msg_dict["tool_call_id"] = tc_id
-                    tool_turn_msgs.append(t_msg_dict)
-
-                traj["turns"][-1]["tool_response"] = {
-                    **last_tool_resp,
-                    **(
-                        {"materialized_images": [str(p) for p in all_obs_images]}
-                        if all_obs_images
-                        else {}
-                    ),
-                }
-                tool_msg = "".join(tool_msg_parts)
-                ended_with_im_end = raw_for_parse.rstrip(" ").endswith("<|im_end|>") or (
-                    bool(last_toks) and int(last_toks[-1]) in adapter.stop_token_ids
-                )
-                if (
-                    adapter.name in ("qwen4_moe", "qwen3_5", "qwen3_5_moe")
-                    and ended_with_im_end
-                    and not raw_for_parse.endswith("\n")
-                    and tool_msg.startswith("<|im_start|>")
-                ):
-                    tool_msg = "\n" + tool_msg
-                traj["full_raw_chunks"].append(tool_msg)
-
-                if any_done:
-                    traj["active"] = False
-                    traj["stop_reason"] = "tool_done"
-                    if not traj["last_turn_cand"].get("final_text"):
-                        traj["last_turn_cand"]["final_text"] = last_tool_resp["output"]
-                        traj["last_turn_cand"]["completion"] = last_tool_resp["output"]
-                    continue
-
-                if all_obs_images:
-                    if encode_tool_obs_fn is not None:
-                        tool_token_ids = [
-                            int(tok) for tok in encode_tool_obs_fn(tool_msg, all_obs_images)
-                        ]
-                    else:
-                        tool_token_ids = encode_visual_tool_observation(
-                            tool_msg,
-                            all_obs_images,
-                            processor=processor,
-                            tokenize_fn=tokenize_fn,
-                        )
-                else:
-                    tool_token_ids = [int(tok) for tok in tokenize_fn(tool_msg)]
-                if not tool_token_ids:
-                    raise RuntimeError(
-                        f"Tokenizer produced zero tokens for tool output of {call.name!r}"
-                    )
-                next_prompt_len = (
-                    len(traj["initial_prompt_ids"])
-                    + len(traj["rollout_token_ids"])
-                    + len(tool_token_ids)
-                )
-                if next_prompt_len >= max_length:
-                    traj["active"] = False
-                    traj["stop_reason"] = "max_length"
-                    continue
-
-                obs_strs = [str(p) for p in all_obs_images]
-                will_have_images = bool(traj["image_paths"] or obs_strs)
-                if adapter.name == "qwen4_moe":
-                    parsed_prev = adapter.parse_thinking_trace(
-                        raw_for_parse,
-                        prefilled_open=bool(traj.get("prefilled_open", False)),
-                    )
-                    vis_prefix = parsed_prev.final_text.split("<tool_call>")[0].strip()
-                    asst_turn_msg: dict[str, Any] = {
-                        "role": "assistant",
-                        "content": vis_prefix,
-                        "tool_calls": asst_tc_specs,
-                    }
-                    if parsed_prev.thinking_text:
-                        asst_turn_msg["reasoning_content"] = parsed_prev.thinking_text
-                    # Multimodal Qwen4 continuations go through `/v1/chat/completions`, which
-                    # re-renders the ENTIRE `messages` history using special `<tool_call>` tokens
-                    # (248058/248059), canonical JSON formatting (e.g. `0.80 -> 0.8`), and canonical
-                    # BPE tokenization (e.g. `['np','oints']` vs sampled `['n','points']`).
-                    # (a) Check canonical assistant tokenization on EVERY Qwen4 turn (including
-                    #     text-only turns), recording `has_noncanonical_chat_history` so a text-only
-                    #     rollout can finish via `/v1/completions` if it never needs images, while
-                    #     retiring cleanly if it ever transitions to multimodal.
-                    # (b) Also verify cumulative `traj["messages"]` re-tokenization matches
-                    #     `cur_prompt_ids` before transitioning to `/v1/chat/completions`.
-                    if processor is not None and is_native_qwen4_processor(processor):
-                        _probe_prefix = encode_qwen4_chat_tokens(
-                            processor,
-                            [{"role": "user", "content": ""}],
-                            reasoning_effort=reasoning_effort,
-                            enable_thinking=think_enabled,
-                            add_generation_prompt=True,
-                        )
-                        _probe_full = encode_qwen4_chat_tokens(
-                            processor,
-                            [{"role": "user", "content": ""}, asst_turn_msg],
-                            reasoning_effort=reasoning_effort,
-                            enable_thinking=think_enabled,
-                            add_generation_prompt=False,
-                        )
-                        if _probe_full[: len(_probe_prefix)] == _probe_prefix:
-                            _expected_asst_ids = list(_probe_full[len(_probe_prefix) :])
-                            if (
-                                _expected_asst_ids
-                                and _expected_asst_ids[-1] == 198
-                                and (not last_toks or int(last_toks[-1]) != 198)
-                            ):
-                                _expected_asst_ids = _expected_asst_ids[:-1]
-                            if [int(t) for t in last_toks] != _expected_asst_ids:
-                                if will_have_images:
-                                    traj["full_raw_chunks"].pop()
-                                    traj["active"] = False
-                                    traj["stop_reason"] = "multimodal_toolcall_noncanonical"
-                                    continue
-                                traj["has_noncanonical_chat_history"] = True
-                        if will_have_images:
-                            if traj.get("has_noncanonical_chat_history"):
-                                traj["full_raw_chunks"].pop()
-                                traj["active"] = False
-                                traj["stop_reason"] = "multimodal_toolcall_noncanonical"
-                                continue
-                            if traj.get("hf_chat_aligned"):
-                                candidate_messages = [
-                                    *traj["messages"],
-                                    asst_turn_msg,
-                                    *tool_turn_msgs,
-                                ]
-                                candidate_images = [*traj["image_paths"], *obs_strs]
-                                candidate_prompt_ids = (
-                                    list(traj["initial_prompt_ids"])
-                                    + list(traj["rollout_token_ids"])
-                                    + list(tool_token_ids)
-                                )
-                                try:
-                                    reencoded_prompt_ids = _encode_qwen4_prompt_ids_for_check(
-                                        processor,
-                                        candidate_messages,
-                                        candidate_images,
-                                        reasoning_effort=reasoning_effort,
-                                        enable_thinking=think_enabled,
-                                        tools=traj.get("tool_declarations"),
+                    last_toks = last_cand.get("token_ids") or []
+                    raw_for_parse = last_raw
+                    if adapter.name == "qwen4_moe" and processor is not None and last_toks:
+                        tok_dec = getattr(processor, "tokenizer", processor)
+                        if callable(getattr(tok_dec, "decode", None)):
+                            try:
+                                decoded_raw = str(
+                                    tok_dec.decode(
+                                        [int(t) for t in last_toks], skip_special_tokens=False
                                     )
-                                except (TypeError, ValueError, OSError):
-                                    reencoded_prompt_ids = None
+                                )
+                                if decoded_raw:
+                                    raw_for_parse = decoded_raw
+                            except Exception:  # noqa: BLE001
+                                pass
+
+                    if adapter.name == "qwen4_moe":
+                        calls = adapter.parse_tool_calls(
+                            raw_for_parse,
+                            prefilled_open_think=bool(traj.get("prefilled_open", False)),
+                        )
+                    else:
+                        single_call = adapter.parse_tool_call(
+                            raw_for_parse,
+                            prefilled_open_think=bool(traj.get("prefilled_open", False)),
+                        )
+                        calls = [single_call] if single_call is not None else []
+                    if not calls:
+                        traj["active"] = False
+                        traj["stop_reason"] = "final_answer"
+                        continue
+                    if any(not c.complete for c in calls):
+                        traj["active"] = False
+                        traj["stop_reason"] = "truncated_tool_call"
+                        continue
+
+                    call = calls[0]
+                    traj["turns"][-1]["tool_call"] = {
+                        "name": call.name,
+                        "args": call.args if call.valid_json else {},
+                        "raw_args": call.raw_args,
+                        "valid_json": call.valid_json,
+                    }
+                    traj_max_turns = int(traj.get("max_turns", max_turns))
+                    if turn + 1 >= traj_max_turns:
+                        traj["active"] = False
+                        traj["stop_reason"] = "max_turns"
+                        continue
+
+                    traj_effort = traj.get("reasoning_effort", reasoning_effort)
+                    traj_think_enabled = bool(traj.get("think_enabled", think_enabled))
+                    all_obs_images: list[Path] = []
+                    tool_msg_parts: list[str] = []
+                    tool_turn_msgs: list[dict[str, Any]] = []
+                    asst_tc_specs: list[dict[str, Any]] = []
+                    any_done = False
+                    last_tool_resp: dict[str, Any] = {}
+
+                    for c_idx_in_turn, cur_call in enumerate(calls):
+                        tc_id = f"call_{traj['candidate_id']}_t{turn}_{c_idx_in_turn}"
+                        asst_tc_specs.append(
+                            {
+                                "id": tc_id,
+                                "type": "function",
+                                "function": {
+                                    "name": cur_call.name,
+                                    "arguments": json.dumps(
+                                        cur_call.args if cur_call.valid_json else {},
+                                        ensure_ascii=False,
+                                    ),
+                                },
+                            }
+                        )
+                        if not cur_call.valid_json:
+                            tool_resp = {
+                                "ok": False,
+                                "output": f"Invalid tool JSON arguments: {cur_call.parse_error}",
+                                "done": False,
+                            }
+                        else:
+                            try:
+                                tool_resp = _invoke_tool_callback(
+                                    tool_executor,
+                                    tool_name=cur_call.name,
+                                    args=cur_call.args,
+                                    task_id=traj["task_id"],
+                                    turn=turn,
+                                    rollout_id=traj["candidate_id"],
+                                )
+                            except Exception as exc:
+                                if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower():
+                                    tool_resp = {
+                                        "ok": False,
+                                        "output": f"Tool execution timed out: {exc}",
+                                        "done": False,
+                                    }
+                                else:
+                                    raise
+                        obs_images = materialize_tool_response_images(
+                            tool_resp,
+                            scratch_dir=step_ipc_dir / "tool_images",
+                            prefix=f"{traj['candidate_id']}_t{turn}_{c_idx_in_turn}",
+                        )
+                        all_obs_images.extend(obs_images)
+                        traj["tool_calls_executed"] += 1
+                        last_tool_resp = dict(tool_resp)
+                        if tool_resp.get("done"):
+                            any_done = True
+
+                        is_last_call = c_idx_in_turn == len(calls) - 1
+                        part_msg = adapter.format_tool_response(
+                            cur_call.name,
+                            tool_resp["output"],
+                            is_error=False,
+                            image_count=len(obs_images),
+                            enable_thinking=traj_think_enabled,
+                            include_image_pad=False,
+                        )
+                        if not is_last_call and adapter.name == "qwen4_moe":
+                            asst_hdr = "<|im_start|>assistant\n"
+                            if asst_hdr in part_msg:
+                                part_msg = part_msg.split(asst_hdr, 1)[0]
+                        tool_msg_parts.append(part_msg)
+
+                        obs_part_strs = [str(p) for p in obs_images]
+                        if obs_part_strs:
+                            tool_content: Any = [
+                                *[
+                                    {
+                                        "type": "image_url",
+                                        "image_url": {"url": encode_image_data_url(image_path=p)},
+                                    }
+                                    for p in obs_part_strs
+                                ],
+                                {"type": "text", "text": str(tool_resp["output"])},
+                            ]
+                        else:
+                            tool_content = str(tool_resp["output"])
+                        t_msg_dict: dict[str, Any] = {
+                            "role": "tool",
+                            "name": cur_call.name,
+                            "content": tool_content,
+                        }
+                        if adapter.name == "qwen4_moe":
+                            t_msg_dict["tool_call_id"] = tc_id
+                        tool_turn_msgs.append(t_msg_dict)
+
+                    traj["turns"][-1]["tool_response"] = {
+                        **last_tool_resp,
+                        **(
+                            {"materialized_images": [str(p) for p in all_obs_images]}
+                            if all_obs_images
+                            else {}
+                        ),
+                    }
+                    tool_msg = "".join(tool_msg_parts)
+                    ended_with_im_end = raw_for_parse.rstrip(" ").endswith("<|im_end|>") or (
+                        bool(last_toks) and int(last_toks[-1]) in adapter.stop_token_ids
+                    )
+                    if (
+                        adapter.name in ("qwen4_moe", "qwen3_5", "qwen3_5_moe")
+                        and ended_with_im_end
+                        and not raw_for_parse.endswith("\n")
+                        and tool_msg.startswith("<|im_start|>")
+                    ):
+                        tool_msg = "\n" + tool_msg
+                    traj["full_raw_chunks"].append(tool_msg)
+
+                    if any_done:
+                        traj["active"] = False
+                        traj["stop_reason"] = "tool_done"
+                        if not traj["last_turn_cand"].get("final_text"):
+                            traj["last_turn_cand"]["final_text"] = last_tool_resp["output"]
+                            traj["last_turn_cand"]["completion"] = last_tool_resp["output"]
+                        continue
+
+                    if all_obs_images:
+                        if encode_tool_obs_fn is not None:
+                            tool_token_ids = [
+                                int(tok) for tok in encode_tool_obs_fn(tool_msg, all_obs_images)
+                            ]
+                        else:
+                            tool_token_ids = encode_visual_tool_observation(
+                                tool_msg,
+                                all_obs_images,
+                                processor=processor,
+                                tokenize_fn=tokenize_fn,
+                            )
+                    else:
+                        tool_token_ids = [int(tok) for tok in tokenize_fn(tool_msg)]
+                    if not tool_token_ids:
+                        raise RuntimeError(
+                            f"Tokenizer produced zero tokens for tool output of {call.name!r}"
+                        )
+                    next_prompt_len = (
+                        len(traj["initial_prompt_ids"])
+                        + len(traj["rollout_token_ids"])
+                        + len(tool_token_ids)
+                    )
+                    if next_prompt_len >= max_length:
+                        traj["active"] = False
+                        traj["stop_reason"] = "max_length"
+                        continue
+
+                    obs_strs = [str(p) for p in all_obs_images]
+                    will_have_images = bool(traj["image_paths"] or obs_strs)
+                    if adapter.name == "qwen4_moe":
+                        parsed_prev = adapter.parse_thinking_trace(
+                            raw_for_parse,
+                            prefilled_open=bool(traj.get("prefilled_open", False)),
+                        )
+                        vis_prefix = parsed_prev.final_text.split("<tool_call>")[0].strip()
+                        asst_turn_msg: dict[str, Any] = {
+                            "role": "assistant",
+                            "content": vis_prefix,
+                            "tool_calls": asst_tc_specs,
+                        }
+                        if parsed_prev.thinking_text:
+                            asst_turn_msg["reasoning_content"] = parsed_prev.thinking_text
+                        # Multimodal Qwen4 continuations go through `/v1/chat/completions`, which
+                        # re-renders the ENTIRE `messages` history using special `<tool_call>` tokens
+                        # (248058/248059), canonical JSON formatting (e.g. `0.80 -> 0.8`), and canonical
+                        # BPE tokenization (e.g. `['np','oints']` vs sampled `['n','points']`).
+                        # (a) Check canonical assistant tokenization on EVERY Qwen4 turn (including
+                        #     text-only turns), recording `has_noncanonical_chat_history` so a text-only
+                        #     rollout can finish via `/v1/completions` if it never needs images, while
+                        #     retiring cleanly if it ever transitions to multimodal.
+                        # (b) Also verify cumulative `traj["messages"]` re-tokenization matches
+                        #     `cur_prompt_ids` before transitioning to `/v1/chat/completions`.
+                        if processor is not None and is_native_qwen4_processor(processor):
+                            _probe_prefix = encode_qwen4_chat_tokens(
+                                processor,
+                                [{"role": "user", "content": ""}],
+                                reasoning_effort=traj_effort,
+                                enable_thinking=traj_think_enabled,
+                                add_generation_prompt=True,
+                            )
+                            _probe_full = encode_qwen4_chat_tokens(
+                                processor,
+                                [{"role": "user", "content": ""}, asst_turn_msg],
+                                reasoning_effort=traj_effort,
+                                enable_thinking=traj_think_enabled,
+                                add_generation_prompt=False,
+                            )
+                            if _probe_full[: len(_probe_prefix)] == _probe_prefix:
+                                _expected_asst_ids = list(_probe_full[len(_probe_prefix) :])
                                 if (
-                                    reencoded_prompt_ids is not None
-                                    and reencoded_prompt_ids != candidate_prompt_ids
+                                    _expected_asst_ids
+                                    and _expected_asst_ids[-1] == 198
+                                    and (not last_toks or int(last_toks[-1]) != 198)
                                 ):
+                                    _expected_asst_ids = _expected_asst_ids[:-1]
+                                if [int(t) for t in last_toks] != _expected_asst_ids:
+                                    if will_have_images:
+                                        traj["full_raw_chunks"].pop()
+                                        traj["active"] = False
+                                        traj["stop_reason"] = "multimodal_toolcall_noncanonical"
+                                        continue
+                                    traj["has_noncanonical_chat_history"] = True
+                            if will_have_images:
+                                if traj.get("has_noncanonical_chat_history"):
                                     traj["full_raw_chunks"].pop()
                                     traj["active"] = False
                                     traj["stop_reason"] = "multimodal_toolcall_noncanonical"
                                     continue
-                    if obs_strs:
-                        traj["image_paths"].extend(obs_strs)
-                        traj["tool_image_paths"].extend(obs_strs)
-                    traj["messages"].append(asst_turn_msg)
-                else:
-                    if obs_strs:
-                        traj["image_paths"].extend(obs_strs)
-                        traj["tool_image_paths"].extend(obs_strs)
-                    traj["messages"].append({"role": "assistant", "content": last_raw})
-                traj["messages"].extend(tool_turn_msgs)
+                                if traj.get("hf_chat_aligned"):
+                                    candidate_messages = [
+                                        *traj["messages"],
+                                        asst_turn_msg,
+                                        *tool_turn_msgs,
+                                    ]
+                                    candidate_images = [*traj["image_paths"], *obs_strs]
+                                    candidate_prompt_ids = (
+                                        list(traj["initial_prompt_ids"])
+                                        + list(traj["rollout_token_ids"])
+                                        + list(tool_token_ids)
+                                    )
+                                    try:
+                                        reencoded_prompt_ids = _encode_qwen4_prompt_ids_for_check(
+                                            processor,
+                                            candidate_messages,
+                                            candidate_images,
+                                            reasoning_effort=traj_effort,
+                                            enable_thinking=traj_think_enabled,
+                                            tools=traj.get("tool_declarations"),
+                                        )
+                                    except (TypeError, ValueError, OSError):
+                                        reencoded_prompt_ids = None
+                                    if (
+                                        reencoded_prompt_ids is not None
+                                        and reencoded_prompt_ids != candidate_prompt_ids
+                                    ):
+                                        traj["full_raw_chunks"].pop()
+                                        traj["active"] = False
+                                        traj["stop_reason"] = "multimodal_toolcall_noncanonical"
+                                        continue
+                        if obs_strs:
+                            traj["image_paths"].extend(obs_strs)
+                            traj["tool_image_paths"].extend(obs_strs)
+                        traj["messages"].append(asst_turn_msg)
+                    else:
+                        if obs_strs:
+                            traj["image_paths"].extend(obs_strs)
+                            traj["tool_image_paths"].extend(obs_strs)
+                        traj["messages"].append({"role": "assistant", "content": last_raw})
+                    traj["messages"].extend(tool_turn_msgs)
 
-                traj["rollout_token_ids"].extend(tool_token_ids)
-                traj["assistant_mask"].extend([0] * len(tool_token_ids))
-                traj["old_logprobs"].extend([0.0] * len(tool_token_ids))
-                traj["cur_prompt_ids"] = traj["initial_prompt_ids"] + traj["rollout_token_ids"]
-                traj["next_max_tokens"] = min(max_tokens, max_length - next_prompt_len)
-                continuations.append(traj)
+                    traj["rollout_token_ids"].extend(tool_token_ids)
+                    traj["assistant_mask"].extend([0] * len(tool_token_ids))
+                    traj["old_logprobs"].extend([0.0] * len(tool_token_ids))
+                    traj["cur_prompt_ids"] = traj["initial_prompt_ids"] + traj["rollout_token_ids"]
+                    traj["next_max_tokens"] = min(max_tokens, max_length - next_prompt_len)
+                    continuations.append(traj)
 
-        if not continuations or turn + 1 >= max_turns:
-            break
+            if not continuations or turn + 1 >= max_turns:
+                break
 
-        next_turn = turn + 1
-        turn_ipc_dir = step_ipc_dir / f"turn_{next_turn:02d}"
-        cont_tasks: list[dict[str, Any]] = []
-        for traj in continuations:
-            traj_imgs = list(traj["image_paths"])
-            cont_entry: dict[str, Any] = {
-                "task_id": f"{traj['candidate_id']}::turn{next_turn}",
-                "expected_prompt_token_ids": list(traj["cur_prompt_ids"]),
-                "max_tokens": int(traj["next_max_tokens"]),
-                "prefilled_open": bool(traj["prefilled_open"]),
-                "prefilled_text": bool(traj["prefilled_text"]),
-            }
-            if traj_imgs:
-                cont_entry["messages"] = list(traj["messages"])
-                cont_entry["image_paths"] = traj_imgs
-                if traj.get("tool_declarations"):
-                    cont_entry["tool_declarations"] = traj["tool_declarations"]
-            else:
-                cont_entry["prompt_token_ids"] = list(traj["cur_prompt_ids"])
-            cont_tasks.append(cont_entry)
-
-        turn_resp = vllm_client.generate_batch(
-            cont_tasks,
-            adapter_name=adapter_name,
-            group_size=1,
-            policy_version=policy_version,
-            step=global_step,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            reasoning_effort=reasoning_effort,
-            stop_token_ids=stop_token_ids,
-            return_routed_experts=want_routed,
-            routed_ipc_dir=turn_ipc_dir if want_routed else None,
-            max_concurrency=max_concurrency,
-            seed=seed + next_turn * 1009,
-        )
-        total_elapsed += float(turn_resp.get("elapsed_seconds", 0.0))
-        total_out_tokens += int(turn_resp.get("total_completion_tokens", 0))
-        v_cont_tasks = turn_resp["tasks"]
-        if len(v_cont_tasks) != len(continuations):
-            raise RuntimeError(
-                f"Turn {next_turn} continuation count mismatch: "
-                f"expected {len(continuations)}, got {len(v_cont_tasks)}"
-            )
-        for traj, v_cont in zip(continuations, v_cont_tasks, strict=True):
-            if v_cont.get("prompt_token_ids") is not None:
-                verify_prompt_token_alignment(v_cont["prompt_token_ids"], traj["cur_prompt_ids"])
-            cand_t = v_cont["candidates"][0]
-            toks_t = [int(tok) for tok in cand_t["token_ids"]]
-            lps_t = [float(lp) for lp in cand_t["old_logprobs"]]
-            raw_t = str(cand_t.get("raw_text") or "")
-            prompt_len_t = len(traj["cur_prompt_ids"])
-
-            traj["rollout_token_ids"].extend(toks_t)
-            traj["assistant_mask"].extend([1] * len(toks_t))
-            traj["old_logprobs"].extend(lps_t)
-            traj["cur_prompt_ids"] = traj["initial_prompt_ids"] + traj["rollout_token_ids"]
-            traj["full_raw_chunks"].append(raw_t)
-            traj["last_turn_cand"] = dict(cand_t)
-            if want_routed and cand_t.get("routed_experts_path"):
-                traj["routed_segments"].append(
-                    (prompt_len_t, len(toks_t), str(cand_t["routed_experts_path"]))
-                )
-            traj["turns"].append(
-                {
-                    "turn": next_turn,
-                    "token_count": len(toks_t),
-                    "finish_reason": cand_t.get("finish_reason"),
-                    "raw_text": raw_t,
-                    "tool_call": None,
-                    "tool_response": None,
+            next_turn = turn + 1
+            turn_ipc_dir = step_ipc_dir / f"turn_{next_turn:02d}"
+            cont_tasks: list[dict[str, Any]] = []
+            for traj in continuations:
+                traj_imgs = list(traj["image_paths"])
+                cont_entry: dict[str, Any] = {
+                    "task_id": f"{traj['candidate_id']}::turn{next_turn}",
+                    "expected_prompt_token_ids": list(traj["cur_prompt_ids"]),
+                    "max_tokens": int(traj["next_max_tokens"]),
+                    "prefilled_open": bool(traj["prefilled_open"]),
+                    "prefilled_text": bool(traj["prefilled_text"]),
                 }
+                if traj.get("has_row_reasoning_effort") or (
+                    traj.get("reasoning_effort") != reasoning_effort
+                ):
+                    cont_entry["reasoning_effort"] = traj.get("reasoning_effort", reasoning_effort)
+                if traj_imgs:
+                    cont_entry["messages"] = list(traj["messages"])
+                    cont_entry["image_paths"] = traj_imgs
+                    if traj.get("tool_declarations"):
+                        cont_entry["tool_declarations"] = traj["tool_declarations"]
+                else:
+                    cont_entry["prompt_token_ids"] = list(traj["cur_prompt_ids"])
+                cont_tasks.append(cont_entry)
+
+            turn_resp = vllm_client.generate_batch(
+                cont_tasks,
+                adapter_name=adapter_name,
+                group_size=1,
+                policy_version=policy_version,
+                step=global_step,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                reasoning_effort=reasoning_effort,
+                stop_token_ids=stop_token_ids,
+                return_routed_experts=want_routed,
+                routed_ipc_dir=turn_ipc_dir if want_routed else None,
+                max_concurrency=max_concurrency,
+                seed=seed + next_turn * 1009,
             )
+            total_elapsed += float(turn_resp.get("elapsed_seconds", 0.0))
+            total_out_tokens += int(turn_resp.get("total_completion_tokens", 0))
+            v_cont_tasks = turn_resp["tasks"]
+            if len(v_cont_tasks) != len(continuations):
+                raise RuntimeError(
+                    f"Turn {next_turn} continuation count mismatch: "
+                    f"expected {len(continuations)}, got {len(v_cont_tasks)}"
+                )
+            for traj, v_cont in zip(continuations, v_cont_tasks, strict=True):
+                if v_cont.get("prompt_token_ids") is not None:
+                    verify_prompt_token_alignment(
+                        v_cont["prompt_token_ids"], traj["cur_prompt_ids"]
+                    )
+                cand_t = v_cont["candidates"][0]
+                toks_t = [int(tok) for tok in cand_t["token_ids"]]
+                lps_t = [float(lp) for lp in cand_t["old_logprobs"]]
+                raw_t = str(cand_t.get("raw_text") or "")
+                prompt_len_t = len(traj["cur_prompt_ids"])
+
+                traj["rollout_token_ids"].extend(toks_t)
+                traj["assistant_mask"].extend([1] * len(toks_t))
+                traj["old_logprobs"].extend(lps_t)
+                traj["cur_prompt_ids"] = traj["initial_prompt_ids"] + traj["rollout_token_ids"]
+                traj["full_raw_chunks"].append(raw_t)
+                traj["last_turn_cand"] = dict(cand_t)
+                if want_routed and cand_t.get("routed_experts_path"):
+                    traj["routed_segments"].append(
+                        (prompt_len_t, len(toks_t), str(cand_t["routed_experts_path"]))
+                    )
+                traj["turns"].append(
+                    {
+                        "turn": next_turn,
+                        "token_count": len(toks_t),
+                        "finish_reason": cand_t.get("finish_reason"),
+                        "raw_text": raw_t,
+                        "tool_call": None,
+                        "tool_response": None,
+                    }
+                )
+    finally:
+        _cleanup_tool_rollouts(tool_executor, all_rollout_ids)
 
     final_tasks: list[dict[str, Any]] = []
     for t_idx, (prompt_info, task_trajs) in enumerate(zip(step_prompts, trajs, strict=True)):
@@ -2160,6 +2335,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                         "vision_lora_scope": vision_lora_scope,
                         "ple_cpu_offload": ple_cpu_offload,
                         "max_turns": int(getattr(args, "max_turns", 1)),
+                        "dump_top_rollouts_every": int(getattr(args, "dump_top_rollouts_every", 0)),
                         "chunked_lm_head": use_chunked_lm_head,
                         "lm_head_chunk_size": args.lm_head_chunk_size,
                         "kda_patched": built["kda_patched"],
@@ -2220,6 +2396,17 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 ]
                 row_sys_prompt = extract_row_system_prompt(row, row_id=task_id)
                 row_tool_decls = extract_row_tool_declarations(row, row_id=task_id)
+                row_max_turns = resolve_row_max_turns(
+                    row, default_max_turns=int(getattr(args, "max_turns", 1))
+                )
+                row_has_effort = row.get("reasoning_effort") is not None
+                row_effort = resolve_row_reasoning_effort(
+                    row,
+                    family=family,
+                    default_reasoning_effort=args.reasoning_effort,
+                    enable_thinking=args.enable_thinking,
+                )
+                row_enable_thinking = None if row_has_effort else args.enable_thinking
                 content: Any = (
                     [
                         *({"type": "image"} for _ in resolved_img_paths),
@@ -2232,8 +2419,8 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                     family,
                     processor,
                     content,
-                    reasoning_effort=args.reasoning_effort,
-                    enable_thinking=args.enable_thinking,
+                    reasoning_effort=row_effort,
+                    enable_thinking=row_enable_thinking,
                     system_prompt=row_sys_prompt,
                     tool_declarations=row_tool_decls,
                 )
@@ -2251,8 +2438,8 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                     unexpanded_ids = encode_qwen4_chat_tokens(
                         processor,
                         q4_messages,
-                        reasoning_effort=args.reasoning_effort,
-                        enable_thinking=args.enable_thinking,
+                        reasoning_effort=row_effort,
+                        enable_thinking=row_enable_thinking,
                         add_generation_prompt=True,
                         tools=row_tool_decls,
                     )
@@ -2310,6 +2497,10 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                     "prompt_text": str(row["prompt"]),
                     "system_prompt": row_sys_prompt,
                     "tool_declarations": row_tool_decls,
+                    "max_turns": row_max_turns,
+                    "reasoning_effort": (
+                        row_effort if row.get("reasoning_effort") is not None else None
+                    ),
                     "metadata": cand_meta or None,
                     "vllm_prompt": hf_prompt,
                     "prefilled_open": prefilled_open,
@@ -2349,6 +2540,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
 
             t_step0 = time.perf_counter()
             step_ipc_dir = ipc_dir / f"step_{global_step:06d}"
+            rollout_policy_version = int(cursor_state["policy_version"])
 
             # 1. Rank 0 orchestrates vLLM-rs rollouts + domain-agnostic reward scoring.
             step_pack: dict[str, Any] | None = None
@@ -2806,7 +2998,9 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                                 adapter_a=prev_adapter_name,
                                 adapter_b=new_adapter_name,
                                 image_path=step_prompts_r0[0]["image_path"],
-                                reasoning_effort=probe_effort,
+                                reasoning_effort=(
+                                    step_prompts_r0[0].get("reasoning_effort") or probe_effort
+                                ),
                                 prefilled_open=step_prompts_r0[0]["prefilled_open"],
                                 prefilled_text=step_prompts_r0[0]["prefilled_text"],
                                 max_tokens=16,
@@ -2936,6 +3130,16 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 }
                 history.append(step_rec)
                 append_jsonl(metrics_path, step_rec)
+                if (
+                    args.dump_top_rollouts_every > 0
+                    and global_step % args.dump_top_rollouts_every == 0
+                ):
+                    dump_top_rollouts_for_step(
+                        output_dir / "top_rollouts.jsonl",
+                        scored_items=scored_pack.get("scored_items", ()),
+                        global_step=global_step,
+                        policy_version=rollout_policy_version,
+                    )
                 wb.log(
                     {
                         **step_rec,

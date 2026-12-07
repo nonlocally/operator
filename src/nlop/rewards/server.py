@@ -39,6 +39,7 @@ from nlop.rewards.protocol import (
     dump_strict_json,
     is_loopback_host,
     is_safe_id,
+    normalize_cleanup_rollout_request,
     normalize_score_request,
     normalize_tool_request,
     normalize_tool_response,
@@ -302,21 +303,85 @@ class _RewardService:
         except (TypeError, ValueError):
             return exec_fn(normalized)
         param_names = {p.name for p in params}
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
         if {"tool_name", "args"}.issubset(param_names):
             call_kwargs: dict[str, Any] = {
                 "tool_name": normalized["tool_name"],
                 "args": normalized["args"],
             }
-            if "task_id" in param_names or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in params
-            ):
+            if "task_id" in param_names or has_var_kw:
                 call_kwargs["task_id"] = normalized["task_id"]
-            if "turn" in param_names or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in params
-            ):
+            if "turn" in param_names or has_var_kw:
                 call_kwargs["turn"] = normalized["turn"]
+            if "rollout_id" in normalized and ("rollout_id" in param_names or has_var_kw):
+                call_kwargs["rollout_id"] = normalized["rollout_id"]
             return exec_fn(**call_kwargs)
         return exec_fn(normalized)
+
+    def cleanup_rollout(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        try:
+            rollout_ids = normalize_cleanup_rollout_request(request)
+        except (RewardRequestError, RewardConfigError):
+            with self._lock:
+                self._request_errors += 1
+            raise
+        if self.tool_executor is None:
+            return {"ok": True, "cleaned": 0}
+        cleanup_fn = getattr(self.tool_executor, "cleanup_rollout", None)
+        if not callable(cleanup_fn):
+            return {"ok": True, "cleaned": 0}
+        if not rollout_ids:
+            return {"ok": True, "cleaned": 0}
+        with self._lock:
+            try:
+                try:
+                    sig = inspect.signature(cleanup_fn)
+                    params = list(sig.parameters.values())
+                except (TypeError, ValueError):
+                    params = []
+                param_names = {p.name for p in params}
+                if "rollout_ids" in param_names:
+                    raw_res = cleanup_fn(rollout_ids=rollout_ids)
+                elif "rollout_id" in param_names:
+                    cleaned_total = 0
+                    for rid in rollout_ids:
+                        one = cleanup_fn(rollout_id=rid)
+                        if (
+                            isinstance(one, Mapping)
+                            and isinstance(one.get("cleaned"), int)
+                            and not isinstance(one.get("cleaned"), bool)
+                        ):
+                            cleaned_total += int(one["cleaned"])
+                        elif isinstance(one, int) and not isinstance(one, bool):
+                            cleaned_total += one
+                        elif one is True:
+                            cleaned_total += 1
+                    return {"ok": True, "cleaned": cleaned_total}
+                else:
+                    raw_res = cleanup_fn(rollout_ids)
+            except (RewardRequestError, RewardConfigError):
+                self._request_errors += 1
+                raise
+            except RewardMeasurementFault:
+                self._measurement_faults += 1
+                raise
+            except Exception as exc:
+                self._measurement_faults += 1
+                raise RewardMeasurementFault(
+                    "tool",
+                    f"Unhandled tool cleanup error ({type(exc).__name__}): {exc}",
+                    details={"exception_type": type(exc).__name__},
+                ) from exc
+        if isinstance(raw_res, Mapping):
+            out = dict(raw_res)
+            out.setdefault("ok", True)
+            out.setdefault("cleaned", 0)
+            return out
+        if isinstance(raw_res, int) and not isinstance(raw_res, bool):
+            return {"ok": True, "cleaned": int(raw_res)}
+        if isinstance(raw_res, bool):
+            return {"ok": raw_res, "cleaned": len(rollout_ids) if raw_res else 0}
+        return {"ok": True, "cleaned": len(rollout_ids)}
 
     def execute_tool(self, request: Mapping[str, Any]) -> dict[str, Any]:
         if self.tool_executor is None:
@@ -572,7 +637,8 @@ def dispatch_http_request(
     is_tool_route = route in ("/execute_tool", "/v1/execute_tool") and bool(
         getattr(svc, "has_tool_executor", False)
     )
-    if not is_score_route and not is_tool_route:
+    is_cleanup_route = route in ("/cleanup_rollout", "/v1/cleanup_rollout")
+    if not is_score_route and not is_tool_route and not is_cleanup_route:
         return reply(
             404,
             {
@@ -613,6 +679,8 @@ def dispatch_http_request(
     try:
         if is_tool_route:
             return reply(200, svc.execute_tool(payload))
+        if is_cleanup_route:
+            return reply(200, svc.cleanup_rollout(payload))
         return reply(200, svc.score(payload))
     except Exception as exc:  # noqa: BLE001
         return reply(*_fault_response(exc, payload if isinstance(payload, Mapping) else None))
@@ -959,6 +1027,9 @@ class RewardServer:
 
     def execute_tool(self, request: Mapping[str, Any]) -> dict[str, Any]:
         return self._service.execute_tool(request)
+
+    def cleanup_rollout(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        return self._service.cleanup_rollout(request)
 
     def start(self) -> tuple[str, int]:
         if self._httpd is None:

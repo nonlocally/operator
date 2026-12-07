@@ -832,17 +832,44 @@ def normalize_tool_request(payload: Any) -> dict[str, Any]:
     turn = payload.get("turn")
     if isinstance(turn, bool) or not isinstance(turn, int) or turn < 0:
         raise RewardRequestError("turn must be a non-negative integer")
+    rollout_id = payload.get("rollout_id")
+    if rollout_id is not None and (not isinstance(rollout_id, str) or not rollout_id.strip()):
+        raise RewardRequestError("rollout_id must be a non-empty string when provided")
     try:
         norm_args = normalize_json_value(dict(raw_args))
         canonical_json(norm_args)
     except (ValueError, TypeError, RecursionError) as exc:
         raise RewardRequestError(f"args contains non-finite or invalid JSON data: {exc}") from exc
-    return {
+    normalized: dict[str, Any] = {
         "tool_name": tool_name.strip(),
         "args": norm_args,
         "task_id": task_id,
         "turn": int(turn),
     }
+    if rollout_id is not None:
+        normalized["rollout_id"] = rollout_id.strip()
+    return normalized
+
+
+def normalize_cleanup_rollout_request(payload: Any) -> list[str]:
+    """Validate and normalize a ``POST /cleanup_rollout`` JSON request into deduplicated IDs."""
+    if not isinstance(payload, Mapping):
+        raise RewardRequestError("cleanup_rollout request must be a JSON object")
+    ids: list[str] = []
+    raw_single = payload.get("rollout_id")
+    if raw_single is not None:
+        if not isinstance(raw_single, str) or not raw_single.strip():
+            raise RewardRequestError("rollout_id must be a non-empty string when provided")
+        ids.append(raw_single.strip())
+    raw_many = payload.get("rollout_ids")
+    if raw_many is not None:
+        if isinstance(raw_many, (str, bytes, bytearray)) or not isinstance(raw_many, Sequence):
+            raise RewardRequestError("rollout_ids must be a list of strings when provided")
+        for idx, item in enumerate(raw_many):
+            if not isinstance(item, str) or not item.strip():
+                raise RewardRequestError(f"rollout_ids[{idx}] must be a non-empty string")
+            ids.append(item.strip())
+    return list(dict.fromkeys(ids))
 
 
 def normalize_tool_response(payload: Any) -> dict[str, Any]:
