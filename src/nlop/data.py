@@ -936,7 +936,28 @@ def materialize_tool_response_images(
     dest_root: Path | None = None
     for idx, (local_path, b64_payload, mime) in enumerate(raw_items):
         if local_path is not None:
-            resolved_paths.append(Path(local_path))
+            src_path = Path(local_path)
+            if scratch_dir is not None:
+                # Copy ephemeral tool-server images (e.g. inside per-rollout workspaces deleted
+                # by /cleanup_rollout before FSDP2 backward) into the step's scratch_dir so all
+                # learner ranks can reliably read them during multimodal backward.
+                if dest_root is None:
+                    dest_root = Path(scratch_dir)
+                    dest_root.mkdir(parents=True, exist_ok=True)
+                try:
+                    already_in_dest = src_path.resolve().is_relative_to(dest_root.resolve())
+                except ValueError:
+                    already_in_dest = False
+                if not already_in_dest:
+                    raw_bytes = src_path.read_bytes()
+                    ext = src_path.suffix or ".png"
+                    digest = hashlib.sha256(raw_bytes).hexdigest()[:12]
+                    out_path = dest_root / f"{prefix}_{idx}_{digest}{ext}"
+                    if not out_path.exists():
+                        out_path.write_bytes(raw_bytes)
+                    resolved_paths.append(out_path)
+                    continue
+            resolved_paths.append(src_path)
             continue
         if b64_payload is None:
             continue

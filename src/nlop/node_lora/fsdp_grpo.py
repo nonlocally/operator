@@ -1119,12 +1119,30 @@ def dump_top_rollouts_for_step(
         return 0
     selected.sort(key=lambda item: (-item[0], item[1]))
     capped = selected[:max_per_step]
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    img_archive_dir = target.parent / "top_rollout_images"
+    for _reward, _cid, rec in capped:
+        raw_tool_imgs = rec.get("tool_image_paths") or []
+        if raw_tool_imgs:
+            persisted: list[str] = []
+            for img_idx, raw_p in enumerate(raw_tool_imgs):
+                src_p = Path(str(raw_p))
+                if src_p.is_file():
+                    img_archive_dir.mkdir(parents=True, exist_ok=True)
+                    img_bytes = src_p.read_bytes()
+                    img_hash = hashlib.sha256(img_bytes).hexdigest()[:12]
+                    dst_p = img_archive_dir / f"s{global_step:06d}_{img_idx}_{img_hash}{src_p.suffix or '.png'}"
+                    if not dst_p.exists():
+                        dst_p.write_bytes(img_bytes)
+                    persisted.append(str(dst_p))
+                else:
+                    persisted.append(str(raw_p))
+            rec["tool_image_paths"] = persisted
     lines = [
         json.dumps(normalize_json_value(rec), sort_keys=True, allow_nan=False) + "\n"
         for _reward, _cid, rec in capped
     ]
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
     payload = "".join(lines)
     with target.open("a", encoding="utf-8") as handle:
         handle.write(payload)
