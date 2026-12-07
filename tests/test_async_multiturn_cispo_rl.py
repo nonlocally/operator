@@ -1,0 +1,1453 @@
+"""WP3 tests for CISPO-DAPO loss, async per-rollout orchestration, compaction, straggler cutoff, and prefetch."""
+
+from __future__ import annotations
+
+import contextlib
+import math
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import torch
+
+from nlop.node_lora import fsdp_grpo
+from nlop.rewards.protocol import RewardBatchResult, RewardCandidateResult
+from nlop.rl_lora import loss as loss_mod
+from nlop.rl_lora import vllm_train
+from nlop.rl_lora.vllm_backend import OffPolicyCorrectionConfig
+
+
+class _DummyTokenizer:
+    vocab_size = 128
+    pad_token_id = 0
+    eos_token_id = 2
+
+    def __call__(
+        self,
+        text: str | list[str],
+        add_special_tokens: bool = False,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        del add_special_tokens
+        if isinstance(text, list):
+            all_ids = [([10 + (ord(ch) % 80) for ch in t[:24]] or [11]) for t in text]
+            return {
+                "input_ids": torch.tensor(all_ids, dtype=torch.long),
+                "attention_mask": torch.ones((len(all_ids), len(all_ids[0])), dtype=torch.long),
+            }
+        ids = [10 + (ord(ch) % 80) for ch in text[:24]] or [11]
+        return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+
+    def apply_chat_template(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tokenize: bool = False,
+        add_generation_prompt: bool = True,
+        **_kwargs: Any,
+    ) -> str:
+        del tokenize
+        parts = [f"<{m['role']}>{m['content']}</{m['role']}>" for m in messages]
+        if add_generation_prompt:
+            parts.append("<assistant>")
+        return "\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# 1. CISPO Autograd & Float64 Reference Parity + Zero Guards
+# ---------------------------------------------------------------------------
+
+
+def test_cispo_sequence_and_batch_loss_match_float64_reference_and_gradients():
+    torch.manual_seed(7)
+    new_lps = torch.tensor(
+        [[-0.4, -1.2, -0.7, -0.3], [-0.9, -0.5, -1.1, -0.2]],
+        dtype=torch.float32,
+        requires_grad=True,
+    )
+    beh_lps = torch.tensor(
+        [[-0.5, -0.9, -0.8, -0.4], [-0.6, -0.8, -1.0, -0.2]],
+        dtype=torch.float32,
+    )
+    advs = [1.25, -0.75]
+    r_masks = [1.0, 1.0]
+    a_masks = torch.tensor([[1, 1, 0, 1], [1, 0, 1, 1]], dtype=torch.int64)
+    ref_lps = torch.tensor(
+        [[-0.45, -1.15, -0.75, -0.35], [-0.85, -0.55, -1.05, -0.25]],
+        dtype=torch.float32,
+    )
+
+    z_pos, z_neg, active_toks = loss_mod.compute_sign_balanced_denominators(
+        advs, r_masks, a_masks.tolist()
+    )
+    assert math.isclose(z_pos, 3 * 1.25, rel_tol=1e-9)
+    assert math.isclose(z_neg, 3 * 0.75, rel_tol=1e-9)
+    assert math.isclose(active_toks, 6.0, rel_tol=1e-9)
+
+    ref_batch_val, ref_metrics = loss_mod.cispo_batch_loss_reference(
+        new_lps.detach().tolist(),
+        beh_lps.tolist(),
+        advs,
+        r_masks,
+        a_masks.tolist(),
+        eps_low=0.20,
+        eps_high=0.30,
+    )
+    batch_loss, batch_metrics = loss_mod.cispo_batch_loss(
+        new_lps,
+        beh_lps,
+        advs,
+        r_masks,
+        a_masks,
+        eps_low=0.20,
+        eps_high=0.30,
+    )
+    assert math.isclose(float(batch_loss.item()), ref_batch_val, rel_tol=1e-5, abs_tol=1e-6)
+    assert math.isclose(batch_metrics["rho_mean"], ref_metrics["rho_mean"], rel_tol=1e-5)
+
+    # Compare summed per-sequence loss (with KL) against cispo_sequence_loss_reference
+    seq_losses = []
+    ref_seq_total = 0.0
+    for i in range(2):
+        s_loss, _s_m = loss_mod.cispo_sequence_loss(
+            new_logprobs=new_lps[i],
+            behavior_logprobs=beh_lps[i],
+            advantage=advs[i],
+            rollout_mask=r_masks[i],
+            assistant_mask=a_masks[i],
+            z_pos=z_pos,
+            z_neg=z_neg,
+            eps_low=0.20,
+            eps_high=0.30,
+            kl_coef=0.05,
+            new_logprobs_t1=new_lps[i],
+            ref_logprobs_t1=ref_lps[i],
+            global_active_tokens=active_toks,
+        )
+        seq_losses.append(s_loss)
+        ref_seq = loss_mod.cispo_sequence_loss_reference(
+            new_logprobs=new_lps[i].detach().tolist(),
+            behavior_logprobs=beh_lps[i].tolist(),
+            advantage=advs[i],
+            rollout_mask=r_masks[i],
+            assistant_mask=a_masks[i].tolist(),
+            z_pos=z_pos,
+            z_neg=z_neg,
+            eps_low=0.20,
+            eps_high=0.30,
+            kl_coef=0.05,
+            new_logprobs_t1=new_lps[i].detach().tolist(),
+            ref_logprobs_t1=ref_lps[i].tolist(),
+            global_active_tokens=active_toks,
+        )
+        ref_seq_total += ref_seq["total_loss"]
+    assert math.isclose(float(sum(seq_losses).item()), ref_seq_total, rel_tol=1e-5, abs_tol=1e-6)
+
+    # Verify gradient vs analytical derivative (kl_coef=0 pure PG checks detached IS ratio)
+    p0 = torch.tensor([-0.2, -1.5, -0.7], dtype=torch.float32, requires_grad=True)
+    b0 = [-0.8, -0.7, -0.7]  # exp(0.6)=1.822 -> clipped to 1.30; exp(-0.8)=0.449 -> clipped to 0.80
+    loss0, _ = loss_mod.cispo_sequence_loss(
+        new_logprobs=p0,
+        behavior_logprobs=b0,
+        advantage=2.0,
+        rollout_mask=1.0,
+        assistant_mask=[1, 1, 0],
+        z_pos=4.0,
+        z_neg=0.0,
+        eps_low=0.20,
+        eps_high=0.30,
+        kl_coef=0.0,
+    )
+    loss0.backward()
+    assert p0.grad is not None
+    expected_grad = torch.tensor([-1.30 * 2.0 / 4.0, -0.80 * 2.0 / 4.0, 0.0])
+    assert torch.allclose(p0.grad, expected_grad, atol=1e-6)
+
+
+def test_cispo_uses_behavior_logprobs_not_detached_new_logprobs():
+    # If new_lp != beh_lp, clipped ratio MUST be != 1.0 (proving pi_old comes from behavior_logprobs)
+    new_lp = torch.tensor([-0.1, -0.2], dtype=torch.float32, requires_grad=True)
+    beh_lp = [-0.3, -0.4]  # rho = exp(0.2) ~= 1.2214 (within [0.8, 1.3])
+    loss, m = loss_mod.cispo_sequence_loss(
+        new_logprobs=new_lp,
+        behavior_logprobs=beh_lp,
+        advantage=1.0,
+        rollout_mask=1.0,
+        assistant_mask=[1, 1],
+        z_pos=2.0,
+        z_neg=0.0,
+    )
+    assert math.isclose(m["rho_mean"], math.exp(0.2), rel_tol=1e-5)
+    loss.backward()
+    expected = -math.exp(0.2) * 1.0 / 2.0
+    assert torch.allclose(new_lp.grad, torch.tensor([expected, expected]), atol=1e-6)
+
+
+def test_cispo_exact_sign_balanced_1_vs_7_imbalanced_gradient_mass_and_zero_guards():
+    # 1 win + 7 losses with disparate active token counts (padded to max_len=8 via assistant_mask)
+    rewards = [1.0] + [0.0] * 7
+    advs, masks, _r, has_var, _std = loss_mod.compute_dapo_group_advantages(rewards, [False] * 8)
+    assert has_var is True
+
+    active_lengths = [5, 2, 3, 4, 5, 6, 7, 8]
+    max_t = 8
+    a_masks = torch.tensor([[1] * k + [0] * (max_t - k) for k in active_lengths], dtype=torch.int64)
+    new_lps = torch.full((8, max_t), -0.5, dtype=torch.float32, requires_grad=True)
+    beh_lps = torch.full((8, max_t), -0.5, dtype=torch.float32)
+
+    batch_loss, m = loss_mod.cispo_batch_loss(
+        new_lps, beh_lps, advs, masks, a_masks, eps_low=0.20, eps_high=0.30
+    )
+    batch_loss.backward()
+
+    assert new_lps.grad is not None
+    pos_mass = sum(float(new_lps.grad[i].abs().sum()) for i in range(8) if advs[i] > 0)
+    neg_mass = sum(float(new_lps.grad[i].abs().sum()) for i in range(8) if advs[i] < 0)
+    # Exact 1:1 gradient mass: 0.5 on positive branch + 0.5 on negative branch
+    assert math.isclose(pos_mass, 0.5, rel_tol=1e-6, abs_tol=1e-6)
+    assert math.isclose(neg_mass, 0.5, rel_tol=1e-6, abs_tol=1e-6)
+    assert math.isclose(pos_mass, neg_mass, rel_tol=1e-6)
+    assert m["z_pos"] > 0 and m["z_neg"] > 0
+
+    # Zero guards: all masked out (Z_+ == 0, Z_- == 0) must produce clean zero loss without NaN
+    zero_loss, zm = loss_mod.cispo_batch_loss(
+        torch.tensor([[-0.4, -0.5]], requires_grad=True),
+        torch.tensor([[-0.4, -0.5]]),
+        [1.0],
+        [0.0],
+        torch.tensor([[1, 1]], dtype=torch.int64),
+    )
+    assert float(zero_loss.item()) == 0.0
+    assert math.isfinite(float(zero_loss.item())) and zm["z_pos"] == 0.0 and zm["z_neg"] == 0.0
+
+
+def test_fsdp2_global_denominators_and_wave_world_size_scaling_exact_parity():
+    world_size = 4
+    prompt_a = {"id": "pA", "prompt": "solve A"}
+    # 5 items across 4 ranks -> 2 waves (second wave has 1 real + 3 dummy slots)
+    items = [
+        (
+            prompt_a,
+            {
+                "candidate_id": f"c{i}",
+                "token_ids": [1, 2, 3, 4] if i % 2 == 0 else [1, 2, 3],
+                "old_logprobs": [-0.3, -0.4, -0.2, -0.5] if i % 2 == 0 else [-0.5, -0.2, -0.6],
+                "assistant_mask": [1, 0, 1, 1] if i % 2 == 0 else [1, 1, 1],
+                "rollout_mask": 1.0,
+            },
+            1.5 if i in (0, 3) else -0.5,
+        )
+        for i in range(5)
+    ]
+    z_pos, z_neg, g_active = fsdp_grpo.compute_global_cispo_denominators(
+        items, all_reduce_sum_fn=lambda vec: vec
+    )
+    waves = fsdp_grpo.plan_grpo_waves(
+        items, world_size, z_pos=z_pos, z_neg=z_neg, global_active_tokens=g_active
+    )
+    assert len(waves) == 2
+    assert sum(1 for w in waves for s in w if s["is_real"]) == 5
+    assert sum(1 for w in waves for s in w if not s["is_real"]) == 3
+
+    # Reference global gradient wrt shared scalar parameter w
+    w_ref = torch.tensor(0.3, dtype=torch.float32, requires_grad=True)
+    ref_losses = []
+    for _p, vc, adv in items:
+        lp_ref = w_ref * torch.arange(1, len(vc["token_ids"]) + 1, dtype=torch.float32) * -0.1
+        s_loss, _ = loss_mod.cispo_sequence_loss(
+            new_logprobs=lp_ref,
+            behavior_logprobs=vc["old_logprobs"],
+            advantage=adv,
+            rollout_mask=vc["rollout_mask"],
+            assistant_mask=vc["assistant_mask"],
+            z_pos=z_pos,
+            z_neg=z_neg,
+        )
+        ref_losses.append(s_loss)
+    sum(ref_losses).backward()
+
+    # Simulated FSDP2 multi-rank per-wave forward/backward with world_size scaling + 1/world_size avg
+    rank_grads = []
+    for r in range(world_size):
+        w_r = torch.tensor(0.3, dtype=torch.float32, requires_grad=True)
+        for wave in waves:
+            slot = wave[r]
+            lp_r = w_r * torch.arange(1, len(slot["token_ids"]) + 1, dtype=torch.float32) * -0.1
+            if slot["is_real"]:
+                s_loss, _ = loss_mod.cispo_sequence_loss(
+                    new_logprobs=lp_r,
+                    behavior_logprobs=slot["old_logprobs"],
+                    advantage=slot["advantage"],
+                    rollout_mask=slot["rollout_mask"],
+                    assistant_mask=slot["assistant_mask"],
+                    z_pos=slot["z_pos"],
+                    z_neg=slot["z_neg"],
+                )
+                (s_loss * float(world_size)).backward()
+            else:
+                (lp_r.sum() * 0.0).backward()
+        rank_grads.append(float(w_r.grad.item()))
+
+    fsdp_avg_grad = sum(rank_grads) / float(world_size)
+    assert math.isclose(fsdp_avg_grad, float(w_ref.grad.item()), rel_tol=1e-6, abs_tol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 2. Truncated-Failure Masking + DAPO Dynamic Sampling + Ref Skip + token_denom
+# ---------------------------------------------------------------------------
+
+
+def test_truncated_failure_masking_and_dapo_dynamic_sampling_with_segments():
+    # Pure loss helper check for negative raw_reward + positive truncated reward
+    masked_r, mu_direct = loss_mod.apply_truncated_failure_masking(
+        [-1.5, 0.8, 0.0], [True, True, False]
+    )
+    assert masked_r == [0.0, 0.8, 0.0]
+    assert mu_direct == [0.0, 1.0, 1.0]
+
+    # End-to-end _collect_valid_step_items with compaction segments & std==0.0 group drop
+    class _StubReward:
+        def score_batch(self, candidates, **_kwargs):
+            results = []
+            for c in candidates:
+                if c.candidate_id == "c1" or c.task_id == "t_std0":
+                    r = 1.0
+                else:
+                    r = 0.0
+                results.append(
+                    RewardCandidateResult(
+                        candidate_id=c.candidate_id,
+                        reward=r,
+                        passed=(r > 0),
+                    )
+                )
+            return RewardBatchResult(
+                request_id="req-1",
+                request_sha256="sha-1",
+                results=results,
+                evaluator_identity="a" * 64,
+                controls_passed=True,
+                provenance={"env": "stub"},
+            )
+
+    prompts = [
+        {"id": "t_mixed", "prompt_text": "p0", "prompt_ids": [1, 2], "metadata": None},
+        {"id": "t_std0", "prompt_text": "p1", "prompt_ids": [3, 4], "metadata": None},
+    ]
+    vllm_tasks = [
+        {
+            "task_id": "t_mixed",
+            "candidates": [
+                {
+                    "candidate_id": "c0",
+                    "truncated": True,
+                    "token_ids": [10, 11],
+                    "old_logprobs": [-0.2, -0.3],
+                    "assistant_mask": [1, 1],
+                    "segments": [
+                        {
+                            "segment_idx": 0,
+                            "prompt_ids": [1, 2],
+                            "token_ids": [10],
+                            "old_logprobs": [-0.2],
+                            "assistant_mask": [1],
+                        },
+                        {
+                            "segment_idx": 1,
+                            "prompt_ids": [1, 2, 99],
+                            "token_ids": [11],
+                            "old_logprobs": [-0.3],
+                            "assistant_mask": [1],
+                        },
+                    ],
+                },
+                {
+                    "candidate_id": "c1",
+                    "truncated": False,
+                    "token_ids": [12, 13],
+                    "old_logprobs": [-0.4, -0.5],
+                    "assistant_mask": [1, 1],
+                },
+                {
+                    "candidate_id": "c2",
+                    "truncated": False,
+                    "token_ids": [14],
+                    "old_logprobs": [-0.6],
+                    "assistant_mask": [1],
+                },
+            ],
+        },
+        {
+            "task_id": "t_std0",
+            "candidates": [
+                {
+                    "candidate_id": "z0",
+                    "truncated": False,
+                    "token_ids": [20],
+                    "old_logprobs": [-0.1],
+                    "assistant_mask": [1],
+                },
+                {
+                    "candidate_id": "z1",
+                    "truncated": False,
+                    "token_ids": [21],
+                    "old_logprobs": [-0.1],
+                    "assistant_mask": [1],
+                },
+                {
+                    "candidate_id": "z2",
+                    "truncated": False,
+                    "token_ids": [22],
+                    "old_logprobs": [-0.1],
+                    "assistant_mask": [1],
+                },
+            ],
+        },
+    ]
+
+    packed = vllm_train._collect_valid_step_items(
+        step_prompts=prompts,
+        vllm_tasks=vllm_tasks,
+        reward_backend=_StubReward(),
+        global_step=1,
+        policy_version=0,
+        advantage_norm="dr_grpo",
+        on_control_fault="abort",
+        max_consecutive_control_faults=3,
+        identity_box={"evaluator_identity": "a" * 64},
+        consecutive_control_faults=0,
+        loss_mode="cispo",
+    )
+    assert packed["dropped_zero_var_groups"] == 1
+    assert packed["nonzero_var_groups"] == 1
+    task_ids_kept = [p["id"] for p, _vc, _adv in packed["valid_items"]]
+    assert all(tid == "t_mixed" for tid in task_ids_kept)
+    assert len(packed["valid_items"]) == 4
+
+    # Both compaction segments of c0 MUST carry rollout_mask == 0.0; group mean = (0 + 1 + 0)/3 = 1/3
+    c0_segs = [
+        (vc, adv) for _p, vc, adv in packed["valid_items"] if vc["candidate_id"].startswith("c0")
+    ]
+    assert len(c0_segs) == 2
+    for vc_seg, adv_seg in c0_segs:
+        assert vc_seg["rollout_mask"] == 0.0
+        assert math.isclose(adv_seg, -1.0 / 3.0, rel_tol=1e-6)
+    c1_item = [(vc, adv) for _p, vc, adv in packed["valid_items"] if vc["candidate_id"] == "c1"][0]
+    assert c1_item[0]["rollout_mask"] == 1.0
+    assert math.isclose(c1_item[1], 2.0 / 3.0, rel_tol=1e-6)
+
+
+class _TinyLinearLM(torch.nn.Module):
+    def __init__(self, vocab: int = 128) -> None:
+        super().__init__()
+        self.embed = torch.nn.Embedding(vocab, 8)
+        self.proj = torch.nn.Linear(8, vocab, bias=False)
+        self.forward_calls = 0
+
+    def forward(self, input_ids: torch.Tensor, logits_to_keep: int | None = None, **_kwargs: Any):
+        self.forward_calls += 1
+        x = self.embed(input_ids)
+        logits = self.proj(x)
+        if logits_to_keep is not None:
+            logits = logits[:, -int(logits_to_keep) :, :]
+        return type("Out", (), {"logits": logits})()
+
+    @contextlib.contextmanager
+    def disable_adapter(self):
+        yield
+
+
+def test_multiturn_token_denom_fix_and_kl_zero_skips_ref_forward(monkeypatch):
+    monkeypatch.setattr(vllm_train, "cuda_batch", lambda b: b)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *_a, **_kw: None)
+    model = _TinyLinearLM()
+    trainable = {"proj.weight": model.proj.weight}
+    opt = torch.optim.SGD([model.proj.weight], lr=1e-2)
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda _s: 1.0)
+    prompt = {
+        "id": "t0",
+        "prompt_ids": [10, 11, 12],
+        "batch": {
+            "input_ids": torch.tensor([[10, 11, 12]], dtype=torch.long),
+            "attention_mask": torch.ones((1, 3), dtype=torch.long),
+        },
+    }
+    tok_ids = [15, 16, 17, 18]
+    with torch.no_grad():
+        full = torch.tensor([[10, 11, 12, 15, 16, 17, 18]], dtype=torch.long)
+        logits = model(full).logits[0, 2:6, :]
+        lp = (
+            torch.log_softmax(logits, dim=-1).gather(-1, torch.tensor(tok_ids)[:, None]).squeeze(-1)
+        )
+    beh_lps = lp.tolist()
+    model.forward_calls = 0
+
+    valid_items = [
+        (
+            prompt,
+            {
+                "candidate_id": "c0",
+                "token_ids": tok_ids,
+                "old_logprobs": beh_lps,
+                "assistant_mask": [1, 0, 1, 1],
+                "rollout_mask": 1.0,
+            },
+            1.5,
+        )
+    ]
+
+    # kl_coef=0.0 with is_multiturn=True & token_norm="fixed_budget" must:
+    #   (1) run ONLY 1 forward pass (skip ref_lp forward completely!)
+    #   (2) normalize by global_active_tokens (3.0) rather than batch_denom * max_tokens (1024.0)!
+    res = vllm_train.backward_and_step_batch(
+        model=model,
+        trainable=trainable,
+        optimizer=opt,
+        scheduler=sched,
+        valid_items=valid_items,
+        batch_denom=1,
+        ref_mode="disable_adapter",
+        r3=None,
+        r3_mode="off",
+        tis_mode="off",
+        tis_cap=2.0,
+        clip_epsilon=0.2,
+        kl_coef=0.0,
+        temperature=1.0,
+        token_norm="fixed_budget",
+        max_tokens=1024,
+        max_grad_norm=1.0,
+        off_policy_cfg=OffPolicyCorrectionConfig(),
+        parity_gate="off",
+        gradient_checkpointing=False,
+        global_step=1,
+        nonzero_var_groups=1,
+        global_active_tokens=3.0,
+        is_multiturn=True,
+    )
+    assert res["updated"] is True
+    assert model.forward_calls == 1
+    assert math.isclose(res["pg_loss"], -1.5, rel_tol=1e-4)
+
+    # DAPO all std==0.0 -> skip optimizer step cleanly (updated=False)
+    model.forward_calls = 0
+    res_skip = vllm_train.backward_and_step_batch(
+        model=model,
+        trainable=trainable,
+        optimizer=opt,
+        scheduler=sched,
+        valid_items=[],
+        batch_denom=1,
+        ref_mode="disable_adapter",
+        r3=None,
+        r3_mode="off",
+        tis_mode="off",
+        tis_cap=2.0,
+        clip_epsilon=0.2,
+        kl_coef=0.0,
+        temperature=1.0,
+        token_norm="fixed_budget",
+        max_tokens=1024,
+        max_grad_norm=1.0,
+        off_policy_cfg=OffPolicyCorrectionConfig(),
+        parity_gate="off",
+        gradient_checkpointing=False,
+        global_step=2,
+        nonzero_var_groups=0,
+        loss_mode="cispo",
+    )
+    assert res_skip["updated"] is False
+    assert model.forward_calls == 0
+
+
+# ---------------------------------------------------------------------------
+# 3. CLI Caps + Identity Backwards Compatibility + Parity Lag Tolerance
+# ---------------------------------------------------------------------------
+
+
+def test_cli_caps_and_identity_backwards_compatibility():
+    base_argv = [
+        "--model",
+        "dummy-model",
+        "--curriculum-jsonl",
+        "dummy.jsonl",
+        "--data-dir",
+        "/tmp",
+        "--output-dir",
+        "/tmp/wp3-out",
+        "--reward-url",
+        "http://127.0.0.1:9001",
+    ]
+    v_def = vllm_train.arguments(base_argv)
+    f_def = fsdp_grpo.arguments(base_argv)
+    assert v_def.loss_mode == "dr_grpo" and f_def.loss_mode == "dr_grpo"
+
+    v_id_def = vllm_train.build_training_identity(
+        v_def,
+        curriculum_sha256="abc",
+        ref_mode="disable_adapter",
+        init_adapter_sha256=None,
+        lora_rank=16,
+        lora_alpha=32,
+        target_modules=["q_proj"],
+        model_family="qwen4_moe",
+        effective_r3_mode="off",
+    )
+    f_id_def = fsdp_grpo.build_node_grpo_identity(
+        f_def,
+        curriculum_sha256="abc",
+        ref_mode="disable_adapter",
+        init_adapter_sha256=None,
+        lora_rank=16,
+        lora_alpha=32,
+        target_modules=["q_proj"],
+        model_family="qwen4_moe",
+        effective_r3_mode="off",
+        world_size=2,
+    )
+    for k in (
+        "loss_mode",
+        "straggler_cutoff",
+        "async_prefetch",
+        "max_segments",
+        "max_resample_rounds",
+    ):
+        assert k not in v_id_def
+        assert k not in f_id_def
+
+    wp3_argv = base_argv + [
+        "--max-length",
+        "262144",
+        "--max-tokens",
+        "262144",
+        "--lora-rank",
+        "512",
+        "--lora-alpha",
+        "2048",
+        "--loss-mode",
+        "cispo",
+        "--vllm-urls",
+        "http://127.0.0.1:8000,http://127.0.0.1:8001",
+        "--async-prefetch",
+        "--straggler-cutoff",
+        "0.80",
+        "--max-segments",
+        "3",
+        "--compaction-window-tokens",
+        "32768",
+        "--compact-at-tokens",
+        "28000",
+        "--max-resample-rounds",
+        "2",
+    ]
+    v_wp3 = vllm_train.arguments(wp3_argv)
+    f_wp3 = fsdp_grpo.arguments(wp3_argv)
+    assert v_wp3.resolved_vllm_urls == ["http://127.0.0.1:8000", "http://127.0.0.1:8001"]
+    assert f_wp3.resolved_vllm_urls == ["http://127.0.0.1:8000", "http://127.0.0.1:8001"]
+
+    v_id_wp3 = vllm_train.build_training_identity(
+        v_wp3,
+        curriculum_sha256="abc",
+        ref_mode="disable_adapter",
+        init_adapter_sha256=None,
+        lora_rank=512,
+        lora_alpha=2048,
+        target_modules=["q_proj"],
+        model_family="qwen4_moe",
+        effective_r3_mode="off",
+    )
+    f_id_wp3 = fsdp_grpo.build_node_grpo_identity(
+        f_wp3,
+        curriculum_sha256="abc",
+        ref_mode="disable_adapter",
+        init_adapter_sha256=None,
+        lora_rank=512,
+        lora_alpha=2048,
+        target_modules=["q_proj"],
+        model_family="qwen4_moe",
+        effective_r3_mode="off",
+        world_size=2,
+    )
+    for ident in (v_id_wp3, f_id_wp3):
+        assert ident["loss_mode"] == "cispo"
+        assert ident["straggler_cutoff"] == 0.80
+        assert ident["async_prefetch"] is True
+        assert ident["max_segments"] == 3
+        assert ident["compact_at_tokens"] == 28000
+        assert ident["max_resample_rounds"] == 2
+
+    for bad_flag in (
+        ["--max-length", "262145"],
+        ["--lora-rank", "513"],
+        ["--lora-alpha", "2049"],
+    ):
+        with pytest.raises(SystemExit):
+            vllm_train.arguments(base_argv + bad_flag)
+        with pytest.raises(SystemExit):
+            fsdp_grpo.arguments(base_argv + bad_flag)
+
+
+# ---------------------------------------------------------------------------
+# 4. Async Per-Rollout Concurrency, Sessions, --vllm-urls, Compaction, Straggler Cutoff
+# ---------------------------------------------------------------------------
+
+
+def test_async_per_rollout_overlap_session_cleanup_vllm_urls_and_straggler_cutoff(tmp_path: Path):
+    lock = threading.Lock()
+    opened: list[str] = []
+    closed: list[str] = []
+    url_hits: dict[str, int] = {}
+
+    class _TrackingToolExecutor:
+        def open_session(
+            self, task_id: str, metadata: dict[str, Any] | None = None, **_kwargs: Any
+        ) -> str:
+            cand = (metadata or {}).get("candidate_id", "c")
+            sid = f"sess-{task_id}-{cand}"
+            with lock:
+                opened.append(sid)
+            return sid
+
+        def execute_tool(
+            self, tool_name: str, args: dict[str, Any], **_kwargs: Any
+        ) -> dict[str, Any]:
+            if tool_name == "slow_tool":
+                time.sleep(float(args.get("sleep_s", 0.25)))
+            return {"ok": True, "text": "obs-ok"}
+
+        def close_session(self, session_id: str, **_kwargs: Any) -> None:
+            with lock:
+                closed.append(session_id)
+
+    def _rollout_turn_fn(req_payload: dict[str, Any], _ep_idx: int, ep_url: str) -> dict[str, Any]:
+        with lock:
+            url_hits[ep_url] = url_hits.get(ep_url, 0) + 1
+        entry = req_payload["tasks"][0]
+        tid = entry["task_id"]
+        is_cont = "prompt_token_ids" in entry or "messages" in entry
+        time.sleep(0.01)
+        if not is_cont and "t4" in tid:
+            raw = '<tool_call>{"name": "slow_tool", "arguments": {"sleep_s": 0.45}}</tool_call>'
+        elif not is_cont:
+            raw = '<tool_call>{"name": "fast_tool", "arguments": {"x": 1}}</tool_call>'
+        else:
+            raw = "done"
+        toks = [30 + (i % 20) for i in range(6)]
+        return {
+            "prompt_token_ids": entry.get("expected_prompt_token_ids") or [1, 2, 3],
+            "candidate": {
+                "candidate_id": f"{tid}-c0",
+                "token_ids": toks,
+                "old_logprobs": [-0.2] * len(toks),
+                "raw_text": raw,
+                "finish_reason": "stop",
+                "truncated": False,
+            },
+            "elapsed_seconds": 0.01,
+            "output_tokens": len(toks),
+        }
+
+    tok = _DummyTokenizer()
+    step_prompts = [
+        {
+            "id": f"t{i}",
+            "prompt_text": f"task {i}",
+            "vllm_prompt": f"<user>task {i}</user>\n<assistant>",
+            "prompt_ids": [1, 2, 3],
+            "prefilled_open": False,
+            "prefilled_text": False,
+            "image_path": None,
+            "image_paths": [],
+        }
+        for i in range(5)
+    ]
+
+    t0 = time.monotonic()
+    resp = vllm_train.run_async_per_rollout_step(
+        rollout_turn_fn=_rollout_turn_fn,
+        tool_executor=_TrackingToolExecutor(),
+        tokenize_fn=lambda s: tok(s)["input_ids"],
+        global_step=1,
+        policy_version=0,
+        active_vllm_dir=None,
+        step_prompts=step_prompts,
+        reasoning_effort="low",
+        group_size=2,
+        seed=42,
+        r3_mode="off",
+        step_ipc_dir=tmp_path / "ipc",
+        temperature=1.0,
+        top_p=1.0,
+        top_k=-1,
+        max_tokens=32,
+        max_length=512,
+        max_turns=3,
+        rollout_concurrency=10,
+        straggler_cutoff=0.80,
+        straggler_grace_seconds=0.0,
+        family="qwen4_moe",
+        processor=tok,
+        vllm_urls=["http://127.0.0.1:8000", "http://127.0.0.1:8001"],
+    )
+    elapsed = time.monotonic() - t0
+
+    deadline = time.monotonic() + 1.0
+    while len(closed) < len(opened) and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    assert len(opened) == 10
+    assert set(opened) == set(closed)
+    assert elapsed < 0.40
+    assert len(url_hits) == 2 and all(v > 0 for v in url_hits.values())
+
+    t4_res = [t for t in resp["tasks"] if t["task_id"] == "t4"][0]
+    assert all(
+        c["truncated"] is True and c["stop_reason"] == "straggler_cutoff"
+        for c in t4_res["candidates"]
+    )
+
+    class _StragglerReward:
+        def score_batch(self, candidates, **_kwargs):
+            return RewardBatchResult(
+                request_id="req-strag",
+                request_sha256="sha-strag",
+                results=[
+                    RewardCandidateResult(
+                        candidate_id=c.candidate_id,
+                        reward=1.0 if c.candidate_id.endswith("-c0") else 0.0,
+                        passed=c.candidate_id.endswith("-c0"),
+                    )
+                    for c in candidates
+                ],
+                evaluator_identity="b" * 64,
+                controls_passed=True,
+                provenance={"env": "stub"},
+            )
+
+    packed = vllm_train._collect_valid_step_items(
+        step_prompts=step_prompts,
+        vllm_tasks=resp["tasks"],
+        reward_backend=_StragglerReward(),
+        global_step=1,
+        policy_version=0,
+        advantage_norm="dr_grpo",
+        on_control_fault="abort",
+        max_consecutive_control_faults=3,
+        identity_box={"evaluator_identity": "b" * 64},
+        consecutive_control_faults=0,
+        loss_mode="cispo",
+        straggler_cutoff=0.80,
+    )
+    assert "t4" in packed["straggler_excluded_tasks"]
+    assert all(p["id"] != "t4" for p, _vc, _adv in packed["valid_items"])
+
+
+def test_compaction_segments_routed_merge_and_dynamic_prompt_ids(tmp_path: Path):
+    turn_counter: dict[str, int] = {}
+
+    class _CompactionToolExec:
+        def execute_tool(
+            self, tool_name: str, args: dict[str, Any], **_kwargs: Any
+        ) -> dict[str, Any]:
+            del tool_name, args
+            return {"ok": True, "text": "observation " * 4}
+
+    def _compaction_turn_fn(req_payload: dict[str, Any], _ep_idx: int, _ep: Any) -> dict[str, Any]:
+        entry = req_payload["tasks"][0]
+        tid = entry["task_id"]
+        turn_counter[tid] = turn_counter.get(tid, 0) + 1
+        p_ids = (
+            entry.get("prompt_token_ids") or entry.get("expected_prompt_token_ids") or [1, 2, 3, 4]
+        )
+        gen_len = 8
+        toks = [40 + i for i in range(gen_len)]
+        is_summary = "Summarize your progress" in str(
+            entry.get("prompt", "")
+        ) or "Summarize your progress" in str(entry.get("prompt_text", ""))
+        if is_summary:
+            raw = "compact summary state"
+        elif "::s0t0" in tid:
+            raw = '<tool_call>{"name": "step_tool", "arguments": {"step": 1}}</tool_call>'
+        else:
+            raw = "final solution"
+        routed_path = tmp_path / f"routed_{tid}_{turn_counter[tid]}.npy"
+        np.save(routed_path, np.ones((len(p_ids) + gen_len - 1, 2, 2), dtype=np.uint8))
+        return {
+            "prompt_token_ids": list(p_ids),
+            "candidate": {
+                "candidate_id": f"{tid}-cand",
+                "token_ids": toks,
+                "old_logprobs": [-0.3] * gen_len,
+                "raw_text": raw,
+                "finish_reason": "stop",
+                "truncated": False,
+                "routed_experts_path": str(routed_path),
+            },
+            "elapsed_seconds": 0.01,
+            "output_tokens": gen_len,
+        }
+
+    tok = _DummyTokenizer()
+    step_prompts = [
+        {
+            "id": "comp_task",
+            "prompt_text": "Solve multi-step problem",
+            "vllm_prompt": "<user>Solve multi-step problem</user>\n<assistant>",
+            "prompt_ids": [1, 2, 3, 4],
+            "prefilled_open": False,
+            "prefilled_text": False,
+            "image_path": None,
+            "image_paths": [],
+        }
+    ]
+    resp = vllm_train.run_async_per_rollout_step(
+        rollout_turn_fn=_compaction_turn_fn,
+        tool_executor=_CompactionToolExec(),
+        tokenize_fn=lambda s: tok(s)["input_ids"],
+        global_step=1,
+        policy_version=0,
+        active_vllm_dir=None,
+        step_prompts=step_prompts,
+        reasoning_effort="low",
+        group_size=1,
+        seed=7,
+        r3_mode="replay",
+        step_ipc_dir=tmp_path / "ipc_comp",
+        temperature=1.0,
+        top_p=1.0,
+        top_k=-1,
+        max_tokens=16,
+        max_length=128,
+        max_turns=4,
+        rollout_concurrency=1,
+        compaction_window_tokens=64,
+        compact_at_tokens=15,
+        max_segments=2,
+        family="qwen4_moe",
+        processor=tok,
+    )
+    cand = resp["tasks"][0]["candidates"][0]
+    segs = cand["segments"]
+    assert len(segs) == 2
+    assert segs[0]["prompt_ids"] == [1, 2, 3, 4]
+    assert segs[1]["prompt_ids"] != segs[0]["prompt_ids"]
+    # Summary-generation tokens MUST have assistant_mask == 0!
+    assert segs[0]["assistant_mask"][-8:] == [0] * 8
+    assert segs[1]["assistant_mask"][-8:] == [1] * 8
+    # Merged per-segment routed experts file has exact prompt + tokens - 1 length!
+    merged0 = np.load(segs[0]["routed_experts_path"])
+    assert merged0.shape[0] == len(segs[0]["prompt_ids"]) + len(segs[0]["token_ids"]) - 1
+
+    base_prompt = {
+        "id": "comp_task",
+        "prompt_ids": [1, 2, 3, 4],
+        "batch": {
+            "input_ids": torch.tensor([[1, 2, 3, 4]], dtype=torch.long),
+            "attention_mask": torch.ones((1, 4), dtype=torch.long),
+        },
+        "tokens": 4,
+    }
+    resolved_seg1 = vllm_train._resolve_dynamic_segment_prompt(base_prompt, segs[1])
+    assert resolved_seg1["prompt_ids"] == segs[1]["prompt_ids"]
+    assert resolved_seg1["batch"]["input_ids"][0].tolist() == segs[1]["prompt_ids"]
+
+
+# ---------------------------------------------------------------------------
+# 5. Hot-Reload Safety + 1-Step-Stale Prefetcher Cursor & Parity Diagnostics
+# ---------------------------------------------------------------------------
+
+
+def test_hot_reload_forbids_inplace_when_inflight_and_rust_pool_enforces():
+    with pytest.raises(RuntimeError, match="Forbidden load_inplace=True"):
+        vllm_train.assert_safe_lora_hot_reload(load_inplace=True, inflight_rollouts=1)
+    vllm_train.assert_safe_lora_hot_reload(load_inplace=False, inflight_rollouts=4)
+    vllm_train.assert_safe_lora_hot_reload(load_inplace=True, inflight_rollouts=0)
+
+    loaded = []
+
+    class _FakeRustClient:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+
+        def load_lora_adapter(self, name: str, path: Any, *, load_inplace: bool = False):
+            loaded.append((self.idx, name, str(path), load_inplace))
+
+        def unload_lora_adapter(self, name: str):
+            del name
+
+        def close(self):
+            pass
+
+    pool = fsdp_grpo.VLLMRustClientPool([_FakeRustClient(0), _FakeRustClient(1)])
+    with pytest.raises(RuntimeError, match="Forbidden load_inplace=True"):
+        pool.load_lora_adapter("policy-v000001", "/tmp/a", load_inplace=True, inflight_rollouts=1)
+    pool.load_lora_adapter("policy-v000001", "/tmp/a", load_inplace=False, inflight_rollouts=1)
+    assert len(loaded) == 2
+
+
+def test_async_batch_prefetcher_delayed_cursor_commit_and_lag_parity():
+    rows = [{"id": f"r{i}"} for i in range(6)]
+    cursor_state = {
+        "curriculum_order": [0, 1, 2, 3, 4, 5],
+        "curriculum_cursor": 0,
+        "epoch": 0,
+        "global_step": 0,
+        "policy_version": 0,
+        "optimizer_steps": 0,
+    }
+    seen_steps = []
+
+    def _fake_rollout(step_num, pv, vllm_dir, adapter_name, step_rows):
+        del vllm_dir, adapter_name
+        time.sleep(0.02)
+        seen_steps.append((step_num, pv, [r["id"] for r in step_rows]))
+        return {"rows": step_rows}
+
+    prefetcher = vllm_train.AsyncBatchPrefetcher(
+        curriculum_rows=rows,
+        initial_cursor_state=cursor_state,
+        batch_tasks=2,
+        seed=11,
+        rollout_fn=_fake_rollout,
+    )
+    try:
+        prefetcher.enqueue(
+            global_step=1, policy_version=0, vllm_dir=Path("/tmp/v0"), adapter_name="v0"
+        )
+        ready1 = prefetcher.pop_ready()
+        # CRITICAL: caller cursor_state MUST still be at cursor=0 until commit_prefetch_cursor is called!
+        assert cursor_state["curriculum_cursor"] == 0
+        prefetcher.enqueue(
+            global_step=2, policy_version=0, vllm_dir=Path("/tmp/v0"), adapter_name="v0"
+        )
+        vllm_train.commit_prefetch_cursor(cursor_state, ready1["after_cursor"])
+        assert cursor_state["curriculum_cursor"] == 2
+        ready2 = prefetcher.pop_ready()
+        assert ready2["rollout_policy_version"] == 0
+    finally:
+        prefetcher.close()
+
+    cfg = OffPolicyCorrectionConfig(max_k3_kl=0.02)
+    beh = [-1.0, -1.2, -0.9]
+    learner_slight_lag = [-0.8, -1.0, -0.7]
+    diag_lag1 = vllm_train.cross_engine_parity_diagnostics(
+        beh,
+        learner_slight_lag,
+        cfg,
+        rollout_policy_version=0,
+        train_policy_version=1,
+        async_prefetch=True,
+    )
+    assert diag_lag1["passed"] is True
+    assert diag_lag1["lag_tolerated"] is True
+
+    diag_lag2 = vllm_train.cross_engine_parity_diagnostics(
+        beh,
+        learner_slight_lag,
+        cfg,
+        rollout_policy_version=0,
+        train_policy_version=2,
+        async_prefetch=True,
+    )
+    assert diag_lag2["passed"] is False
+
+    with pytest.raises(ValueError, match="must all be finite"):
+        vllm_train.cross_engine_parity_diagnostics(
+            [float("nan"), -1.0],
+            [-1.0, -1.0],
+            cfg,
+            rollout_policy_version=0,
+            train_policy_version=1,
+            async_prefetch=True,
+        )
+    diag_overflow = vllm_train.cross_engine_parity_diagnostics(
+        [-90.0, -1.0],
+        [-1.0, -1.0],
+        cfg,
+        rollout_policy_version=0,
+        train_policy_version=1,
+        async_prefetch=True,
+    )
+    assert diag_overflow["passed"] is False
+
+
+# ---------------------------------------------------------------------------
+# 6. Gate 2 Regression Tests (Bugs #1–#5)
+# ---------------------------------------------------------------------------
+
+
+def test_gate2_bug1_single_turn_default_concurrency_keeps_batched_generation():
+    base_argv = [
+        "--model",
+        "dummy-model",
+        "--curriculum-jsonl",
+        "dummy.jsonl",
+        "--data-dir",
+        "/tmp",
+        "--output-dir",
+        "/tmp/wp3-out",
+        "--reward-url",
+        "http://127.0.0.1:9001",
+    ]
+    args_def = vllm_train.arguments(base_argv)
+    # Default --rollout-concurrency is 2, max_turns is 1 -> MUST keep n=G batching!
+    assert args_def.rollout_concurrency == 2
+    assert vllm_train.should_use_per_rollout_async(args_def) is False
+
+    assert (
+        vllm_train.should_use_per_rollout_async(
+            vllm_train.arguments(base_argv + ["--max-turns", "2"])
+        )
+        is True
+    )
+    assert (
+        vllm_train.should_use_per_rollout_async(
+            vllm_train.arguments(base_argv + ["--max-segments", "2"])
+        )
+        is True
+    )
+    assert (
+        vllm_train.should_use_per_rollout_async(
+            vllm_train.arguments(base_argv + ["--straggler-cutoff", "0.8"])
+        )
+        is True
+    )
+    assert (
+        vllm_train.should_use_per_rollout_async(
+            vllm_train.arguments(base_argv + ["--compact-at-tokens", "1024"])
+        )
+        is True
+    )
+
+
+def test_gate2_bug2_and_bug3_per_worker_ipc_isolation_and_seg1_turn0_prompt(tmp_path: Path):
+    observed_turn_reqs: list[dict[str, Any]] = []
+    lock = threading.Lock()
+
+    class _TwoStepToolExec:
+        def execute_tool(
+            self, tool_name: str, args: dict[str, Any], **_kwargs: Any
+        ) -> dict[str, Any]:
+            del tool_name, args
+            return {"ok": True, "text": "observation " * 4}
+
+    def _turn_fn(req_payload: dict[str, Any], _ep_idx: int, _ep: Any) -> dict[str, Any]:
+        entry = req_payload["tasks"][0]
+        with lock:
+            observed_turn_reqs.append(
+                {
+                    "task_id": entry["task_id"],
+                    "routed_ipc_dir": req_payload.get("routed_ipc_dir"),
+                    "prompt_text": entry.get("prompt_text"),
+                    "prompt": entry.get("prompt"),
+                    "prompt_token_ids": entry.get("prompt_token_ids"),
+                }
+            )
+        tid = entry["task_id"]
+        p_ids = (
+            entry.get("prompt_token_ids") or entry.get("expected_prompt_token_ids") or [1, 2, 3, 4]
+        )
+        gen_len = 8
+        toks = [40 + i for i in range(gen_len)]
+        is_summary = "Summarize your verified progress" in str(entry.get("prompt", ""))
+        if is_summary:
+            raw = "compact summary state"
+        elif "::s0t0" in tid:
+            raw = '<tool_call>{"name": "step_tool", "arguments": {"step": 1}}</tool_call>'
+        else:
+            raw = "final answer"
+        ipc_sub = Path(req_payload["routed_ipc_dir"])
+        ipc_sub.mkdir(parents=True, exist_ok=True)
+        routed_path = ipc_sub / "s0001_t0_c0.npy"
+        np.save(routed_path, np.ones((len(p_ids) + gen_len - 1, 2, 2), dtype=np.uint8))
+        return {
+            "prompt_token_ids": list(p_ids),
+            "candidate": {
+                "candidate_id": f"{tid}-cand",
+                "token_ids": toks,
+                "old_logprobs": [-0.3] * gen_len,
+                "raw_text": raw,
+                "finish_reason": "stop",
+                "truncated": False,
+                "routed_experts_path": str(routed_path),
+            },
+            "elapsed_seconds": 0.01,
+            "output_tokens": gen_len,
+        }
+
+    tok = _DummyTokenizer()
+    step_prompts = [
+        {
+            "id": f"task_{i}",
+            "prompt_text": f"Solve segment-zero problem {i}",
+            "vllm_prompt": f"<user>Solve segment-zero problem {i}</user>\n<assistant>",
+            "prompt_ids": [1, 2, 3, 4],
+            "prefilled_open": False,
+            "prefilled_text": False,
+            "image_path": None,
+            "image_paths": [],
+        }
+        for i in range(2)
+    ]
+    vllm_train.run_async_per_rollout_step(
+        rollout_turn_fn=_turn_fn,
+        tool_executor=_TwoStepToolExec(),
+        tokenize_fn=lambda s: tok(s)["input_ids"],
+        global_step=1,
+        policy_version=0,
+        active_vllm_dir=None,
+        step_prompts=step_prompts,
+        reasoning_effort="low",
+        group_size=2,
+        seed=7,
+        r3_mode="replay",
+        step_ipc_dir=tmp_path / "ipc_iso",
+        temperature=1.0,
+        top_p=1.0,
+        top_k=-1,
+        max_tokens=16,
+        max_length=128,
+        max_turns=4,
+        rollout_concurrency=4,
+        compaction_window_tokens=64,
+        compact_at_tokens=15,
+        max_segments=2,
+        family="qwen4_moe",
+        processor=tok,
+    )
+
+    # Bug #2: Every single turn + compaction summary call MUST get a unique routed_ipc_dir!
+    ipc_dirs = [r["routed_ipc_dir"] for r in observed_turn_reqs]
+    assert len(ipc_dirs) == len(set(ipc_dirs))
+    assert all(d is not None for d in ipc_dirs)
+
+    # Bug #3: Segment 1 turn 0 MUST be marked as continuation with Segment 1's compacted prompt!
+    seg1_turn0_reqs = [r for r in observed_turn_reqs if "::s1t0" in r["task_id"]]
+    assert len(seg1_turn0_reqs) == 4
+    for req in seg1_turn0_reqs:
+        assert req["prompt_token_ids"] is not None
+        assert "[Context Compaction Summary (Segment 1)]" in str(req["prompt_text"])
+        assert "compact summary state" in str(req["prompt_text"])
+
+
+def test_gate2_bug4_fsdp_grpo_dr_grpo_global_active_no_double_division():
+    import ast
+    from pathlib import Path as _Path
+
+    # Verify dr_grpo_sequence_loss with batch_denom=1 matches global_active_tokens weighting
+    new_lp = torch.tensor([-0.4, -0.8, -0.5, -0.9], dtype=torch.float32, requires_grad=True)
+    beh_lp = [-0.4, -0.8, -0.5, -0.9]
+    ref_lp = new_lp.detach()
+    loss_val, metrics = vllm_train.dr_grpo_sequence_loss(
+        new_logprobs_temp=new_lp,
+        learner_old_logprobs_temp=new_lp.detach(),
+        behavior_logprobs=beh_lp,
+        new_logprobs_t1=new_lp,
+        ref_logprobs_t1=ref_lp,
+        advantage=2.0,
+        kl_coef=0.0,
+        clip_epsilon=0.2,
+        tis_cap=2.0,
+        tis_mode="off",
+        token_norm="global_active",
+        max_tokens=1024,
+        batch_denom=1,
+        assistant_mask=[1, 0, 1, 1],
+        global_active_tokens=3.0,
+    )
+    assert math.isclose(metrics["pg_loss"] / 1.0, -2.0, rel_tol=1e-5)
+    assert math.isclose(float(loss_val.item()), -2.0, rel_tol=1e-5)
+
+    # Verify fsdp_grpo.py passes eff_batch_denom (= 1 when eff_token_norm == "global_active")
+    src = _Path(fsdp_grpo.__file__).read_text()
+    tree = ast.parse(src)
+    found_eff_batch_denom = False
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "dr_grpo_sequence_loss"
+        ):
+            kw_map = {kw.arg: kw.value for kw in node.keywords}
+            if (
+                isinstance(kw_map.get("batch_denom"), ast.Name)
+                and kw_map["batch_denom"].id == "eff_batch_denom"
+            ):
+                found_eff_batch_denom = True
+    assert found_eff_batch_denom is True
+    assert "eff_batch_denom = (\n" in src or "eff_batch_denom = 1" in src
+
+
+def test_gate2_bug5_prefetch_resample_cursor_no_collision_and_dict_session_unwrap(tmp_path: Path):
+    # 5a: Prefetch + Resample cursor coordination (disjoint batches, monotonic after_cursor)
+    rows = [{"id": f"r{i}"} for i in range(10)]
+    cursor_state = {
+        "curriculum_order": list(range(10)),
+        "curriculum_cursor": 0,
+        "epoch": 0,
+        "global_step": 0,
+        "policy_version": 0,
+        "optimizer_steps": 0,
+    }
+    prefetcher = vllm_train.AsyncBatchPrefetcher(
+        curriculum_rows=rows,
+        initial_cursor_state=cursor_state,
+        batch_tasks=2,
+        seed=5,
+        rollout_fn=lambda step_num, pv, _v, _a, step_rows: {
+            "step": step_num,
+            "pv": pv,
+            "ids": [r["id"] for r in step_rows],
+        },
+    )
+    try:
+        # Step 1 prefetches [r0, r1]
+        prefetcher.enqueue(global_step=1, policy_version=0, vllm_dir=None, adapter_name="v0")
+        ready1 = prefetcher.pop_ready()
+        assert [r["id"] for r in ready1["step_rows"]] == ["r0", "r1"]
+        vllm_train.commit_prefetch_cursor(cursor_state, ready1["after_cursor"])
+        assert cursor_state["curriculum_cursor"] == 2
+
+        # Enqueue Step 2 -> reserves [r2, r3] in background while Step 1 scores
+        prefetcher.enqueue(global_step=2, policy_version=0, vllm_dir=None, adapter_name="v0")
+        # Step 1 std==0 triggers resample -> MUST NOT collide with Step 2's [r2, r3]!
+        res_rows = prefetcher.select_resample_rows()
+        assert [r["id"] for r in res_rows] == ["r4", "r5"]
+
+        ready2 = prefetcher.pop_ready()
+        assert [r["id"] for r in ready2["step_rows"]] == ["r2", "r3"]
+        vllm_train.commit_prefetch_cursor(cursor_state, ready2["after_cursor"])
+        assert cursor_state["curriculum_cursor"] == 6
+
+        prefetcher.enqueue(global_step=3, policy_version=1, vllm_dir=None, adapter_name="v1")
+        ready3 = prefetcher.pop_ready()
+        assert [r["id"] for r in ready3["step_rows"]] == ["r6", "r7"]
+    finally:
+        prefetcher.close()
+
+    # 5b: open_session returning Mapping {"ok": True, "session_id": "..."} unwraps cleanly in both runners
+    closed_vllm: list[str] = []
+
+    class _DictSessToolExec:
+        def open_session(self, task_id: str, **_kwargs: Any) -> dict[str, Any]:
+            return {"ok": True, "session_id": f"dict-sid-{task_id}"}
+
+        def execute_tool(
+            self, tool_name: str, args: dict[str, Any], **_kwargs: Any
+        ) -> dict[str, Any]:
+            del tool_name, args
+            return {"ok": True, "text": "obs"}
+
+        def close_session(self, session_id: str) -> None:
+            assert isinstance(session_id, str)
+            closed_vllm.append(session_id)
+
+    tok = _DummyTokenizer()
+    step_prompt = [
+        {
+            "id": "d0",
+            "prompt_text": "hello",
+            "vllm_prompt": "<user>hello</user>\n<assistant>",
+            "prompt_ids": [1, 2, 3],
+            "prefilled_open": False,
+            "prefilled_text": False,
+            "image_path": None,
+            "image_paths": [],
+        }
+    ]
+    vllm_train.run_async_per_rollout_step(
+        rollout_turn_fn=lambda req, _i, _u: {
+            "prompt_token_ids": [1, 2, 3],
+            "candidate": {
+                "candidate_id": req["tasks"][0]["task_id"],
+                "token_ids": [11, 12],
+                "old_logprobs": [-0.2, -0.2],
+                "raw_text": "done",
+                "finish_reason": "stop",
+                "truncated": False,
+            },
+            "elapsed_seconds": 0.01,
+            "output_tokens": 2,
+        },
+        tool_executor=_DictSessToolExec(),
+        tokenize_fn=lambda s: tok(s)["input_ids"],
+        global_step=1,
+        policy_version=0,
+        active_vllm_dir=None,
+        step_prompts=step_prompt,
+        reasoning_effort="low",
+        group_size=1,
+        seed=1,
+        r3_mode="off",
+        step_ipc_dir=tmp_path / "ipc_dict_vllm",
+        temperature=1.0,
+        top_p=1.0,
+        top_k=-1,
+        max_tokens=16,
+        max_length=64,
+        max_turns=2,
+        rollout_concurrency=1,
+        family="qwen4_moe",
+        processor=tok,
+    )
+    assert closed_vllm == ["dict-sid-d0"]
+
+    # Also test fsdp_grpo turn-batched open_session dict unwrapping
+    closed_fsdp: list[str] = []
+
+    class _FakeFSDPClient:
+        def generate_batch(self, tasks, **_kwargs):
+            return {
+                "tasks": [
+                    {
+                        "task_id": tasks[0]["task_id"],
+                        "prompt_token_ids": [1, 2, 3],
+                        "candidates": [
+                            {
+                                "candidate_id": "fc0",
+                                "token_ids": [11, 12],
+                                "old_logprobs": [-0.2, -0.2],
+                                "raw_text": "done",
+                                "finish_reason": "stop",
+                                "truncated": False,
+                            }
+                        ],
+                    }
+                ],
+                "elapsed_seconds": 0.01,
+                "total_completion_tokens": 2,
+            }
+
+    class _DictSessFSDPExec(_DictSessToolExec):
+        def close_session(self, session_id: str) -> None:
+            assert isinstance(session_id, str)
+            closed_fsdp.append(session_id)
+
+    fsdp_grpo.run_node_multiturn_rollout_step(
+        vllm_client=_FakeFSDPClient(),
+        tool_executor=_DictSessFSDPExec(),
+        tokenize_fn=lambda s: tok(s)["input_ids"],
+        step_prompts=step_prompt,
+        adapter_name=None,
+        group_size=1,
+        policy_version=0,
+        global_step=1,
+        max_tokens=16,
+        max_length=64,
+        temperature=1.0,
+        top_p=1.0,
+        top_k=-1,
+        reasoning_effort="low",
+        stop_token_ids=[2],
+        return_routed_experts=False,
+        step_ipc_dir=tmp_path / "ipc_dict_fsdp",
+        max_concurrency=1,
+        seed=1,
+        max_turns=2,
+        family="qwen4_moe",
+        processor=tok,
+    )
+    assert closed_fsdp == ["dict-sid-d0"]

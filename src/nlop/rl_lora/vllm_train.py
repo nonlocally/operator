@@ -48,11 +48,13 @@ Importing this module pulls in only the Python standard library and stdlib-only
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import contextlib
 import copy
 import enum
 import errno
 import hashlib
+import inspect
 import io
 import json
 import logging
@@ -64,6 +66,7 @@ import shutil
 import signal
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -131,14 +134,23 @@ from nlop.rewards.protocol import (
     parse_strict_json,
 )
 from nlop.rl_lora.checkpoint import CheckpointError, _fsync, _normalize
+from nlop.rl_lora.loss import (
+    apply_truncated_failure_masking,  # noqa: F401
+    cispo_sequence_loss,
+    cispo_sequence_loss_reference,  # noqa: F401
+    compute_dapo_group_advantages,
+    compute_sign_balanced_denominators,
+)
 from nlop.rl_lora.r3 import CheckpointSafeR3, assert_zero_lora_dropout
 from nlop.rl_lora.vllm_backend import (
     INKLING2_MINI_LAYOUT,
     MoERoutingLayout,
     OffPolicyCorrectionConfig,
-    cross_engine_parity_diagnostics,
     verify_prompt_token_alignment,
     vllm_routed_experts_to_r3_snapshot,
+)
+from nlop.rl_lora.vllm_backend import (
+    cross_engine_parity_diagnostics as _base_cross_engine_parity_diagnostics,
 )
 from nlop.rl_lora.vllm_backend import (
     normalize_reasoning_effort as normalize_vllm_effort,
@@ -147,8 +159,9 @@ from nlop.telemetry import OptionalWandbLogger, append_jsonl, atomic_write_json,
 
 CHECKPOINT_SCHEMA_VERSION = 1
 CHECKPOINT_KIND = "nlop.online-grpo-step-boundary"
+LOSS_MODES = ("dr_grpo", "cispo")
 ADVANTAGE_NORM_MODES = ("dr_grpo", "group_std")
-TOKEN_NORM_MODES = ("auto", "fixed_budget", "seq_mean")
+TOKEN_NORM_MODES = ("auto", "fixed_budget", "seq_mean", "global_active")
 R3_MODES = ("replay", "off")
 TIS_MODES = ("clipped", "off")
 REWARD_BACKENDS = ("http", "spool", "in_process")
@@ -183,6 +196,98 @@ _atomic_write_json = atomic_write_json
 # ---------------------------------------------------------------------------
 # CLI & configuration
 # ---------------------------------------------------------------------------
+
+
+def normalize_vllm_urls(vllm_url: str, vllm_urls: Sequence[str] | str | None = None) -> list[str]:
+    """Normalize single ``--vllm-url`` or multi-endpoint ``--vllm-urls`` into valid URLs."""
+    raw_items: list[str] = []
+    if vllm_urls is None:
+        raw_items = [str(vllm_url)]
+    elif isinstance(vllm_urls, str):
+        raw_items = [part.strip() for part in vllm_urls.split(",")]
+    else:
+        for entry in vllm_urls:
+            for part in str(entry).split(","):
+                raw_items.append(part.strip())
+    urls: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        cleaned = item.rstrip("/")
+        if not cleaned:
+            continue
+        parsed = urllib.parse.urlparse(cleaned)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"Invalid vLLM worker URL: {item!r}")
+        if cleaned not in seen:
+            seen.add(cleaned)
+            urls.append(cleaned)
+    if not urls:
+        raise ValueError("At least one valid vLLM worker URL is required")
+    return urls
+
+
+def cross_engine_parity_diagnostics(
+    behavior_logprobs: Sequence[float],
+    learner_logprobs: Sequence[float],
+    config: OffPolicyCorrectionConfig | None = None,
+    *,
+    mask: Sequence[int | float | bool] | None = None,
+    rollout_policy_version: int | None = None,
+    train_policy_version: int | None = None,
+    async_prefetch: bool = False,
+) -> dict[str, Any]:
+    """Cross-engine parity check with optional 1-step-stale ``--async-prefetch`` lag tolerance.
+
+    Always fails fast on NaN/Inf, length/token mismatches, ratio overflow (``> exp(80)``),
+    or version lag exceeding ``1`` (when ``async_prefetch=True``) or ``0`` (when ``False``).
+    When ``async_prefetch=True`` and ``0 <= train_policy_version - rollout_policy_version <= 1``
+    (specifically lag == 1), soft off-policy drift thresholds are tolerated while preserving
+    all diagnostic metrics and fail-fast overflow/corrupt guards.
+    """
+    diag = _base_cross_engine_parity_diagnostics(
+        behavior_logprobs, learner_logprobs, config, mask=mask
+    )
+    lag: int | None = None
+    lag_tolerated = False
+    failures = list(diag["failure_reasons"])
+    tolerated: list[str] = []
+
+    if rollout_policy_version is not None and train_policy_version is not None:
+        r_ver = int(rollout_policy_version)
+        t_ver = int(train_policy_version)
+        lag = t_ver - r_ver
+        abs_lag = abs(lag)
+        if lag < 0:
+            failures.append(
+                f"rollout_policy_version ({r_ver}) exceeds train_policy_version ({t_ver})"
+            )
+        elif async_prefetch:
+            if abs_lag > 1:
+                failures.append(
+                    f"policy version lag {abs_lag} ({r_ver} -> {t_ver}) exceeds async_prefetch limit 1"
+                )
+            elif abs_lag == 1:
+                overflow_failures = [r for r in failures if "overflowed" in r]
+                soft_failures = [r for r in failures if "overflowed" not in r]
+                if not overflow_failures and soft_failures:
+                    tolerated = soft_failures
+                    failures = []
+                    lag_tolerated = True
+        elif abs_lag > 0:
+            failures.append(
+                f"policy version lag {abs_lag} ({r_ver} -> {t_ver}) not allowed without async_prefetch"
+            )
+
+    return {
+        **diag,
+        "rollout_policy_version": rollout_policy_version,
+        "train_policy_version": train_policy_version,
+        "policy_version_lag": lag,
+        "lag_tolerated": lag_tolerated,
+        "tolerated_failures": tolerated,
+        "failure_reasons": failures,
+        "passed": not failures,
+    }
 
 
 def resolve_token_norm(advantage_norm: str, token_norm: str) -> str:
@@ -252,8 +357,38 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Atomic step-boundary checkpoint directory for exact full-state resume.",
     )
     parser.add_argument("--vllm-url", default="http://127.0.0.1:8017")
+    parser.add_argument(
+        "--vllm-urls",
+        nargs="+",
+        default=None,
+        help="Optional list of rollout vLLM worker URLs for least-inflight routing & broadcast.",
+    )
     parser.add_argument("--vllm-pid", type=int, default=0)
     parser.add_argument("--vllm-timeout", type=float, default=600.0)
+    parser.add_argument(
+        "--rollout-concurrency",
+        type=int,
+        default=2,
+        help="Maximum concurrent per-rollout trajectory workers.",
+    )
+    parser.add_argument(
+        "--async-prefetch",
+        action="store_true",
+        default=False,
+        help="Enable 1-step-stale double-buffered rollout prefetch overlapped with training.",
+    )
+    parser.add_argument(
+        "--straggler-cutoff",
+        type=float,
+        default=1.0,
+        help="Group-completion fraction (0, 1] after which remaining straggler rollouts are cancelled.",
+    )
+    parser.add_argument(
+        "--straggler-grace-seconds",
+        type=float,
+        default=0.0,
+        help="Optional grace window in seconds after --straggler-cutoff is reached.",
+    )
 
     # Optimization & sampling defaults
     parser.add_argument("--steps", type=int, default=150, help="Total target steps across resumes.")
@@ -274,6 +409,9 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Maximum completion tokens per rollout (default 8192).",
     )
     parser.add_argument("--max-length", type=int, default=16384)
+    parser.add_argument("--compaction-window-tokens", type=int, default=32768)
+    parser.add_argument("--compact-at-tokens", type=int, default=None)
+    parser.add_argument("--max-segments", type=int, default=1)
     parser.add_argument("--max-image-pixels", type=int, default=256 * 28 * 28)
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--top-p", type=float, default=1.0)
@@ -289,6 +427,10 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--warmup-steps", type=int, default=3)
     parser.add_argument("--kl-coef", type=float, default=0.02)
     parser.add_argument("--clip-epsilon", type=float, default=0.2)
+    parser.add_argument("--loss-mode", choices=LOSS_MODES, default="dr_grpo")
+    parser.add_argument("--clip-eps-low", type=float, default=0.20)
+    parser.add_argument("--clip-eps-high", type=float, default=0.30)
+    parser.add_argument("--max-resample-rounds", type=int, default=0)
     parser.add_argument("--tis-cap", type=float, default=2.0)
     parser.add_argument("--max-grad-norm", type=float, default=1.0)
     parser.add_argument(
@@ -301,7 +443,7 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--token-norm",
         choices=TOKEN_NORM_MODES,
         default="auto",
-        help="fixed_budget (1/max_tokens), seq_mean (1/|y_i|), or auto (dr_grpo->fixed_budget).",
+        help="fixed_budget (1/max_tokens), seq_mean (1/|y_i|), global_active, or auto.",
     )
 
     # Systems ablation switches
@@ -476,6 +618,21 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=False,
         help="Explicitly permit non-loopback HTTP tool server URLs.",
     )
+    parser.add_argument(
+        "--max-consecutive-identical-tool-calls",
+        type=int,
+        default=2,
+        help=(
+            "Cap consecutive identical (tool_name, canonical_args) tool invocations per rollout "
+            "(default 2; 0 disables)."
+        ),
+    )
+    parser.add_argument(
+        "--max-images-per-rollout",
+        type=int,
+        default=None,
+        help="Optional bounded cap on total images (initial + tool observations) per rollout.",
+    )
 
     # Optional W&B logging (gracefully disabled when --wandb-project is unset)
     parser.add_argument(
@@ -519,9 +676,13 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ("steps", 1, 100_000),
         ("batch_tasks", 1, 128),
         ("group_size", 2, 64),
-        ("max_tokens", 1, 32768),
-        ("max_length", 128, 131072),
-        ("lora_rank", 1, 128),
+        ("max_tokens", 1, 262144),
+        ("max_length", 128, 262144),
+        ("compaction_window_tokens", 128, 262144),
+        ("max_segments", 1, 32),
+        ("max_resample_rounds", 0, 16),
+        ("rollout_concurrency", 1, 512),
+        ("lora_rank", 1, 512),
         ("save_every", 1, 100_000),
         ("max_turns", 1, 64),
         ("seed", 0, 2**63 - 1),
@@ -530,6 +691,11 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         if not low <= val <= high:
             parser.error(f"--{name.replace('_', '-')} must be in {low}..{high}")
 
+    if (
+        args.compact_at_tokens is not None
+        and not 1 <= args.compact_at_tokens <= args.compaction_window_tokens
+    ):
+        parser.error("--compact-at-tokens must be in 1..--compaction-window-tokens")
     if args.stop_after is not None and not 1 <= args.stop_after <= args.steps:
         parser.error("--stop-after must be in 1..steps")
     if args.warmup_steps < 0:
@@ -539,8 +705,8 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
     if args.lora_alpha is None:
         args.lora_alpha = args.lora_rank * 2
-    if not 1 <= args.lora_alpha <= 512:
-        parser.error("--lora-alpha must be in 1..512")
+    if not 1 <= args.lora_alpha <= 2048:
+        parser.error("--lora-alpha must be in 1..2048")
 
     if args.min_lr is None:
         args.min_lr = min(2e-6, args.lr) if math.isfinite(args.lr) and args.lr > 0 else 0.0
@@ -552,6 +718,10 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ("temperature", 0.0, 2.0, False),
         ("top_p", 0.0, 1.0, False),
         ("clip_epsilon", 0.0, 0.99, False),
+        ("clip_eps_low", 0.0, 0.99, True),
+        ("clip_eps_high", 0.0, 10.0, True),
+        ("straggler_cutoff", 0.0, 1.0, False),
+        ("straggler_grace_seconds", 0.0, 3600.0, True),
         ("max_grad_norm", 0.0, 100.0, False),
         ("reward_timeout", 0.0, 7200.0, False),
         ("tool_timeout", 0.0, 3600.0, False),
@@ -569,6 +739,16 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("--top-k must be >= -1")
     if args.max_tokens > args.max_length:
         parser.error("--max-tokens must be <= --max-length")
+    if args.max_consecutive_identical_tool_calls < 0:
+        parser.error("--max-consecutive-identical-tool-calls must be >= 0")
+    if args.max_images_per_rollout is not None and args.max_images_per_rollout < 1:
+        parser.error("--max-images-per-rollout must be >= 1")
+
+    try:
+        args.resolved_vllm_urls = normalize_vllm_urls(args.vllm_url, args.vllm_urls)
+    except ValueError as exc:
+        parser.error(str(exc))
+    args.vllm_url = args.resolved_vllm_urls[0]
 
     if args.max_turns > 1:
         eff_tool_url = args.tool_server_url or (
@@ -808,6 +988,7 @@ def dr_grpo_sequence_loss_reference(
     max_tokens: int = 8192,
     batch_denom: int = 16,
     assistant_mask: Sequence[int | float | bool] | None = None,
+    global_active_tokens: float | None = None,
 ) -> dict[str, float]:
     """Pure-Python float64 reference for one candidate's Dr. GRPO + TIS + T=1.0 K3-KL loss.
 
@@ -825,11 +1006,12 @@ def dr_grpo_sequence_loss_reference(
       - Token denominator:
           * ``fixed_budget`` (Dr. GRPO): ``token_denom = max_tokens``
           * ``seq_mean`` (standard GRPO): ``token_denom = active_assistant_tokens``
+          * ``global_active`` (multi-turn global normalization): ``token_denom = global_active_tokens``
       - Batch denominator is ALWAYS fixed ``batch_denom = B * G`` (never ``n_active``).
     """
     if tis_mode not in TIS_MODES:
         raise ValueError(f"Unsupported tis_mode: {tis_mode!r}")
-    if token_norm not in ("fixed_budget", "seq_mean"):
+    if token_norm not in ("fixed_budget", "seq_mean", "global_active"):
         raise ValueError(f"Unsupported token_norm: {token_norm!r}")
     if batch_denom < 1 or max_tokens < 1:
         raise ValueError("batch_denom and max_tokens must be >= 1")
@@ -858,7 +1040,16 @@ def dr_grpo_sequence_loss_reference(
     mask_vals, n_active = _normalize_assistant_mask_list(assistant_mask, n_tok)
 
     adv = float(advantage)
-    token_denom = float(max_tokens) if token_norm == "fixed_budget" else float(n_active)
+    if token_norm == "global_active":
+        token_denom = (
+            float(global_active_tokens)
+            if (global_active_tokens is not None and float(global_active_tokens) > 0.0)
+            else float(n_active)
+        )
+    elif token_norm == "fixed_budget":
+        token_denom = float(max_tokens)
+    else:
+        token_denom = float(n_active)
 
     pg_sum = 0.0
     kl_sum = 0.0
@@ -939,6 +1130,7 @@ def dr_grpo_sequence_loss(
     max_tokens: int = 8192,
     batch_denom: int = 16,
     assistant_mask: Any | None = None,
+    global_active_tokens: float | None = None,
 ) -> tuple[Any, dict[str, float]]:
     """Differentiable PyTorch single-sequence Dr. GRPO + TIS + T=1.0 K3-KL objective.
 
@@ -951,7 +1143,7 @@ def dr_grpo_sequence_loss(
 
     if tis_mode not in TIS_MODES:
         raise ValueError(f"Unsupported tis_mode: {tis_mode!r}")
-    if token_norm not in ("fixed_budget", "seq_mean"):
+    if token_norm not in ("fixed_budget", "seq_mean", "global_active"):
         raise ValueError(f"Unsupported token_norm: {token_norm!r}")
     if batch_denom < 1 or max_tokens < 1:
         raise ValueError("batch_denom and max_tokens must be >= 1")
@@ -1015,7 +1207,16 @@ def dr_grpo_sequence_loss(
             raise ValueError("assistant_mask requires at least one active assistant token")
 
     zeros = torch.zeros_like(cur_temp)
-    token_denom = float(max_tokens) if token_norm == "fixed_budget" else n_active
+    if token_norm == "global_active":
+        token_denom = (
+            float(global_active_tokens)
+            if (global_active_tokens is not None and float(global_active_tokens) > 0.0)
+            else n_active
+        )
+    elif token_norm == "fixed_budget":
+        token_denom = float(max_tokens)
+    else:
+        token_denom = n_active
     log_ratio = torch.where(active, cur_temp - old_temp, zeros)
     ratio = log_ratio.exp()
     if not bool(torch.isfinite(ratio).all()):
@@ -2220,7 +2421,7 @@ def build_vllm_rollout_request(
 
 
 class ToolHTTPClient:
-    """Loopback-guarded pure-stdlib HTTP JSON client for ``POST /execute_tool``."""
+    """Loopback-guarded pure-stdlib HTTP JSON client for ``POST /execute_tool`` and sessions."""
 
     def __init__(
         self,
@@ -2246,6 +2447,12 @@ class ToolHTTPClient:
         self.auth_token = auth_token
         self._transport = transport
 
+    def _headers(self) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if self.auth_token:
+            headers["Authorization"] = f"Bearer {self.auth_token}"
+        return headers
+
     def _post_raw(self, url: str, headers: dict[str, str], body: bytes) -> tuple[int, bytes]:
         if self._transport is not None:
             return self._transport("POST", url, headers, body, self.timeout)
@@ -2261,6 +2468,57 @@ class ToolHTTPClient:
                 "tool", f"Tool server transport error for POST {url}: {exc}"
             ) from exc
 
+    def open_session(
+        self,
+        *,
+        task_id: str,
+        session_id: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> str | None:
+        """Open a per-rollout tool session via ``POST /open_session`` (returns None if 404)."""
+        req_payload: dict[str, Any] = {"task_id": str(task_id)}
+        if session_id is not None:
+            req_payload["session_id"] = str(session_id)
+        if metadata is not None:
+            req_payload["metadata"] = dict(metadata)
+        body = json.dumps(req_payload, sort_keys=True, allow_nan=False).encode("utf-8")
+        url = f"{self.base_url}/open_session"
+        status, raw = self._post_raw(url, self._headers(), body)
+        if status == 404:
+            return None
+        if status < 200 or status >= 300:
+            snippet = raw.decode("utf-8", errors="replace")[:500]
+            raise RewardMeasurementFault(
+                "tool",
+                f"Tool server POST {url} failed with HTTP {status}: {snippet}",
+                http_status=status,
+            )
+        parsed = parse_strict_json(raw)
+        if not isinstance(parsed, Mapping) or not parsed.get("session_id"):
+            raise RewardMeasurementFault("tool", "open_session response missing session_id")
+        return str(parsed["session_id"])
+
+    def close_session(self, session_id: str) -> dict[str, Any] | None:
+        """Close a per-rollout tool session via ``POST /close_session`` (returns None if 404)."""
+        if not isinstance(session_id, str) or not session_id.strip():
+            return None
+        body = json.dumps(
+            {"session_id": session_id.strip()}, sort_keys=True, allow_nan=False
+        ).encode("utf-8")
+        url = f"{self.base_url}/close_session"
+        status, raw = self._post_raw(url, self._headers(), body)
+        if status == 404:
+            return None
+        if status < 200 or status >= 300:
+            snippet = raw.decode("utf-8", errors="replace")[:500]
+            raise RewardMeasurementFault(
+                "tool",
+                f"Tool server POST {url} failed with HTTP {status}: {snippet}",
+                http_status=status,
+            )
+        parsed = parse_strict_json(raw)
+        return dict(parsed) if isinstance(parsed, Mapping) else {"ok": True}
+
     def execute_tool(
         self,
         *,
@@ -2268,6 +2526,7 @@ class ToolHTTPClient:
         args: Mapping[str, Any],
         task_id: str,
         turn: int,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         payload = normalize_tool_request(
             {
@@ -2277,12 +2536,11 @@ class ToolHTTPClient:
                 "turn": int(turn),
             }
         )
+        if session_id is not None:
+            payload["session_id"] = str(session_id)
         body = json.dumps(payload, sort_keys=True, allow_nan=False).encode("utf-8")
-        headers = {"Content-Type": "application/json"}
-        if self.auth_token:
-            headers["Authorization"] = f"Bearer {self.auth_token}"
         url = f"{self.base_url}/execute_tool"
-        status, raw = self._post_raw(url, headers, body)
+        status, raw = self._post_raw(url, self._headers(), body)
         if status < 200 or status >= 300:
             snippet = raw.decode("utf-8", errors="replace")[:500]
             raise RewardMeasurementFault(
@@ -2357,6 +2615,54 @@ def merge_multiturn_routed_experts(
     return merged_list
 
 
+def _canonical_tool_call_signature(
+    tool_name: str,
+    args: Mapping[str, Any] | None,
+    *,
+    valid_json: bool = True,
+    raw_args: str = "",
+) -> tuple[str, str, bool]:
+    name = str(tool_name).strip()
+    if valid_json:
+        try:
+            canon = json.dumps(
+                dict(args or {}),
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+        except (TypeError, ValueError):
+            canon = str(args)
+    else:
+        canon = str(raw_args).strip()
+    return (name, canon, bool(valid_json))
+
+
+def _bounded_tool_fault_response(
+    exc: BaseException, *, max_error_chars: int = 1000
+) -> dict[str, Any]:
+    err_msg = str(exc)
+    if len(err_msg) > max_error_chars:
+        err_msg = err_msg[:max_error_chars] + "..."
+    return {
+        "ok": False,
+        "output": json.dumps({"ok": False, "error": err_msg}, ensure_ascii=False),
+        "done": False,
+    }
+
+
+def _callable_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg:
+            return True
+    return False
+
+
 def _invoke_tool_callback(
     tool_executor: Any,
     *,
@@ -2364,14 +2670,1375 @@ def _invoke_tool_callback(
     args: Mapping[str, Any],
     task_id: str,
     turn: int,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
-    if hasattr(tool_executor, "execute_tool") and callable(tool_executor.execute_tool):
-        raw = tool_executor.execute_tool(tool_name=tool_name, args=args, task_id=task_id, turn=turn)
-    elif callable(tool_executor):
-        raw = tool_executor(tool_name=tool_name, args=args, task_id=task_id, turn=turn)
-    else:
+    if not (
+        (hasattr(tool_executor, "execute_tool") and callable(tool_executor.execute_tool))
+        or callable(tool_executor)
+    ):
         raise TypeError("tool_executor must be callable or expose execute_tool(...)")
-    return normalize_tool_response(raw)
+    try:
+        if hasattr(tool_executor, "execute_tool") and callable(tool_executor.execute_tool):
+            fn = tool_executor.execute_tool
+        else:
+            fn = tool_executor
+        kwargs: dict[str, Any] = {
+            "tool_name": tool_name,
+            "args": args,
+            "task_id": task_id,
+            "turn": turn,
+        }
+        if session_id is not None and _callable_accepts_kwarg(fn, "session_id"):
+            kwargs["session_id"] = session_id
+        raw = fn(**kwargs)
+        return normalize_tool_response(raw)
+    except (RewardMeasurementFault, TimeoutError) as exc:
+        return _bounded_tool_fault_response(exc)
+    except Exception as exc:
+        if "timed out" in str(exc).lower():
+            return _bounded_tool_fault_response(exc)
+        raise
+
+
+class VLLMEndpointPool:
+    """Thread-safe least-inflight + round-robin router across one or more vLLM endpoints."""
+
+    def __init__(self, endpoints: Sequence[Any]) -> None:
+        ep_list = list(endpoints)
+        if not ep_list:
+            raise ValueError("VLLMEndpointPool requires at least one endpoint")
+        self._endpoints = ep_list
+        self._inflight = [0] * len(ep_list)
+        self._rr = 0
+        self._lock = threading.Lock()
+
+    @property
+    def endpoints(self) -> list[Any]:
+        return list(self._endpoints)
+
+    @property
+    def total_inflight(self) -> int:
+        with self._lock:
+            return sum(self._inflight)
+
+    @property
+    def inflight_counts(self) -> list[int]:
+        with self._lock:
+            return list(self._inflight)
+
+    def acquire(self) -> tuple[int, Any]:
+        with self._lock:
+            n = len(self._endpoints)
+            best_idx = self._rr
+            best_load = self._inflight[best_idx]
+            for offset in range(1, n):
+                cand_idx = (self._rr + offset) % n
+                cand_load = self._inflight[cand_idx]
+                if cand_load < best_load:
+                    best_idx = cand_idx
+                    best_load = cand_load
+            self._inflight[best_idx] += 1
+            self._rr = (best_idx + 1) % n
+            return best_idx, self._endpoints[best_idx]
+
+    def release(self, idx: int) -> None:
+        with self._lock:
+            self._inflight[idx] = max(0, self._inflight[idx] - 1)
+
+    @contextlib.contextmanager
+    def lease(self):
+        idx, endpoint = self.acquire()
+        try:
+            yield idx, endpoint
+        finally:
+            self.release(idx)
+
+
+def assert_safe_lora_hot_reload(*, load_inplace: bool, inflight_rollouts: int) -> None:
+    """Forbid ``load_inplace=True`` while asynchronous rollouts are actively in-flight."""
+    if bool(load_inplace) and int(inflight_rollouts) > 0:
+        raise RuntimeError(
+            "Forbidden load_inplace=True LoRA hot-reload while "
+            f"{inflight_rollouts} async rollout(s) are actively in-flight"
+        )
+
+
+def _default_segment_prompt_builder(
+    adapter: ModelFamilyAdapter,
+    prompt_info: Mapping[str, Any],
+    summary_text: str,
+    segment_idx: int,
+    *,
+    reasoning_effort: str,
+    enable_thinking: bool | None,
+    tokenize_fn: Callable[[str], Sequence[int]],
+) -> tuple[str, list[int], list[dict[str, Any]] | None]:
+    task_text = str(prompt_info.get("prompt_text") or "")
+    combined_user = (
+        f"{task_text}\n\n"
+        f"[Context Compaction Summary (Segment {segment_idx})]\n"
+        f"{summary_text.strip() or 'Continue solving the task from the current verified state.'}"
+    )
+    img_paths = list(prompt_info.get("image_paths") or [])
+    if not img_paths and prompt_info.get("image_path"):
+        img_paths = [str(prompt_info["image_path"])]
+    vllm_prompt = adapter.build_vllm_prompt(
+        combined_user,
+        reasoning_effort=reasoning_effort,
+        enable_thinking=enable_thinking,
+        include_image=bool(img_paths),
+        image_count=len(img_paths),
+        prefill_direct_text=False,
+        system_prompt=prompt_info.get("system_prompt"),
+        tool_declarations=prompt_info.get("tool_declarations"),
+    )
+    prompt_ids = [int(t) for t in tokenize_fn(vllm_prompt)]
+    messages: list[dict[str, Any]] = []
+    if prompt_info.get("system_prompt") is not None:
+        messages.append({"role": "system", "content": str(prompt_info["system_prompt"])})
+    messages.append({"role": "user", "content": combined_user})
+    return vllm_prompt, prompt_ids, messages
+
+
+def _close_session_safe(tool_executor: Any, session_id: str | None) -> None:
+    if session_id is None or tool_executor is None:
+        return
+    close_fn = getattr(tool_executor, "close_session", None)
+    if not callable(close_fn):
+        return
+    try:
+        close_fn(session_id)
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.warning("Failed to close tool session %s cleanly: %s", session_id, exc)
+
+
+def run_async_per_rollout_step(
+    *,
+    rollout_turn_fn: Callable[[dict[str, Any], int, Any], dict[str, Any]] | None = None,
+    generate_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    tool_executor: Any | None,
+    tokenize_fn: Callable[[str], Sequence[int]] | None,
+    global_step: int,
+    policy_version: int,
+    active_vllm_dir: str | Path | None,
+    step_prompts: Sequence[Mapping[str, Any]],
+    reasoning_effort: str,
+    group_size: int,
+    seed: int,
+    r3_mode: str,
+    step_ipc_dir: Path,
+    temperature: float,
+    top_p: float,
+    top_k: int,
+    max_tokens: int,
+    max_length: int,
+    max_turns: int = 1,
+    rollout_concurrency: int = 4,
+    straggler_cutoff: float = 1.0,
+    straggler_grace_seconds: float = 0.0,
+    compaction_window_tokens: int = 32768,
+    compact_at_tokens: int | None = None,
+    max_segments: int = 1,
+    family: ModelFamilyAdapter | str | None = None,
+    enable_thinking: bool | None = None,
+    processor: Any | None = None,
+    encode_tool_obs_fn: Callable[[str, Sequence[str | Path]], Sequence[int]] | None = None,
+    render_segment_prompt_fn: Callable[
+        [Mapping[str, Any], str, int], tuple[str, Sequence[int], list[dict[str, Any]] | None]
+    ]
+    | None = None,
+    load_routed_fn: Callable[[str], Any] | None = None,
+    save_routed_fn: Callable[[str, Any], None] | None = None,
+    endpoint_pool: VLLMEndpointPool | None = None,
+    vllm_urls: Sequence[str] | None = None,
+    max_consecutive_identical_tool_calls: int | None = 2,
+    max_images_per_rollout: int | None = None,
+) -> dict[str, Any]:
+    """Execute independent per-rollout async trajectory workers with compaction & straggler cutoff.
+
+    Each ``(task_idx, cand_idx)`` runs in its own worker:
+      1. Opens a tool session (if supported by ``tool_executor``) and always closes it in ``finally:``.
+      2. Routes generation turns least-inflight across ``endpoint_pool`` / ``vllm_urls``.
+      3. Supports ``max_segments > 1`` compaction state windows with per-segment dynamic
+         ``prompt_ids``, per-segment ``merge_multiturn_routed_experts``, and ``assistant_mask=0``
+         on summary-generation tokens.
+      4. Enforces group-level ``straggler_cutoff`` (e.g. ``0.80``): once ``ceil(cutoff * B)``
+         task groups finish (plus optional grace window), cancels remaining straggler rollouts
+         and closes their sessions cleanly.
+    """
+    if max_turns < 1 or max_segments < 1 or rollout_concurrency < 1:
+        raise ValueError("max_turns, max_segments, and rollout_concurrency must be >= 1")
+    if not (0.0 < straggler_cutoff <= 1.0):
+        raise ValueError("straggler_cutoff must be in (0.0, 1.0]")
+    if straggler_grace_seconds < 0.0:
+        raise ValueError("straggler_grace_seconds must be >= 0.0")
+    if rollout_turn_fn is None and generate_fn is None:
+        raise ValueError("Provide rollout_turn_fn or generate_fn")
+    if (max_turns > 1 or max_segments > 1) and tokenize_fn is None:
+        raise ValueError(
+            "run_async_per_rollout_step with multi-turn/compaction requires tokenize_fn"
+        )
+
+    adapter = (
+        resolve_model_family(family)
+        if family is not None
+        else resolve_model_family("inkling2_loop")
+    )
+    want_routed = r3_mode == "replay" and adapter.is_moe
+    if want_routed and (load_routed_fn is None or save_routed_fn is None):
+        import numpy as np
+
+        if load_routed_fn is None:
+            load_routed_fn = lambda p: np.load(p)  # noqa: E731
+        if save_routed_fn is None:
+            save_routed_fn = lambda p, arr: np.save(p, arr)  # noqa: E731
+
+    if endpoint_pool is None:
+        eps = list(vllm_urls) if vllm_urls else ["default"]
+        endpoint_pool = VLLMEndpointPool(eps)
+
+    if rollout_turn_fn is None:
+        assert generate_fn is not None
+
+        def _default_rollout_turn(
+            req_payload: dict[str, Any], _ep_idx: int, _ep: Any
+        ) -> dict[str, Any]:
+            resp = generate_fn(req_payload)
+            v_task = resp["tasks"][0]
+            return {
+                "prompt_token_ids": v_task.get("prompt_token_ids"),
+                "candidate": v_task["candidates"][0],
+                "elapsed_seconds": float(resp.get("elapsed_seconds", 0.0)),
+                "output_tokens": int(
+                    resp.get(
+                        "total_output_tokens", len(v_task["candidates"][0].get("token_ids", []))
+                    )
+                ),
+                "adapter_name": resp.get("adapter_name"),
+            }
+
+        rollout_turn_fn = _default_rollout_turn
+
+    eff_window = min(max_length, compaction_window_tokens) if max_segments > 1 else max_length
+    if max_segments > 1:
+        eff_compact_at = (
+            int(compact_at_tokens)
+            if compact_at_tokens is not None
+            else max(1, int(0.85 * eff_window))
+        )
+    else:
+        eff_compact_at = eff_window
+
+    eff_identical_cap = (
+        int(max_consecutive_identical_tool_calls)
+        if max_consecutive_identical_tool_calls and max_consecutive_identical_tool_calls > 0
+        else None
+    )
+    think_enabled = adapter.resolve_enable_thinking(
+        enable_thinking=enable_thinking,
+        reasoning_effort=reasoning_effort,
+    )
+
+    n_tasks = len(step_prompts)
+    total_rollouts = n_tasks * group_size
+    target_complete_groups = max(1, math.ceil(float(straggler_cutoff) * n_tasks))
+
+    state_lock = threading.Lock()
+    group_done_counts = [0] * n_tasks
+    completed_groups_set: set[int] = set()
+    cutoff_reached_event = threading.Event()
+    all_done_event = threading.Event()
+    cancel_event = threading.Event()
+    active_sessions: dict[tuple[int, int], str] = {}
+    closed_sessions: set[str] = set()
+    completed_workers = 0
+
+    def _close_session_once(sid: str | None) -> None:
+        if sid is None:
+            return
+        with state_lock:
+            if sid in closed_sessions:
+                return
+            closed_sessions.add(sid)
+        _close_session_safe(tool_executor, sid)
+
+    def _finalize_segment_routed(
+        seg_routed_segs: Sequence[tuple[int, int, str]],
+        seg_init_pids: Sequence[int],
+        seg_toks: Sequence[int],
+        *,
+        cand_id: str,
+        t_idx: int,
+        c_idx: int,
+        seg_idx: int,
+        last_cand: Mapping[str, Any],
+    ) -> tuple[str | None, Any]:
+        routed_path_out: str | None = last_cand.get("routed_experts_path")
+        routed_shape_out = last_cand.get("routed_experts_shape")
+        if want_routed and len(seg_routed_segs) > 1:
+            assert load_routed_fn is not None and save_routed_fn is not None
+            loaded_segs = [
+                (p_len, g_len, load_routed_fn(r_path)) for p_len, g_len, r_path in seg_routed_segs
+            ]
+            merged_arr = merge_multiturn_routed_experts(loaded_segs)
+            expected_merged_len = len(seg_init_pids) + len(seg_toks) - 1
+            actual_merged_len = (
+                int(merged_arr.shape[0]) if hasattr(merged_arr, "shape") else len(merged_arr)
+            )
+            if actual_merged_len != expected_merged_len:
+                raise RuntimeError(
+                    f"Merged routed_experts length mismatch for {cand_id} seg {seg_idx}: "
+                    f"expected {expected_merged_len}, got {actual_merged_len}"
+                )
+            step_ipc_dir.mkdir(parents=True, exist_ok=True)
+            merged_path = (
+                step_ipc_dir / f"s{global_step:04d}_t{t_idx}_c{c_idx}_seg{seg_idx}_merged.npy"
+            )
+            save_routed_fn(str(merged_path), merged_arr)
+            routed_path_out = str(merged_path)
+            routed_shape_out = (
+                [int(x) for x in merged_arr.shape]
+                if hasattr(merged_arr, "shape")
+                else [actual_merged_len]
+            )
+        return routed_path_out, routed_shape_out
+
+    def _build_turn_request(
+        *,
+        task_id_str: str,
+        vllm_prompt: str,
+        prompt_text: str,
+        prompt_ids: Sequence[int] | None,
+        img_paths: Sequence[str],
+        turn_max_tokens: int,
+        turn_seed: int,
+        turn_ipc_dir: Path,
+        messages: Sequence[Mapping[str, Any]] | None = None,
+        system_prompt: str | None = None,
+        tool_declarations: Any | None = None,
+        prefilled_open: bool = False,
+        prefilled_text: bool = False,
+        is_continuation: bool = False,
+    ) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "task_id": task_id_str,
+            "prompt": vllm_prompt,
+            "prompt_text": prompt_text,
+            "image_path": img_paths[0] if img_paths else None,
+            "expected_prompt_token_ids": list(prompt_ids) if prompt_ids is not None else None,
+            "max_tokens": int(turn_max_tokens),
+            "prefilled_open": prefilled_open,
+            "prefilled_text": prefilled_text,
+        }
+        if len(img_paths) > 1:
+            entry["image_paths"] = list(img_paths)
+        if system_prompt is not None:
+            entry["system_prompt"] = system_prompt
+        if tool_declarations:
+            entry["tool_declarations"] = tool_declarations
+        if is_continuation and img_paths and messages is not None:
+            entry["messages"] = [dict(m) for m in messages]
+        elif is_continuation and not img_paths and prompt_ids is not None:
+            entry["prompt_token_ids"] = list(prompt_ids)
+        return {
+            "step": int(global_step),
+            "policy_version": int(policy_version),
+            "model_family": adapter.name,
+            "vllm_adapter_dir": str(active_vllm_dir) if active_vllm_dir is not None else None,
+            "adapter_name": f"policy-v{int(policy_version):06d}",
+            "reasoning_effort": str(reasoning_effort),
+            "enable_thinking": enable_thinking,
+            "group_size": 1,
+            "seed": int(turn_seed),
+            "return_routed_experts": want_routed,
+            "return_prompt_token_ids": True,
+            "include_raw_text": True,
+            "routed_ipc_dir": str(turn_ipc_dir) if want_routed else None,
+            "sampling": {
+                "temperature": float(temperature),
+                "top_p": float(top_p),
+                "top_k": int(top_k),
+                "max_tokens": int(turn_max_tokens),
+                "stop_token_ids": list(adapter.stop_token_ids),
+            },
+            "tasks": [entry],
+        }
+
+    def _run_one_trajectory(t_idx: int, c_idx: int) -> dict[str, Any]:
+        nonlocal completed_workers
+        prompt_info = step_prompts[t_idx]
+        task_id = str(prompt_info["id"])
+        cand_id = f"s{global_step:04d}-v{policy_version:04d}-{task_id}-c{c_idx}"
+        prefilled_open_flag = bool(prompt_info.get("prefilled_open", False))
+        prefilled_text_flag = bool(prompt_info.get("prefilled_text", False))
+
+        init_img_paths: list[str] = []
+        raw_p_imgs = prompt_info.get("image_paths")
+        if isinstance(raw_p_imgs, Sequence) and not isinstance(raw_p_imgs, (str, bytes)):
+            init_img_paths = [str(p) for p in raw_p_imgs if p is not None and str(p)]
+        elif prompt_info.get("image_path"):
+            init_img_paths = [str(prompt_info["image_path"])]
+
+        init_vllm_prompt = (
+            str(prompt_info["vllm_prompt"])
+            if prompt_info.get("vllm_prompt") is not None
+            else adapter.build_vllm_prompt(
+                str(prompt_info["prompt_text"]),
+                reasoning_effort=reasoning_effort,
+                enable_thinking=enable_thinking,
+                include_image=bool(init_img_paths),
+                image_count=len(init_img_paths),
+                prefill_direct_text=False,
+                system_prompt=prompt_info.get("system_prompt"),
+                tool_declarations=prompt_info.get("tool_declarations"),
+            )
+        )
+        base_messages: list[dict[str, Any]] = []
+        if prompt_info.get("system_prompt") is not None:
+            base_messages.append({"role": "system", "content": str(prompt_info["system_prompt"])})
+        base_messages.append({"role": "user", "content": str(prompt_info["prompt_text"])})
+
+        session_id: str | None = None
+        if tool_executor is not None and callable(getattr(tool_executor, "open_session", None)):
+            raw_sid = tool_executor.open_session(
+                task_id=task_id,
+                metadata={"candidate_id": cand_id, "step": global_step, "cand_idx": c_idx},
+            )
+            if isinstance(raw_sid, Mapping):
+                raw_sid = raw_sid.get("session_id")
+            if raw_sid is not None and str(raw_sid):
+                session_id = str(raw_sid)
+                with state_lock:
+                    active_sessions[(t_idx, c_idx)] = session_id
+
+        traj_elapsed = 0.0
+        traj_out_tokens = 0
+        total_tool_calls = 0
+        last_tool_sig: tuple[str, str, bool] | None = None
+        consec_identical = 0
+        stop_reason: str | None = None
+        overall_truncated = False
+        completed_segments: list[dict[str, Any]] = []
+        all_tool_image_paths: list[str] = []
+        adapter_name_seen: str | None = None
+
+        seg_idx = 0
+        seg_init_pids: list[int] | None = (
+            [int(x) for x in prompt_info["prompt_ids"]]
+            if prompt_info.get("prompt_ids") is not None
+            else None
+        )
+        seg_vllm_prompt = init_vllm_prompt
+        seg_messages = [dict(m) for m in base_messages]
+        seg_img_paths = list(init_img_paths)
+        seg_tool_img_paths: list[str] = []
+        seg_rollout_toks: list[int] = []
+        seg_asst_mask: list[int] = []
+        seg_old_lps: list[float] = []
+        seg_routed_segs: list[tuple[int, int, str]] = []
+        seg_turns: list[dict[str, Any]] = []
+        seg_raw_chunks: list[str] = []
+        last_cand: dict[str, Any] = {}
+        turn_in_seg = 0
+
+        def _commit_current_segment() -> None:
+            if not seg_rollout_toks and not seg_turns:
+                return
+            assert seg_init_pids is not None
+            r_path, r_shape = _finalize_segment_routed(
+                seg_routed_segs,
+                seg_init_pids,
+                seg_rollout_toks,
+                cand_id=cand_id,
+                t_idx=t_idx,
+                c_idx=c_idx,
+                seg_idx=seg_idx,
+                last_cand=last_cand,
+            )
+            completed_segments.append(
+                {
+                    "segment_idx": seg_idx,
+                    "candidate_id": cand_id if seg_idx == 0 else f"{cand_id}::seg{seg_idx}",
+                    "trajectory_id": cand_id,
+                    "prompt_ids": list(seg_init_pids),
+                    "token_ids": list(seg_rollout_toks),
+                    "token_count": len(seg_rollout_toks),
+                    "assistant_mask": list(seg_asst_mask),
+                    "completion_mask": list(seg_asst_mask),
+                    "assistant_token_count": sum(seg_asst_mask),
+                    "old_logprobs": list(seg_old_lps),
+                    "turns": list(seg_turns),
+                    "full_raw_text": "".join(seg_raw_chunks),
+                    "tool_image_paths": list(seg_tool_img_paths),
+                    "routed_experts_path": r_path,
+                    "routed_experts_shape": r_shape,
+                }
+            )
+
+        def _compact_into_next_segment(extra_note: str = "") -> None:
+            nonlocal seg_idx, seg_init_pids, seg_vllm_prompt, seg_messages, seg_img_paths
+            nonlocal seg_tool_img_paths, seg_rollout_toks, seg_asst_mask, seg_old_lps
+            nonlocal seg_routed_segs, seg_turns, seg_raw_chunks, last_cand, turn_in_seg
+            nonlocal traj_elapsed, traj_out_tokens
+
+            assert seg_init_pids is not None and tokenize_fn is not None
+            cur_seg_len = len(seg_init_pids) + len(seg_rollout_toks)
+            rem_for_summary = eff_window - cur_seg_len
+            summary_text = ""
+
+            sum_prompt_str = "Summarize your verified progress, key intermediate results, and next step concisely."
+            if extra_note:
+                sum_prompt_str = f"{sum_prompt_str}\nLatest observation: {extra_note[:500]}"
+            sum_prompt_msg = adapter.format_tool_response(
+                "compaction",
+                sum_prompt_str,
+                is_error=False,
+                image_count=0,
+                enable_thinking=think_enabled,
+                include_image_pad=False,
+            )
+            sum_prompt_toks = [int(t) for t in tokenize_fn(sum_prompt_msg)]
+            if rem_for_summary > len(sum_prompt_toks) + 1 and not cancel_event.is_set():
+                seg_rollout_toks.extend(sum_prompt_toks)
+                seg_asst_mask.extend([0] * len(sum_prompt_toks))
+                seg_old_lps.extend([0.0] * len(sum_prompt_toks))
+                seg_vllm_prompt = seg_vllm_prompt + sum_prompt_msg
+                seg_raw_chunks.append(sum_prompt_msg)
+                seg_messages.append(
+                    {"role": "tool", "name": "compaction", "content": sum_prompt_str}
+                )
+
+                cur_p_len = len(seg_init_pids) + len(seg_rollout_toks)
+                sum_budget = min(max_tokens, max(1, eff_window - cur_p_len))
+                sum_req = _build_turn_request(
+                    task_id_str=f"{cand_id}::seg{seg_idx}::compact",
+                    vllm_prompt=seg_vllm_prompt,
+                    prompt_text=seg_vllm_prompt,
+                    prompt_ids=seg_init_pids + seg_rollout_toks,
+                    img_paths=seg_img_paths,
+                    turn_max_tokens=sum_budget,
+                    turn_seed=seed
+                    + global_step * 97
+                    + t_idx * 131
+                    + c_idx * 17
+                    + seg_idx * 1009
+                    + 777,
+                    turn_ipc_dir=step_ipc_dir
+                    / f"t{t_idx:03d}_c{c_idx:03d}_seg_{seg_idx:02d}_compact",
+                    messages=seg_messages,
+                    system_prompt=prompt_info.get("system_prompt"),
+                    tool_declarations=prompt_info.get("tool_declarations"),
+                    prefilled_open=prefilled_open_flag,
+                    prefilled_text=prefilled_text_flag,
+                    is_continuation=True,
+                )
+                with endpoint_pool.lease() as (ep_idx, ep):
+                    sum_res = rollout_turn_fn(sum_req, ep_idx, ep)
+                traj_elapsed += float(sum_res.get("elapsed_seconds", 0.0))
+                traj_out_tokens += int(sum_res.get("output_tokens", 0))
+                if sum_res.get("prompt_token_ids") is not None:
+                    verify_prompt_token_alignment(
+                        sum_res["prompt_token_ids"], seg_init_pids + seg_rollout_toks
+                    )
+                sum_cand = sum_res["candidate"]
+                s_toks = [int(t) for t in sum_cand["token_ids"]]
+                s_lps = [float(x) for x in sum_cand["old_logprobs"]]
+                s_raw = str(sum_cand.get("raw_text") or "")
+
+                # CRITICAL invariant: assistant_mask = 0 on summary-generation tokens!
+                seg_rollout_toks.extend(s_toks)
+                seg_asst_mask.extend([0] * len(s_toks))
+                seg_old_lps.extend(s_lps)
+                seg_vllm_prompt = seg_vllm_prompt + s_raw
+                seg_raw_chunks.append(s_raw)
+                if want_routed and sum_cand.get("routed_experts_path"):
+                    seg_routed_segs.append(
+                        (cur_p_len, len(s_toks), str(sum_cand["routed_experts_path"]))
+                    )
+                parsed_sum = adapter.parse_thinking_trace(
+                    s_raw,
+                    prefilled_open=prefilled_open_flag,
+                    prefilled_text=prefilled_text_flag,
+                    finish_reason=sum_cand.get("finish_reason"),
+                )
+                summary_text = parsed_sum.final_text or parsed_sum.thinking_text or s_raw
+                seg_turns.append(
+                    {
+                        "turn": len(seg_turns),
+                        "segment": seg_idx,
+                        "is_compaction_summary": True,
+                        "token_count": len(s_toks),
+                        "finish_reason": sum_cand.get("finish_reason"),
+                        "raw_text": s_raw,
+                        "tool_call": None,
+                        "tool_response": None,
+                    }
+                )
+                last_cand = dict(sum_cand)
+
+            if not summary_text:
+                recent_texts = [str(t.get("raw_text") or "")[-300:] for t in seg_turns[-2:]]
+                summary_text = "\n".join(x for x in recent_texts if x)
+                if extra_note:
+                    summary_text = f"{summary_text}\n{extra_note[:400]}".strip()
+
+            _commit_current_segment()
+            seg_idx += 1
+            if render_segment_prompt_fn is not None:
+                new_vp, new_pids, new_msgs = render_segment_prompt_fn(
+                    prompt_info, summary_text, seg_idx
+                )
+            else:
+                new_vp, new_pids, new_msgs = _default_segment_prompt_builder(
+                    adapter,
+                    prompt_info,
+                    summary_text,
+                    seg_idx,
+                    reasoning_effort=reasoning_effort,
+                    enable_thinking=enable_thinking,
+                    tokenize_fn=tokenize_fn,
+                )
+            seg_init_pids = [int(t) for t in new_pids]
+            seg_vllm_prompt = str(new_vp)
+            seg_messages = [dict(m) for m in (new_msgs or base_messages)]
+            seg_img_paths = list(init_img_paths)
+            seg_tool_img_paths = []
+            seg_rollout_toks = []
+            seg_asst_mask = []
+            seg_old_lps = []
+            seg_routed_segs = []
+            seg_turns = []
+            seg_raw_chunks = []
+            last_cand = {}
+            turn_in_seg = 0
+
+        try:
+            for global_turn in range(max_turns):
+                if cancel_event.is_set():
+                    stop_reason = "straggler_cutoff"
+                    overall_truncated = True
+                    break
+
+                if max_segments > 1 and seg_init_pids is not None and turn_in_seg > 0:
+                    cur_seg_len = len(seg_init_pids) + len(seg_rollout_toks)
+                    if cur_seg_len >= eff_compact_at:
+                        if seg_idx + 1 < max_segments:
+                            _compact_into_next_segment()
+                        else:
+                            stop_reason = "max_segments"
+                            overall_truncated = True
+                            break
+
+                if seg_init_pids is not None:
+                    cur_seg_len = len(seg_init_pids) + len(seg_rollout_toks)
+                    rem_budget = eff_window - cur_seg_len
+                    if rem_budget < 1:
+                        if max_segments > 1 and seg_idx + 1 < max_segments:
+                            _compact_into_next_segment()
+                            cur_seg_len = len(seg_init_pids) + len(seg_rollout_toks)
+                            rem_budget = eff_window - cur_seg_len
+                        if rem_budget < 1:
+                            stop_reason = "max_length"
+                            overall_truncated = True
+                            break
+                    turn_max_tokens = min(max_tokens, rem_budget)
+                else:
+                    turn_max_tokens = max_tokens
+
+                is_cont = turn_in_seg > 0 or seg_idx > 0
+                cur_pids = (seg_init_pids + seg_rollout_toks) if seg_init_pids is not None else None
+                turn_ipc_dir = (
+                    step_ipc_dir
+                    / f"t{t_idx:03d}_c{c_idx:03d}_seg_{seg_idx:02d}_turn_{turn_in_seg:02d}"
+                )
+                turn_req = _build_turn_request(
+                    task_id_str=f"{cand_id}::s{seg_idx}t{turn_in_seg}",
+                    vllm_prompt=seg_vllm_prompt,
+                    prompt_text=str(prompt_info["prompt_text"]) if not is_cont else seg_vllm_prompt,
+                    prompt_ids=cur_pids,
+                    img_paths=seg_img_paths,
+                    turn_max_tokens=turn_max_tokens,
+                    turn_seed=seed
+                    + global_step * 97
+                    + t_idx * 131
+                    + c_idx * 17
+                    + global_turn * 1009,
+                    turn_ipc_dir=turn_ipc_dir,
+                    messages=seg_messages,
+                    system_prompt=prompt_info.get("system_prompt"),
+                    tool_declarations=prompt_info.get("tool_declarations"),
+                    prefilled_open=prefilled_open_flag,
+                    prefilled_text=prefilled_text_flag,
+                    is_continuation=is_cont,
+                )
+                with endpoint_pool.lease() as (ep_idx, ep):
+                    turn_res = rollout_turn_fn(turn_req, ep_idx, ep)
+
+                traj_elapsed += float(turn_res.get("elapsed_seconds", 0.0))
+                traj_out_tokens += int(turn_res.get("output_tokens", 0))
+                if turn_res.get("adapter_name") is not None:
+                    adapter_name_seen = str(turn_res["adapter_name"])
+
+                ret_pids = turn_res.get("prompt_token_ids")
+                if seg_init_pids is None:
+                    if not ret_pids:
+                        raise RuntimeError(f"Task {task_id} missing prompt_token_ids on turn 0")
+                    seg_init_pids = [int(t) for t in ret_pids]
+                elif ret_pids is not None:
+                    expected_pids = seg_init_pids + seg_rollout_toks
+                    verify_prompt_token_alignment(ret_pids, expected_pids)
+
+                prompt_len_t = len(seg_init_pids) + len(seg_rollout_toks)
+                cand_t = turn_res["candidate"]
+                toks_t = [int(tok) for tok in cand_t["token_ids"]]
+                lps_t = [float(lp) for lp in cand_t["old_logprobs"]]
+                raw_t = str(cand_t.get("raw_text") or "")
+
+                seg_rollout_toks.extend(toks_t)
+                seg_asst_mask.extend([1] * len(toks_t))
+                seg_old_lps.extend(lps_t)
+                seg_vllm_prompt = seg_vllm_prompt + raw_t
+                seg_raw_chunks.append(raw_t)
+                last_cand = dict(cand_t)
+                if want_routed and cand_t.get("routed_experts_path"):
+                    seg_routed_segs.append(
+                        (prompt_len_t, len(toks_t), str(cand_t["routed_experts_path"]))
+                    )
+                seg_turns.append(
+                    {
+                        "turn": global_turn,
+                        "segment": seg_idx,
+                        "token_count": len(toks_t),
+                        "finish_reason": cand_t.get("finish_reason"),
+                        "raw_text": raw_t,
+                        "tool_call": None,
+                        "tool_response": None,
+                    }
+                )
+                turn_in_seg += 1
+
+                if cancel_event.is_set():
+                    stop_reason = "straggler_cutoff"
+                    overall_truncated = True
+                    break
+
+                finish_reason = cand_t.get("finish_reason")
+                if finish_reason == "length" or cand_t.get("truncated_in_thinking"):
+                    cur_seg_len = len(seg_init_pids) + len(seg_rollout_toks)
+                    if (
+                        max_segments > 1
+                        and seg_idx + 1 < max_segments
+                        and cur_seg_len >= eff_compact_at
+                        and global_turn + 1 < max_turns
+                    ):
+                        _compact_into_next_segment()
+                        continue
+                    stop_reason = "length"
+                    overall_truncated = True
+                    break
+
+                if max_turns == 1 and tool_executor is None:
+                    stop_reason = "final_answer"
+                    overall_truncated = False
+                    break
+
+                calls = adapter.parse_tool_calls(
+                    raw_t,
+                    prefilled_open_think=prefilled_open_flag,
+                )
+                if not calls:
+                    stop_reason = "final_answer"
+                    overall_truncated = False
+                    break
+                if any(not c.complete for c in calls):
+                    stop_reason = "truncated_tool_call"
+                    overall_truncated = True
+                    break
+
+                call = calls[0]
+                seg_turns[-1]["tool_call"] = {
+                    "name": call.name,
+                    "args": call.args if call.valid_json else {},
+                    "raw_args": call.raw_args,
+                    "valid_json": call.valid_json,
+                }
+                if global_turn + 1 >= max_turns:
+                    stop_reason = "max_turns"
+                    overall_truncated = False
+                    break
+                if tool_executor is None:
+                    stop_reason = "final_answer"
+                    overall_truncated = False
+                    break
+
+                if eff_identical_cap is not None:
+                    call_sig: Any = (
+                        _canonical_tool_call_signature(
+                            call.name,
+                            call.args if call.valid_json else None,
+                            valid_json=call.valid_json,
+                            raw_args=call.raw_args,
+                        )
+                        if len(calls) == 1
+                        else tuple(
+                            _canonical_tool_call_signature(
+                                c.name,
+                                c.args if c.valid_json else None,
+                                valid_json=c.valid_json,
+                                raw_args=c.raw_args,
+                            )
+                            for c in calls
+                        )
+                    )
+                    if last_tool_sig == call_sig:
+                        consec_identical += 1
+                    else:
+                        last_tool_sig = call_sig
+                        consec_identical = 1
+                    if consec_identical > eff_identical_cap:
+                        stop_reason = "tool_loop_cap"
+                        overall_truncated = False
+                        break
+
+                all_obs_images: list[Path] = []
+                vllm_tool_parts: list[str] = []
+                hf_tool_parts: list[str] = []
+                tool_turn_msgs: list[dict[str, Any]] = []
+                asst_tc_specs: list[dict[str, Any]] = []
+                any_done = False
+                last_tool_resp: dict[str, Any] = {}
+
+                for c_idx_in_turn, cur_call in enumerate(calls):
+                    tc_id = f"call_{cand_id}_t{global_turn}_{c_idx_in_turn}"
+                    asst_tc_specs.append(
+                        {
+                            "id": tc_id,
+                            "type": "function",
+                            "function": {
+                                "name": cur_call.name,
+                                "arguments": json.dumps(
+                                    cur_call.args if cur_call.valid_json else {},
+                                    ensure_ascii=False,
+                                ),
+                            },
+                        }
+                    )
+                    if not cur_call.valid_json:
+                        tool_resp = {
+                            "ok": False,
+                            "output": f"Invalid tool JSON arguments: {cur_call.parse_error}",
+                            "done": False,
+                        }
+                    else:
+                        tool_resp = _invoke_tool_callback(
+                            tool_executor,
+                            tool_name=cur_call.name,
+                            args=cur_call.args,
+                            task_id=task_id,
+                            turn=global_turn,
+                            session_id=session_id,
+                        )
+
+                    obs_images = materialize_tool_response_images(
+                        tool_resp,
+                        scratch_dir=step_ipc_dir / "tool_images",
+                        prefix=f"{cand_id}_t{global_turn}_{c_idx_in_turn}",
+                    )
+                    if max_images_per_rollout is not None and obs_images:
+                        rem_imgs = max(
+                            0,
+                            int(max_images_per_rollout) - len(seg_img_paths) - len(all_obs_images),
+                        )
+                        obs_images = obs_images[:rem_imgs]
+                    all_obs_images.extend(obs_images)
+                    total_tool_calls += 1
+                    last_tool_resp = dict(tool_resp)
+                    if tool_resp["done"]:
+                        any_done = True
+
+                    tool_output_text = str(tool_resp["output"])
+                    is_last_call = c_idx_in_turn == len(calls) - 1
+                    v_part = adapter.format_tool_response(
+                        cur_call.name,
+                        tool_output_text,
+                        is_error=False,
+                        image_count=len(obs_images),
+                        enable_thinking=think_enabled,
+                        include_image_pad=False,
+                    )
+                    h_part = adapter.format_tool_response(
+                        cur_call.name,
+                        tool_output_text,
+                        is_error=False,
+                        image_count=len(obs_images),
+                        enable_thinking=think_enabled,
+                        include_image_pad=True,
+                    )
+                    if not is_last_call:
+                        if adapter.name == "qwen4_moe":
+                            asst_hdr = "<|im_start|>assistant\n"
+                            if asst_hdr in v_part:
+                                v_part = v_part.split(asst_hdr, 1)[0]
+                            if asst_hdr in h_part:
+                                h_part = h_part.split(asst_hdr, 1)[0]
+                        elif adapter.name.startswith("glm5"):
+                            asst_hdr = "<|assistant|>\n"
+                            if asst_hdr in v_part:
+                                v_part = v_part.split(asst_hdr, 1)[0]
+                            if asst_hdr in h_part:
+                                h_part = h_part.split(asst_hdr, 1)[0]
+                    vllm_tool_parts.append(v_part)
+                    hf_tool_parts.append(h_part)
+
+                    t_msg_dict: dict[str, Any] = {
+                        "role": "tool",
+                        "name": cur_call.name,
+                        "content": tool_output_text,
+                    }
+                    if adapter.name in ("qwen4_moe", "glm5_next") or adapter.is_inkling:
+                        t_msg_dict["tool_call_id"] = tc_id
+                    tool_turn_msgs.append(t_msg_dict)
+
+                tool_output_text = str(last_tool_resp["output"])
+                seg_turns[-1]["tool_response"] = {
+                    **last_tool_resp,
+                    **(
+                        {"materialized_images": [str(p) for p in all_obs_images]}
+                        if all_obs_images
+                        else {}
+                    ),
+                }
+                vllm_tool_msg = "".join(vllm_tool_parts)
+                hf_tool_msg = "".join(hf_tool_parts)
+                if (
+                    adapter.name in ("qwen4_moe", "qwen3_5", "qwen3_5_moe")
+                    and raw_t.rstrip(" ").endswith("<|im_end|>")
+                    and not raw_t.endswith("\n")
+                ):
+                    if vllm_tool_msg.startswith("<|im_start|>"):
+                        vllm_tool_msg = "\n" + vllm_tool_msg
+                    if hf_tool_msg.startswith("<|im_start|>"):
+                        hf_tool_msg = "\n" + hf_tool_msg
+
+                if any_done:
+                    seg_raw_chunks.append(vllm_tool_msg)
+                    stop_reason = "tool_done"
+                    overall_truncated = False
+                    if not last_cand.get("final_text"):
+                        last_cand["final_text"] = tool_output_text
+                        last_cand["completion"] = tool_output_text
+                    break
+
+                assert tokenize_fn is not None
+                if all_obs_images:
+                    if encode_tool_obs_fn is not None:
+                        tool_token_ids = [
+                            int(tok) for tok in encode_tool_obs_fn(hf_tool_msg, all_obs_images)
+                        ]
+                    else:
+                        tool_token_ids = encode_visual_tool_observation(
+                            hf_tool_msg,
+                            all_obs_images,
+                            processor=processor,
+                            tokenize_fn=tokenize_fn,
+                        )
+                else:
+                    tool_token_ids = [int(tok) for tok in tokenize_fn(hf_tool_msg)]
+                if not tool_token_ids:
+                    raise RuntimeError(
+                        f"Tokenizer produced zero tokens for tool output of {call.name!r}"
+                    )
+
+                next_seg_len = len(seg_init_pids) + len(seg_rollout_toks) + len(tool_token_ids)
+                if next_seg_len >= eff_window:
+                    if max_segments > 1 and seg_idx + 1 < max_segments:
+                        _compact_into_next_segment(extra_note=tool_output_text)
+                        continue
+                    stop_reason = "max_length"
+                    overall_truncated = True
+                    break
+
+                if all_obs_images:
+                    obs_strs = [str(p) for p in all_obs_images]
+                    seg_img_paths.extend(obs_strs)
+                    seg_tool_img_paths.extend(obs_strs)
+                    all_tool_image_paths.extend(obs_strs)
+                if adapter.name in ("qwen4_moe", "glm5_next") or adapter.is_inkling:
+                    if adapter.is_inkling:
+                        parsed_prev = adapter.parse_thinking_trace(
+                            raw_t,
+                            prefilled_text=prefilled_text_flag,
+                        )
+                        vis_prefix = parsed_prev.final_text.strip()
+                    else:
+                        parsed_prev = adapter.parse_thinking_trace(
+                            raw_t,
+                            prefilled_open=prefilled_open_flag,
+                        )
+                        vis_prefix = parsed_prev.final_text.split("<tool_call>")[0].strip()
+                    asst_turn_msg: dict[str, Any] = {
+                        "role": "assistant",
+                        "content": vis_prefix,
+                        "tool_calls": asst_tc_specs,
+                    }
+                    if parsed_prev.thinking_text:
+                        asst_turn_msg["reasoning_content"] = parsed_prev.thinking_text
+                    seg_messages.append(asst_turn_msg)
+                else:
+                    seg_messages.append({"role": "assistant", "content": raw_t})
+                seg_messages.extend(tool_turn_msgs)
+                seg_rollout_toks.extend(tool_token_ids)
+                seg_asst_mask.extend([0] * len(tool_token_ids))
+                seg_old_lps.extend([0.0] * len(tool_token_ids))
+                seg_vllm_prompt = seg_vllm_prompt + vllm_tool_msg
+                seg_raw_chunks.append(vllm_tool_msg)
+
+            _commit_current_segment()
+            if not completed_segments:
+                # Cancelled before completing turn 0
+                cand_out: dict[str, Any] = {
+                    "candidate_id": cand_id,
+                    "policy_version": int(policy_version),
+                    "truncated": True,
+                    "finish_reason": "length",
+                    "stop_reason": stop_reason or "straggler_cutoff",
+                    "token_ids": [],
+                    "token_count": 0,
+                    "assistant_token_count": 0,
+                    "assistant_mask": [],
+                    "completion_mask": [],
+                    "old_logprobs": [],
+                    "final_text": "",
+                    "completion": "",
+                    "code": "",
+                    "num_turns": 0,
+                    "tool_calls_executed": int(total_tool_calls),
+                    "turns": [],
+                    "full_raw_text": "",
+                    "tool_image_paths": [],
+                    "segments": [],
+                }
+            else:
+                first_seg = completed_segments[0]
+                truncated_final = bool(overall_truncated) or bool(last_cand.get("truncated", False))
+                cand_out = {
+                    **last_cand,
+                    "candidate_id": cand_id,
+                    "policy_version": int(policy_version),
+                    "truncated": truncated_final,
+                    "prompt_ids": list(first_seg["prompt_ids"]),
+                    "token_ids": list(first_seg["token_ids"]),
+                    "token_count": sum(s["token_count"] for s in completed_segments),
+                    "assistant_token_count": sum(
+                        s["assistant_token_count"] for s in completed_segments
+                    ),
+                    "assistant_mask": list(first_seg["assistant_mask"]),
+                    "completion_mask": list(first_seg["assistant_mask"]),
+                    "old_logprobs": list(first_seg["old_logprobs"]),
+                    "num_turns": sum(len(s["turns"]) for s in completed_segments),
+                    "num_segments": len(completed_segments),
+                    "tool_calls_executed": int(total_tool_calls),
+                    "turns": [t for s in completed_segments for t in s["turns"]],
+                    "stop_reason": stop_reason,
+                    "full_raw_text": "\n".join(s["full_raw_text"] for s in completed_segments),
+                    "tool_image_paths": list(all_tool_image_paths),
+                    "routed_experts_path": first_seg["routed_experts_path"],
+                    "routed_experts_shape": first_seg["routed_experts_shape"],
+                    "segments": completed_segments,
+                }
+                if truncated_final:
+                    cand_out["final_text"] = ""
+                    cand_out["completion"] = ""
+                    cand_out["code"] = ""
+            return {
+                "t_idx": t_idx,
+                "c_idx": c_idx,
+                "prompt_token_ids": list(completed_segments[0]["prompt_ids"])
+                if completed_segments
+                else list(prompt_info.get("prompt_ids") or []),
+                "candidate": cand_out,
+                "elapsed_seconds": traj_elapsed,
+                "output_tokens": traj_out_tokens,
+                "adapter_name": adapter_name_seen,
+            }
+        finally:
+            with state_lock:
+                active_sessions.pop((t_idx, c_idx), None)
+            _close_session_once(session_id)
+            with state_lock:
+                completed_workers += 1
+                group_done_counts[t_idx] += 1
+                if group_done_counts[t_idx] >= group_size:
+                    completed_groups_set.add(t_idx)
+                    if len(completed_groups_set) >= target_complete_groups:
+                        cutoff_reached_event.set()
+                if completed_workers >= total_rollouts:
+                    all_done_event.set()
+
+    workers = min(max(1, int(rollout_concurrency)), max(1, total_rollouts))
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+    futures_map: dict[tuple[int, int], concurrent.futures.Future[dict[str, Any]]] = {}
+    straggler_cutoff_triggered = False
+    try:
+        for t_idx in range(n_tasks):
+            for c_idx in range(group_size):
+                fut = pool.submit(_run_one_trajectory, t_idx, c_idx)
+                futures_map[(t_idx, c_idx)] = fut
+
+        if straggler_cutoff >= 1.0:
+            concurrent.futures.wait(futures_map.values())
+        else:
+            while not all_done_event.is_set() and not cutoff_reached_event.is_set():
+                # Check if any completed future raised an error early
+                for fut in list(futures_map.values()):
+                    if fut.done() and not fut.cancelled():
+                        exc = fut.exception()
+                        if exc is not None:
+                            cancel_event.set()
+                            raise exc
+                cutoff_reached_event.wait(timeout=0.02)
+
+            if cutoff_reached_event.is_set() and not all_done_event.is_set():
+                straggler_cutoff_triggered = True
+                if straggler_grace_seconds > 0.0:
+                    all_done_event.wait(timeout=float(straggler_grace_seconds))
+                if not all_done_event.is_set():
+                    cancel_event.set()
+                    # Brief cooperative window for in-flight threads to observe cancel_event
+                    all_done_event.wait(timeout=0.05)
+                    with state_lock:
+                        lingering = list(active_sessions.values())
+                    for sid in lingering:
+                        _close_session_once(sid)
+                    for fut in futures_map.values():
+                        fut.cancel()
+    except BaseException:
+        cancel_event.set()
+        with state_lock:
+            lingering = list(active_sessions.values())
+        for sid in lingering:
+            _close_session_once(sid)
+        for fut in futures_map.values():
+            fut.cancel()
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    else:
+        pool.shutdown(
+            wait=not straggler_cutoff_triggered, cancel_futures=straggler_cutoff_triggered
+        )
+
+    # Check completed futures for exceptions before assembling results
+    straggler_cancelled_count = 0
+    results_grid: list[list[dict[str, Any] | None]] = [[None] * group_size for _ in range(n_tasks)]
+    for (t_idx, c_idx), fut in futures_map.items():
+        if fut.done() and not fut.cancelled():
+            exc = fut.exception()
+            if exc is not None:
+                raise exc
+            results_grid[t_idx][c_idx] = fut.result()
+        else:
+            straggler_cancelled_count += 1
+
+    final_tasks: list[dict[str, Any]] = []
+    max_elapsed = 0.0
+    total_out_tokens = 0
+    adapter_name_out: str | None = None
+    for t_idx, prompt_info in enumerate(step_prompts):
+        task_id = str(prompt_info["id"])
+        final_cands: list[dict[str, Any]] = []
+        task_pids: list[int] = list(prompt_info.get("prompt_ids") or [])
+        for c_idx in range(group_size):
+            rec = results_grid[t_idx][c_idx]
+            if rec is None:
+                cand_id = f"s{global_step:04d}-v{policy_version:04d}-{task_id}-c{c_idx}"
+                final_cands.append(
+                    {
+                        "candidate_id": cand_id,
+                        "policy_version": int(policy_version),
+                        "truncated": True,
+                        "finish_reason": "length",
+                        "stop_reason": "straggler_cutoff",
+                        "token_ids": [],
+                        "token_count": 0,
+                        "assistant_token_count": 0,
+                        "assistant_mask": [],
+                        "completion_mask": [],
+                        "old_logprobs": [],
+                        "final_text": "",
+                        "completion": "",
+                        "code": "",
+                        "num_turns": 0,
+                        "tool_calls_executed": 0,
+                        "turns": [],
+                        "full_raw_text": "",
+                        "tool_image_paths": [],
+                        "segments": [],
+                    }
+                )
+            else:
+                if not task_pids and rec.get("prompt_token_ids"):
+                    task_pids = list(rec["prompt_token_ids"])
+                max_elapsed = max(max_elapsed, float(rec.get("elapsed_seconds", 0.0)))
+                total_out_tokens += int(rec.get("output_tokens", 0))
+                if rec.get("adapter_name") is not None:
+                    adapter_name_out = str(rec["adapter_name"])
+                final_cands.append(rec["candidate"])
+
+        final_tasks.append(
+            {
+                "task_id": task_id,
+                "prompt_token_count": len(task_pids),
+                "prompt_token_ids": task_pids,
+                "candidates": final_cands,
+            }
+        )
+
+    return {
+        "status": "ok",
+        "step": int(global_step),
+        "policy_version": int(policy_version),
+        "rollout_policy_version": int(policy_version),
+        "adapter_name": adapter_name_out or f"policy-v{int(policy_version):06d}",
+        "elapsed_seconds": round(max_elapsed, 3),
+        "total_output_tokens": total_out_tokens,
+        "total_completion_tokens": total_out_tokens,
+        "throughput_tok_per_s": round(total_out_tokens / max(max_elapsed, 1e-6), 1),
+        "straggler_cutoff_triggered": straggler_cutoff_triggered,
+        "straggler_cancelled_count": straggler_cancelled_count,
+        "completed_groups": len(completed_groups_set),
+        "total_groups": n_tasks,
+        "tasks": final_tasks,
+    }
+
+
+def snapshot_curriculum_cursor(cursor_state: Mapping[str, Any]) -> dict[str, Any]:
+    """Return an isolated copy of curriculum cursor fields for shadow prefetch selection."""
+    return {
+        "curriculum_order": list(cursor_state["curriculum_order"]),
+        "curriculum_cursor": int(cursor_state["curriculum_cursor"]),
+        "epoch": int(cursor_state["epoch"]),
+    }
+
+
+def commit_prefetch_cursor(cursor_state: dict[str, Any], after_cursor: Mapping[str, Any]) -> None:
+    """Commit prefetched cursor advancement ONLY when the batch enters training."""
+    cursor_state["curriculum_order"] = list(after_cursor["curriculum_order"])
+    cursor_state["curriculum_cursor"] = int(after_cursor["curriculum_cursor"])
+    cursor_state["epoch"] = int(after_cursor["epoch"])
+
+
+class AsyncBatchPrefetcher:
+    """1-step-stale double-buffered rollout prefetcher with delayed cursor commit."""
+
+    def __init__(
+        self,
+        *,
+        curriculum_rows: Sequence[Mapping[str, Any]],
+        initial_cursor_state: Mapping[str, Any],
+        batch_tasks: int,
+        seed: int,
+        rollout_fn: Callable[
+            [int, int, Path | None, str | None, Sequence[Mapping[str, Any]]],
+            dict[str, Any],
+        ],
+    ) -> None:
+        self._rows = curriculum_rows
+        self._shadow_cursor = snapshot_curriculum_cursor(initial_cursor_state)
+        self._batch_tasks = int(batch_tasks)
+        self._seed = int(seed)
+        self._rollout_fn = rollout_fn
+        self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        self._inflight: dict[str, Any] | None = None
+
+    @property
+    def has_inflight(self) -> bool:
+        return self._inflight is not None
+
+    @property
+    def inflight_vllm_dir(self) -> Path | None:
+        return self._inflight["vllm_dir"] if self._inflight is not None else None
+
+    @property
+    def inflight_adapter_name(self) -> str | None:
+        return self._inflight["adapter_name"] if self._inflight is not None else None
+
+    @property
+    def shadow_cursor(self) -> dict[str, Any]:
+        return snapshot_curriculum_cursor(self._shadow_cursor)
+
+    def select_resample_rows(self) -> list[dict[str, Any]]:
+        """Draw disjoint resample rows after any in-flight prefetch batch and update its commit cursor."""
+        step_rows = select_step_rows(
+            self._rows,
+            cursor_state=self._shadow_cursor,
+            batch_tasks=self._batch_tasks,
+            seed=self._seed,
+        )
+        if self._inflight is not None:
+            self._inflight["after_cursor"] = snapshot_curriculum_cursor(self._shadow_cursor)
+        return step_rows
+
+    def enqueue(
+        self,
+        *,
+        global_step: int,
+        policy_version: int,
+        vllm_dir: Path | None,
+        adapter_name: str | None,
+    ) -> None:
+        if self._inflight is not None:
+            raise RuntimeError("AsyncBatchPrefetcher already has an in-flight batch")
+        step_rows = select_step_rows(
+            self._rows,
+            cursor_state=self._shadow_cursor,
+            batch_tasks=self._batch_tasks,
+            seed=self._seed,
+        )
+        after_cursor = snapshot_curriculum_cursor(self._shadow_cursor)
+
+        def _worker() -> dict[str, Any]:
+            t0 = time.perf_counter()
+            resp = self._rollout_fn(global_step, policy_version, vllm_dir, adapter_name, step_rows)
+            return {
+                "global_step": int(global_step),
+                "rollout_policy_version": int(policy_version),
+                "vllm_dir": vllm_dir,
+                "adapter_name": adapter_name,
+                "step_rows": step_rows,
+                "after_cursor": after_cursor,
+                "vllm_resp": resp,
+                "wall_seconds": time.perf_counter() - t0,
+            }
+
+        fut = self._pool.submit(_worker)
+        self._inflight = {
+            "global_step": int(global_step),
+            "rollout_policy_version": int(policy_version),
+            "vllm_dir": vllm_dir,
+            "adapter_name": adapter_name,
+            "after_cursor": after_cursor,
+            "future": fut,
+        }
+
+    def pop_ready(self) -> dict[str, Any]:
+        if self._inflight is None:
+            raise RuntimeError("No in-flight prefetched batch to pop")
+        inflight = self._inflight
+        self._inflight = None
+        ready = inflight["future"].result()
+        ready["after_cursor"] = inflight["after_cursor"]
+        return ready
+
+    def close(self, *, wait: bool = True) -> None:
+        if self._inflight is not None:
+            fut = self._inflight["future"]
+            if not wait:
+                fut.cancel()
+            else:
+                with contextlib.suppress(Exception):
+                    fut.result()
+            self._inflight = None
+        self._pool.shutdown(wait=wait, cancel_futures=not wait)
 
 
 def run_multiturn_rollout_step(
@@ -2400,18 +4067,77 @@ def run_multiturn_rollout_step(
     encode_tool_obs_fn: Callable[[str, Sequence[str | Path]], Sequence[int]] | None = None,
     load_routed_fn: Callable[[str], Any] | None = None,
     save_routed_fn: Callable[[str, Any], None] | None = None,
+    max_consecutive_identical_tool_calls: int | None = 2,
+    max_images_per_rollout: int | None = None,
+    rollout_concurrency: int = 1,
+    straggler_cutoff: float = 1.0,
+    straggler_grace_seconds: float = 0.0,
+    compaction_window_tokens: int = 32768,
+    compact_at_tokens: int | None = None,
+    max_segments: int = 1,
+    endpoint_pool: VLLMEndpointPool | None = None,
+    per_rollout_async: bool = False,
+    render_segment_prompt_fn: Callable[
+        [Mapping[str, Any], str, int], tuple[str, Sequence[int], list[dict[str, Any]] | None]
+    ]
+    | None = None,
 ) -> dict[str, Any]:
     """Execute single-turn (``max_turns == 1``) or bounded multi-turn tool rollouts.
 
-    When ``max_turns == 1``, executes the exact single-turn ``/generate`` path unchanged.
-    When ``max_turns > 1``, dispatches tool-call parsing and observation formatting
-    through ``ModelFamilyAdapter`` (supporting Inkling, Qwen4, Qwen3.5, and GLM5, plus
-    visual tool observations with ``assistant_mask = 0`` on all tool text and visual pad
-    tokens), concatenates assistant tokens across turns with ``assistant_mask = 1`` and
-    exact behavior logprobs, and splices per-turn routed experts for ``CheckpointSafeR3``.
+    When ``per_rollout_async`` or ``rollout_concurrency > 1`` or ``straggler_cutoff < 1.0``
+    or ``max_segments > 1``, dispatches through ``run_async_per_rollout_step``.
+    Otherwise preserves exact single-turn / turn-batched execution.
     """
     if max_turns < 1:
         raise ValueError("max_turns must be >= 1")
+    if max_consecutive_identical_tool_calls is not None and (
+        isinstance(max_consecutive_identical_tool_calls, bool)
+        or max_consecutive_identical_tool_calls < 0
+    ):
+        raise ValueError("max_consecutive_identical_tool_calls must be >= 0 or None")
+    if max_images_per_rollout is not None and (
+        isinstance(max_images_per_rollout, bool) or max_images_per_rollout < 1
+    ):
+        raise ValueError("max_images_per_rollout must be >= 1 or None")
+
+    if per_rollout_async or rollout_concurrency > 1 or straggler_cutoff < 1.0 or max_segments > 1:
+        return run_async_per_rollout_step(
+            generate_fn=generate_fn,
+            tool_executor=tool_executor,
+            tokenize_fn=tokenize_fn,
+            global_step=global_step,
+            policy_version=policy_version,
+            active_vllm_dir=active_vllm_dir,
+            step_prompts=step_prompts,
+            reasoning_effort=reasoning_effort,
+            group_size=group_size,
+            seed=seed,
+            r3_mode=r3_mode,
+            step_ipc_dir=step_ipc_dir,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            max_tokens=max_tokens,
+            max_length=max_length,
+            max_turns=max_turns,
+            rollout_concurrency=max(1, int(rollout_concurrency)),
+            straggler_cutoff=straggler_cutoff,
+            straggler_grace_seconds=straggler_grace_seconds,
+            compaction_window_tokens=compaction_window_tokens,
+            compact_at_tokens=compact_at_tokens,
+            max_segments=max_segments,
+            family=family,
+            enable_thinking=enable_thinking,
+            processor=processor,
+            encode_tool_obs_fn=encode_tool_obs_fn,
+            render_segment_prompt_fn=render_segment_prompt_fn,
+            load_routed_fn=load_routed_fn,
+            save_routed_fn=save_routed_fn,
+            endpoint_pool=endpoint_pool,
+            max_consecutive_identical_tool_calls=max_consecutive_identical_tool_calls,
+            max_images_per_rollout=max_images_per_rollout,
+        )
+
     if max_turns == 1:
         vllm_req = build_vllm_rollout_request(
             global_step=global_step,
@@ -2553,12 +4279,20 @@ def run_multiturn_rollout_step(
                         }
                     ],
                     "tool_calls_executed": 0,
+                    "last_tool_signature": None,
+                    "consecutive_identical_tool_calls": 0,
                     "stop_reason": None,
                     "active": True,
                     "next_max_tokens": max_tokens,
                 }
             )
         trajs.append(task_trajs)
+
+    eff_identical_cap = (
+        int(max_consecutive_identical_tool_calls)
+        if max_consecutive_identical_tool_calls and max_consecutive_identical_tool_calls > 0
+        else None
+    )
 
     # Iterate tool execution + follow-up assistant turns up to max_turns
     for turn in range(max_turns):
@@ -2599,6 +4333,57 @@ def run_multiturn_rollout_step(
                     traj["stop_reason"] = "max_turns"
                     continue
 
+                think_enabled = adapter.resolve_enable_thinking(
+                    enable_thinking=enable_thinking,
+                    reasoning_effort=reasoning_effort,
+                )
+
+                if eff_identical_cap is not None:
+                    call_sig = _canonical_tool_call_signature(
+                        call.name,
+                        call.args if call.valid_json else None,
+                        valid_json=call.valid_json,
+                        raw_args=call.raw_args,
+                    )
+                    if traj["last_tool_signature"] == call_sig:
+                        traj["consecutive_identical_tool_calls"] += 1
+                    else:
+                        traj["last_tool_signature"] = call_sig
+                        traj["consecutive_identical_tool_calls"] = 1
+                    if traj["consecutive_identical_tool_calls"] > eff_identical_cap:
+                        cap_output = json.dumps(
+                            {
+                                "ok": False,
+                                "error": "tool_loop_cap_reached",
+                                "message": (
+                                    f"Stopped: repeated identical tool call {call.name!r} "
+                                    f"exceeded max_consecutive_identical_tool_calls={eff_identical_cap}."
+                                ),
+                            },
+                            ensure_ascii=False,
+                        )
+                        cap_resp = {"ok": False, "output": cap_output, "done": False}
+                        traj["turns"][-1]["tool_response"] = cap_resp
+                        vllm_cap_msg = adapter.format_tool_response(
+                            call.name,
+                            cap_output,
+                            is_error=False,
+                            image_count=0,
+                            enable_thinking=think_enabled,
+                            include_image_pad=False,
+                        )
+                        if (
+                            adapter.name in ("qwen4_moe", "qwen3_5", "qwen3_5_moe")
+                            and last_raw.rstrip(" ").endswith("<|im_end|>")
+                            and not last_raw.endswith("\n")
+                            and vllm_cap_msg.startswith("<|im_start|>")
+                        ):
+                            vllm_cap_msg = "\n" + vllm_cap_msg
+                        traj["full_raw_chunks"].append(vllm_cap_msg)
+                        traj["active"] = False
+                        traj["stop_reason"] = "tool_loop_cap"
+                        continue
+
                 if not call.valid_json:
                     tool_resp = {
                         "ok": False,
@@ -2618,55 +4403,74 @@ def run_multiturn_rollout_step(
                     scratch_dir=step_ipc_dir / "tool_images",
                     prefix=f"{traj['candidate_id']}_t{turn}",
                 )
+                image_cap_omitted = False
+                if max_images_per_rollout is not None and obs_images:
+                    remaining_imgs = max(0, int(max_images_per_rollout) - len(traj["image_paths"]))
+                    if len(obs_images) > remaining_imgs:
+                        obs_images = obs_images[:remaining_imgs]
+                        image_cap_omitted = True
+                tool_output_text = str(tool_resp["output"])
+                if image_cap_omitted and not obs_images:
+                    tool_output_text = (
+                        f"{tool_output_text}\n"
+                        f"[image_omitted: max_images_per_rollout={int(max_images_per_rollout)} reached]"
+                    )
+                    tool_resp = {**dict(tool_resp), "output": tool_output_text}
                 traj["turns"][-1]["tool_response"] = {
                     **dict(tool_resp),
                     **({"materialized_images": [str(p) for p in obs_images]} if obs_images else {}),
                 }
                 traj["tool_calls_executed"] += 1
 
-                think_enabled = adapter.resolve_enable_thinking(
-                    enable_thinking=enable_thinking,
-                    reasoning_effort=reasoning_effort,
-                )
-                tool_msg = adapter.format_tool_response(
+                vllm_tool_msg = adapter.format_tool_response(
                     call.name,
-                    tool_resp["output"],
+                    tool_output_text,
                     is_error=False,
                     image_count=len(obs_images),
                     enable_thinking=think_enabled,
                     include_image_pad=False,
                 )
+                hf_tool_msg = adapter.format_tool_response(
+                    call.name,
+                    tool_output_text,
+                    is_error=False,
+                    image_count=len(obs_images),
+                    enable_thinking=think_enabled,
+                    include_image_pad=True,
+                )
                 if (
                     adapter.name in ("qwen4_moe", "qwen3_5", "qwen3_5_moe")
                     and last_raw.rstrip(" ").endswith("<|im_end|>")
                     and not last_raw.endswith("\n")
-                    and tool_msg.startswith("<|im_start|>")
                 ):
-                    tool_msg = "\n" + tool_msg
-                traj["full_raw_chunks"].append(tool_msg)
+                    if vllm_tool_msg.startswith("<|im_start|>"):
+                        vllm_tool_msg = "\n" + vllm_tool_msg
+                    if hf_tool_msg.startswith("<|im_start|>"):
+                        hf_tool_msg = "\n" + hf_tool_msg
+                traj["full_raw_chunks"].append(vllm_tool_msg)
 
                 if tool_resp["done"]:
                     traj["active"] = False
                     traj["stop_reason"] = "tool_done"
                     if not traj["last_turn_cand"].get("final_text"):
-                        traj["last_turn_cand"]["final_text"] = tool_resp["output"]
-                        traj["last_turn_cand"]["completion"] = tool_resp["output"]
+                        traj["last_turn_cand"]["final_text"] = tool_output_text
+                        traj["last_turn_cand"]["completion"] = tool_output_text
                     continue
 
                 if obs_images:
                     if encode_tool_obs_fn is not None:
                         tool_token_ids = [
-                            int(tok) for tok in encode_tool_obs_fn(tool_msg, obs_images)
+                            int(tok) for tok in encode_tool_obs_fn(hf_tool_msg, obs_images)
                         ]
                     else:
                         tool_token_ids = encode_visual_tool_observation(
-                            tool_msg,
+                            hf_tool_msg,
                             obs_images,
                             processor=processor,
                             tokenize_fn=tokenize_fn,
                         )
                 else:
-                    tool_token_ids = [int(tok) for tok in tokenize_fn(tool_msg)]
+                    tool_token_ids = [int(tok) for tok in tokenize_fn(hf_tool_msg)]
                 if not tool_token_ids:
                     raise RuntimeError(
                         f"Tokenizer produced zero tokens for tool output of {call.name!r}"
@@ -2691,7 +4495,7 @@ def run_multiturn_rollout_step(
                 traj["assistant_mask"].extend([0] * len(tool_token_ids))
                 traj["old_logprobs"].extend([0.0] * len(tool_token_ids))
                 traj["cur_prompt_ids"] = traj["initial_prompt_ids"] + traj["rollout_token_ids"]
-                traj["cur_vllm_prompt"] = traj["cur_vllm_prompt"] + tool_msg
+                traj["cur_vllm_prompt"] = traj["cur_vllm_prompt"] + vllm_tool_msg
                 traj["next_max_tokens"] = min(max_tokens, max_length - next_prompt_len)
                 continuations.append(traj)
 
@@ -2819,7 +4623,8 @@ def run_multiturn_rollout_step(
 
             asst_mask = list(traj["assistant_mask"])
             truncated_out = bool(last_cand.get("truncated", False)) or (
-                traj["stop_reason"] == "truncated_tool_call"
+                traj["stop_reason"]
+                in ("length", "max_length", "truncated_tool_call", "straggler_cutoff")
             )
             final_cands.append(
                 {
@@ -2856,6 +4661,7 @@ def run_multiturn_rollout_step(
         "status": "ok",
         "step": int(global_step),
         "policy_version": int(policy_version),
+        "rollout_policy_version": int(policy_version),
         "adapter_name": resp0.get("adapter_name"),
         "elapsed_seconds": round(total_elapsed, 3),
         "total_output_tokens": total_out_tokens,
@@ -2970,6 +4776,32 @@ def build_training_identity(
     if bool(getattr(args, "allow_vision_lora", False)):
         identity["allow_vision_lora"] = True
         identity["vision_lora_scope"] = str(getattr(args, "vision_lora_scope", "merger"))
+    loss_mode_val = str(getattr(args, "loss_mode", "dr_grpo"))
+    if loss_mode_val != "dr_grpo":
+        identity["loss_mode"] = loss_mode_val
+    eps_low_val = float(getattr(args, "clip_eps_low", 0.20))
+    eps_high_val = float(getattr(args, "clip_eps_high", 0.30))
+    if loss_mode_val == "cispo" or abs(eps_low_val - 0.20) > 1e-12:
+        identity["clip_eps_low"] = eps_low_val
+    if loss_mode_val == "cispo" or abs(eps_high_val - 0.30) > 1e-12:
+        identity["clip_eps_high"] = eps_high_val
+    cutoff_val = float(getattr(args, "straggler_cutoff", 1.0))
+    if abs(cutoff_val - 1.0) > 1e-12:
+        identity["straggler_cutoff"] = cutoff_val
+    if bool(getattr(args, "async_prefetch", False)):
+        identity["async_prefetch"] = True
+    max_seg_val = int(getattr(args, "max_segments", 1))
+    if max_seg_val > 1:
+        identity["max_segments"] = max_seg_val
+    win_val = int(getattr(args, "compaction_window_tokens", 32768))
+    if max_seg_val > 1 or win_val != 32768:
+        identity["compaction_window_tokens"] = win_val
+    compact_at_val = getattr(args, "compact_at_tokens", None)
+    if compact_at_val is not None:
+        identity["compact_at_tokens"] = int(compact_at_val)
+    resample_val = int(getattr(args, "max_resample_rounds", 0))
+    if resample_val > 0:
+        identity["max_resample_rounds"] = resample_val
     return identity
 
 
@@ -3035,15 +4867,24 @@ def _collect_valid_step_items(
     consecutive_control_faults: int,
     family: ModelFamilyAdapter | str | None = None,
     enable_thinking: bool | None = None,
+    loss_mode: str = "dr_grpo",
+    straggler_cutoff: float = 1.0,
 ) -> dict[str, Any]:
     """Score all tasks in a step, preserve abort-never-zero, and compute group advantages.
 
-    CRITICAL: returns ``valid_items`` containing ALL candidates from ALL valid non-faulted
-    groups (including zero-variance groups with ``adv=0.0``) so ``kl_ref`` is ALWAYS applied
-    across all valid groups under the fixed ``B * G`` denominator!
+    - In ``dr_grpo`` mode: keeps all candidates from valid non-faulted groups (including
+      zero-variance groups with ``adv=0.0``) so ``kl_ref`` applies across all valid groups.
+    - In ``cispo`` mode (CISPO-DAPO): applies truncated-failure masking (``r_i = 0.0``
+      included in group mean and ``mu_i = 0.0`` across all segments), drops zero-variance
+      (``std == 0.0``) groups BEFORE wave planning/backward even when ``kl_coef == 0.0``,
+      and computes batch-level sign-balanced denominators ``(z_pos, z_neg)``.
     """
+    if loss_mode not in LOSS_MODES:
+        raise ValueError(f"Unsupported loss_mode: {loss_mode!r}")
+
     valid_items: list[tuple[Mapping[str, Any], dict[str, Any], float]] = []
     excluded_fault_tasks: list[dict[str, Any]] = []
+    straggler_excluded_tasks: list[str] = []
     task_summaries: list[dict[str, Any]] = []
     all_rewards: list[float] = []
     all_passed: list[bool] = []
@@ -3054,6 +4895,7 @@ def _collect_valid_step_items(
     total_cands = 0
     valid_groups = 0
     nonzero_var_groups = 0
+    dropped_zero_var_groups = 0
     consec_ctrl = consecutive_control_faults
 
     for prompt, v_task in zip(step_prompts, vllm_tasks, strict=True):
@@ -3063,6 +4905,12 @@ def _collect_valid_step_items(
             )
         if v_task.get("prompt_token_ids") is not None and prompt.get("prompt_ids") is not None:
             verify_prompt_token_alignment(v_task["prompt_token_ids"], prompt["prompt_ids"])
+
+        if straggler_cutoff < 1.0 and any(
+            c.get("stop_reason") == "straggler_cutoff" for c in v_task["candidates"]
+        ):
+            straggler_excluded_tasks.append(str(prompt["id"]))
+            continue
 
         prefilled_open = prompt.get("prefilled_open")
         raw_v_cands = [
@@ -3115,6 +4963,15 @@ def _collect_valid_step_items(
         rewards = [float(sc["reward"]) for sc in scored]
         passed_flags = [bool(sc.get("passed", False)) for sc in scored]
         statuses = [str(sc["status"]) for sc in scored]
+        trunc_flags = [
+            bool(
+                st == "truncated"
+                or vc.get("truncated", False)
+                or vc.get("stop_reason")
+                in ("length", "max_length", "truncated_tool_call", "straggler_cutoff")
+            )
+            for st, vc in zip(statuses, raw_v_cands, strict=True)
+        ]
 
         task_metric_sums: dict[str, float] = {}
         task_metric_counts: dict[str, int] = {}
@@ -3134,23 +4991,57 @@ def _collect_valid_step_items(
                         task_metric_sums[s_key] = task_metric_sums.get(s_key, 0.0) + f_val
                         task_metric_counts[s_key] = task_metric_counts.get(s_key, 0) + 1
 
-        all_rewards.extend(rewards)
+        if loss_mode == "cispo":
+            advs, rollout_masks, eff_rewards, has_signal, r_std = compute_dapo_group_advantages(
+                rewards, trunc_flags, advantage_norm=advantage_norm
+            )
+        else:
+            advs, has_signal, r_std = compute_group_advantages(rewards, mode=advantage_norm)
+            rollout_masks = [1.0] * len(advs)
+            eff_rewards = rewards
+
+        all_rewards.extend(eff_rewards)
         all_passed.extend(passed_flags)
         total_cands += len(scored)
         valid_ok_count += sum(1 for st in statuses if st == "ok")
-        trunc_count += sum(1 for st in statuses if st == "truncated")
+        trunc_count += sum(1 for tf in trunc_flags if tf)
 
-        advs, has_signal, r_std = compute_group_advantages(rewards, mode=advantage_norm)
         if has_signal:
             nonzero_var_groups += 1
-        for vc, adv in zip(raw_v_cands, advs, strict=True):
-            valid_items.append((prompt, vc, adv))
+        elif loss_mode == "cispo":
+            dropped_zero_var_groups += 1
+
+        if loss_mode != "cispo" or has_signal:
+            for vc, adv, mu in zip(raw_v_cands, advs, rollout_masks, strict=True):
+                segs = vc.get("segments")
+                if isinstance(segs, list) and len(segs) > 0:
+                    seg_list = segs
+                else:
+                    seg_list = [vc]
+                for seg in seg_list:
+                    if "token_ids" in seg:
+                        seg_toks = seg["token_ids"] or []
+                        if not seg_toks:
+                            continue
+                    seg_mask = seg.get("assistant_mask")
+                    if seg_mask is None and seg.get("completion_mask") is not None:
+                        seg_mask = seg.get("completion_mask")
+                    if seg_mask is not None and sum(int(m) for m in seg_mask) == 0:
+                        continue
+                    seg_vc = {
+                        **vc,
+                        **seg,
+                        "rollout_mask": float(mu),
+                        "rollout_policy_version": int(vc.get("policy_version", policy_version)),
+                    }
+                    valid_items.append((prompt, seg_vc, float(adv)))
 
         task_summaries.append(
             {
                 "task_id": prompt["id"],
                 "level": prompt.get("level"),
-                "rewards": [round(r, 4) for r in rewards],
+                "rewards": [round(r, 4) for r in eff_rewards],
+                "rollout_masks": [float(mu) for mu in rollout_masks],
                 "passed": passed_flags,
                 "statuses": statuses,
                 "mean_metrics": {
@@ -3164,6 +5055,25 @@ def _collect_valid_step_items(
             }
         )
 
+    if valid_items:
+        item_advs = [float(adv) for _, _, adv in valid_items]
+        item_mus = [float(vc.get("rollout_mask", 1.0)) for _, vc, _ in valid_items]
+        item_masks = [
+            vc.get("assistant_mask")
+            if vc.get("assistant_mask") is not None
+            else (
+                vc.get("completion_mask")
+                if vc.get("completion_mask") is not None
+                else [1] * len(vc.get("token_ids") or ([1] * max(0, int(vc.get("token_count", 0)))))
+            )
+            for _, vc, _ in valid_items
+        ]
+        z_pos, z_neg, global_active_tokens = compute_sign_balanced_denominators(
+            item_advs, item_mus, item_masks
+        )
+    else:
+        z_pos, z_neg, global_active_tokens = 0.0, 0.0, 0.0
+
     mean_reward = round(sum(all_rewards) / max(len(all_rewards), 1), 5)
     pass_rate = round(sum(1 for p in all_passed if p) / max(len(all_passed), 1), 4)
     mean_metrics = {
@@ -3175,6 +5085,7 @@ def _collect_valid_step_items(
     return {
         "valid_items": valid_items,
         "excluded_fault_tasks": excluded_fault_tasks,
+        "straggler_excluded_tasks": straggler_excluded_tasks,
         "task_summaries": task_summaries,
         "all_rewards": all_rewards,
         "all_passed": all_passed,
@@ -3186,8 +5097,42 @@ def _collect_valid_step_items(
         "total_cands": total_cands,
         "valid_groups": valid_groups,
         "nonzero_var_groups": nonzero_var_groups,
+        "dropped_zero_var_groups": dropped_zero_var_groups,
+        "z_pos": z_pos,
+        "z_neg": z_neg,
+        "global_active_tokens": global_active_tokens,
         "consecutive_control_faults": consec_ctrl,
     }
+
+
+def _resolve_dynamic_segment_prompt(
+    base_prompt: Mapping[str, Any],
+    vc: Mapping[str, Any],
+    *,
+    processor: Any | None = None,
+) -> Mapping[str, Any]:
+    """Use per-segment dynamic ``prompt_ids`` when compaction created a new segment prompt."""
+    import torch
+
+    seg_pids = vc.get("prompt_ids")
+    base_pids = base_prompt.get("prompt_ids")
+    eff_prompt: Mapping[str, Any] = base_prompt
+    if seg_pids is not None and (base_pids is None or list(seg_pids) != list(base_pids)):
+        pids_list = [int(t) for t in seg_pids]
+        eff_prompt = {
+            **base_prompt,
+            "prompt_ids": pids_list,
+            "batch": {
+                "input_ids": torch.tensor([pids_list], dtype=torch.long),
+                "attention_mask": torch.ones((1, len(pids_list)), dtype=torch.long),
+            },
+        }
+    tool_img_paths = vc.get("tool_image_paths")
+    if tool_img_paths:
+        return augment_prompt_batch_with_tool_images(
+            eff_prompt, tool_img_paths, processor=processor
+        )
+    return eff_prompt
 
 
 def backward_and_step_batch(
@@ -3219,19 +5164,30 @@ def backward_and_step_batch(
     load_routed_fn: Callable[[str], Any] | None = None,
     logprobs_fn: Callable[..., tuple[Any, Any]] | None = None,
     sanity_check_train_eval: bool = False,
+    loss_mode: str = "dr_grpo",
+    clip_eps_low: float = 0.20,
+    clip_eps_high: float = 0.30,
+    z_pos: float | None = None,
+    z_neg: float | None = None,
+    global_active_tokens: float | None = None,
+    train_policy_version: int | None = None,
+    async_prefetch: bool = False,
+    is_multiturn: bool = False,
 ) -> dict[str, Any]:
-    """Run sequential micro-batch backward with fixed ``B * G`` denominator, R3, TIS, and T=1.0 KL."""
+    """Run sequential micro-batch backward with Dr. GRPO or Masked Sign-Balanced CISPO-DAPO."""
     import torch
 
     if batch_denom < 1:
         raise ValueError("batch_denom must be >= 1")
+    if loss_mode not in LOSS_MODES:
+        raise ValueError(f"Unsupported loss_mode: {loss_mode!r}")
     lp_fn = logprobs_fn or completion_logprobs_fast
     if load_routed_fn is None and r3_mode == "replay" and r3 is not None:
         import numpy as np
 
         load_routed_fn = lambda p: np.load(p)  # noqa: E731
 
-    if not valid_items or (nonzero_var_groups == 0 and kl_coef == 0.0):
+    if not valid_items or (nonzero_var_groups == 0 and (kl_coef == 0.0 or loss_mode == "cispo")):
         return {
             "updated": False,
             "grad_norm": 0.0,
@@ -3248,6 +5204,54 @@ def backward_and_step_batch(
             "router_total_slots": 0,
             "train_vs_eval_max_diff": None,
             "items_processed": 0,
+            "z_pos": 0.0,
+            "z_neg": 0.0,
+        }
+
+    eff_z_pos = float(z_pos) if z_pos is not None else 0.0
+    eff_z_neg = float(z_neg) if z_neg is not None else 0.0
+    eff_global_active = float(global_active_tokens) if global_active_tokens is not None else 0.0
+    if z_pos is None or z_neg is None or global_active_tokens is None:
+        c_zp, c_zn, c_act = compute_sign_balanced_denominators(
+            [float(adv) for _, _, adv in valid_items],
+            [float(vc.get("rollout_mask", 1.0)) for _, vc, _ in valid_items],
+            [
+                vc.get("assistant_mask")
+                if vc.get("assistant_mask") is not None
+                else (
+                    vc.get("completion_mask")
+                    if vc.get("completion_mask") is not None
+                    else [1] * len(vc["token_ids"])
+                )
+                for _, vc, _ in valid_items
+            ],
+        )
+        if z_pos is None:
+            eff_z_pos = c_zp
+        if z_neg is None:
+            eff_z_neg = c_zn
+        if global_active_tokens is None:
+            eff_global_active = c_act
+
+    if loss_mode == "cispo" and eff_z_pos == 0.0 and eff_z_neg == 0.0 and kl_coef == 0.0:
+        return {
+            "updated": False,
+            "grad_norm": 0.0,
+            "step_delta_l2": 0.0,
+            "pg_loss": 0.0,
+            "kl_ref_k3": 0.0,
+            "kl_ref_loss": 0.0,
+            "beh_learner_k3_kl": 0.0,
+            "beh_mean_abs_err": 0.0,
+            "beh_max_abs_err": 0.0,
+            "tis_clipped_fraction": 0.0,
+            "parity_passed": True,
+            "router_flips_prevented": 0,
+            "router_total_slots": 0,
+            "train_vs_eval_max_diff": None,
+            "items_processed": 0,
+            "z_pos": eff_z_pos,
+            "z_neg": eff_z_neg,
         }
 
     step_before = {n: p.detach().float().cpu().clone() for n, p in trainable.items()}
@@ -3266,22 +5270,22 @@ def backward_and_step_batch(
     train_vs_eval_max_diff: float | None = None
     items_processed = 0
 
+    use_global_active_dr_grpo = loss_mode == "dr_grpo" and (
+        token_norm == "global_active" or (is_multiturn and token_norm == "fixed_budget")
+    )
+
     try:
         for item_idx, (prompt, vc, adv) in enumerate(valid_items):
-            # Skip zero-contribution items ONLY when both adv==0 and kl_coef==0
-            if adv == 0.0 and kl_coef == 0.0:
+            mu = float(vc.get("rollout_mask", 1.0))
+            # Skip zero-contribution items ONLY when both effective advantage==0 and kl_coef==0
+            if (adv == 0.0 or mu == 0.0) and kl_coef == 0.0:
                 continue
             tok_ids = vc["token_ids"]
             beh_lps = vc["old_logprobs"]
             assistant_mask = vc.get("assistant_mask")
             if assistant_mask is None and vc.get("completion_mask") is not None:
                 assistant_mask = vc.get("completion_mask")
-            tool_img_paths = vc.get("tool_image_paths")
-            eff_prompt = (
-                augment_prompt_batch_with_tool_images(prompt, tool_img_paths, processor=processor)
-                if tool_img_paths
-                else prompt
-            )
+            eff_prompt = _resolve_dynamic_segment_prompt(prompt, vc, processor=processor)
             snap = None
             if r3_mode == "replay" and r3 is not None:
                 routed = load_routed_fn(vc["routed_experts_path"])
@@ -3292,7 +5296,7 @@ def backward_and_step_batch(
                     as_torch=True,
                 )
 
-            # 1. Reference logprobs ALWAYS at T = 1.0 under identical R3 routing
+            # 1. Reference logprobs ALWAYS at T = 1.0 under identical R3 routing (skip when kl_coef == 0.0)
             if kl_coef > 0.0:
                 ref_lp_t1 = compute_reference_logprobs(
                     model,
@@ -3345,11 +5349,15 @@ def backward_and_step_batch(
                     (learner_old_lp_temp.cpu() - eval_lp_check).abs().max().item()
                 )
 
+            rollout_pv = vc.get("rollout_policy_version", vc.get("policy_version"))
             diag = cross_engine_parity_diagnostics(
                 beh_lps,
                 learner_old_lp_temp.float().cpu().tolist(),
                 off_policy_cfg,
                 mask=assistant_mask,
+                rollout_policy_version=rollout_pv,
+                train_policy_version=train_policy_version,
+                async_prefetch=async_prefetch,
             )
             if not diag["passed"]:
                 all_parity_passed = False
@@ -3361,25 +5369,46 @@ def backward_and_step_batch(
                         f"cand {vc['candidate_id']}: {diag}"
                     )
 
-            if ref_lp_t1 is None:
-                ref_lp_t1 = new_lp_t1.detach()
-
-            scaled_loss, loss_m = dr_grpo_sequence_loss(
-                new_logprobs_temp=new_lp_temp,
-                learner_old_logprobs_temp=learner_old_lp_temp,
-                behavior_logprobs=beh_lps,
-                new_logprobs_t1=new_lp_t1,
-                ref_logprobs_t1=ref_lp_t1,
-                advantage=adv,
-                kl_coef=kl_coef,
-                clip_epsilon=clip_epsilon,
-                tis_cap=tis_cap,
-                tis_mode=tis_mode,
-                token_norm=token_norm,
-                max_tokens=max_tokens,
-                batch_denom=batch_denom,
-                assistant_mask=assistant_mask,
-            )
+            if loss_mode == "cispo":
+                scaled_loss, loss_m = cispo_sequence_loss(
+                    new_logprobs=new_lp_temp,
+                    behavior_logprobs=beh_lps,
+                    advantage=adv,
+                    rollout_mask=mu,
+                    assistant_mask=assistant_mask,
+                    z_pos=eff_z_pos,
+                    z_neg=eff_z_neg,
+                    eps_low=clip_eps_low,
+                    eps_high=clip_eps_high,
+                    kl_coef=kl_coef,
+                    new_logprobs_t1=new_lp_t1 if kl_coef > 0.0 else None,
+                    ref_logprobs_t1=ref_lp_t1,
+                    global_active_tokens=eff_global_active,
+                )
+                eff_loss_batch_denom = 1.0
+            else:
+                if ref_lp_t1 is None:
+                    ref_lp_t1 = new_lp_t1.detach()
+                eff_token_norm = "global_active" if use_global_active_dr_grpo else token_norm
+                eff_batch_denom = 1 if use_global_active_dr_grpo else batch_denom
+                scaled_loss, loss_m = dr_grpo_sequence_loss(
+                    new_logprobs_temp=new_lp_temp,
+                    learner_old_logprobs_temp=learner_old_lp_temp,
+                    behavior_logprobs=beh_lps,
+                    new_logprobs_t1=new_lp_t1,
+                    ref_logprobs_t1=ref_lp_t1,
+                    advantage=adv,
+                    kl_coef=kl_coef,
+                    clip_epsilon=clip_epsilon,
+                    tis_cap=tis_cap,
+                    tis_mode=tis_mode,
+                    token_norm=eff_token_norm,
+                    max_tokens=max_tokens,
+                    batch_denom=eff_batch_denom,
+                    assistant_mask=assistant_mask,
+                    global_active_tokens=eff_global_active if use_global_active_dr_grpo else None,
+                )
+                eff_loss_batch_denom = float(eff_batch_denom)
 
             if r3_mode == "replay" and r3 is not None and gradient_checkpointing:
                 r3.set_phase("backward")
@@ -3390,9 +5419,8 @@ def backward_and_step_batch(
                 r3.stop()
 
             items_processed += 1
-            # Scale loss terms by fixed 1 / batch_denom; average diagnostic metrics across processed items
-            agg_pg_loss += loss_m["pg_loss"] / float(batch_denom)
-            agg_kl_ref_loss += loss_m["kl_loss"] / float(batch_denom)
+            agg_pg_loss += loss_m["pg_loss"] / eff_loss_batch_denom
+            agg_kl_ref_loss += loss_m["kl_loss"] / eff_loss_batch_denom
             agg_kl_ref_k3 += loss_m["kl_ref_k3"]
             agg_k3_beh += float(diag["k3_kl"])
             agg_tis_clip += float(diag["tis_clipped_fraction"])
@@ -3407,7 +5435,7 @@ def backward_and_step_batch(
     grads = [p.grad for p in trainable.values() if p.grad is not None]
     if any(not bool(torch.isfinite(g).all()) for g in grads):
         raise RuntimeError(f"Non-finite LoRA gradients at step {global_step}")
-    if nonzero_var_groups > 0 and len(grads) != len(trainable):
+    if nonzero_var_groups > 0 and items_processed > 0 and len(grads) != len(trainable):
         raise RuntimeError(f"Missing LoRA gradients at step {global_step}")
 
     grad_norm = (
@@ -3420,7 +5448,7 @@ def backward_and_step_batch(
         else 0.0
     )
 
-    if grad_norm == 0.0 and nonzero_var_groups == 0:
+    if grad_norm == 0.0 and (nonzero_var_groups == 0 or items_processed == 0):
         optimizer.zero_grad(set_to_none=True)
         return {
             "updated": False,
@@ -3438,6 +5466,8 @@ def backward_and_step_batch(
             "router_total_slots": total_slots,
             "train_vs_eval_max_diff": train_vs_eval_max_diff,
             "items_processed": items_processed,
+            "z_pos": eff_z_pos,
+            "z_neg": eff_z_neg,
         }
 
     optimizer.step()
@@ -3468,6 +5498,8 @@ def backward_and_step_batch(
         "router_total_slots": total_slots,
         "train_vs_eval_max_diff": train_vs_eval_max_diff,
         "items_processed": items_processed,
+        "z_pos": eff_z_pos,
+        "z_neg": eff_z_neg,
     }
 
 
@@ -3495,6 +5527,16 @@ def validate_vllm_worker_health(
             f"Trainer requires R3 replay for {adapter.name!r}, but rollout vLLM worker "
             "reported enable_return_routed_experts=False"
         )
+
+
+def should_use_per_rollout_async(args: argparse.Namespace) -> bool:
+    """Enable per-rollout async workers only when multi-turn, compaction, or straggler cutoff requires it."""
+    return bool(
+        int(getattr(args, "max_turns", 1)) > 1
+        or int(getattr(args, "max_segments", 1)) > 1
+        or float(getattr(args, "straggler_cutoff", 1.0)) < 1.0
+        or getattr(args, "compact_at_tokens", None) is not None
+    )
 
 
 def experiment(args: argparse.Namespace) -> dict[str, Any]:
@@ -3820,10 +5862,20 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
     init_snap = {n: p.detach().float().cpu().clone() for n, p in trainable.items()}
     load_s = time.perf_counter() - t_load0
 
+    resolved_vllm_urls = list(
+        getattr(args, "resolved_vllm_urls", None)
+        or normalize_vllm_urls(args.vllm_url, getattr(args, "vllm_urls", None))
+    )
+    vllm_pool = VLLMEndpointPool(resolved_vllm_urls)
     vllm_health = wait_for_vllm(
-        args.vllm_url, timeout_s=args.vllm_timeout, vllm_pid=args.vllm_pid or None
+        resolved_vllm_urls[0], timeout_s=args.vllm_timeout, vllm_pid=args.vllm_pid or None
     )
     validate_vllm_worker_health(vllm_health, family=family, effective_r3_mode=effective_r3_mode)
+    for extra_url in resolved_vllm_urls[1:]:
+        extra_health = wait_for_vllm(extra_url, timeout_s=args.vllm_timeout)
+        validate_vllm_worker_health(
+            extra_health, family=family, effective_r3_mode=effective_r3_mode
+        )
     reward_backend = build_reward_backend(args)
     tool_client: ToolHTTPClient | None = None
     if int(getattr(args, "max_turns", 1)) > 1:
@@ -3899,10 +5951,13 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
     )
 
     prompt_cache: dict[str, dict[str, Any]] = {}
+    prompt_cache_lock = threading.Lock()
 
     def get_encoded_prompt(row: Mapping[str, Any]) -> dict[str, Any]:
         tid = str(row.get("id") or row["task_id"])
-        if tid not in prompt_cache:
+        with prompt_cache_lock:
+            if tid in prompt_cache:
+                return prompt_cache[tid]
             raw_img_paths = extract_row_image_paths(row, data_dir=args.data_dir)
             has_img = bool(raw_img_paths)
             if has_img and not has_vision_config:
@@ -4012,7 +6067,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 "prompt_ids": batch["input_ids"][0].tolist(),
                 "tokens": int(batch["input_ids"].shape[1]),
             }
-        return prompt_cache[tid]
+            return prompt_cache[tid]
 
     stop_requested = False
     prev_sigterm = signal.getsignal(signal.SIGTERM)
@@ -4040,51 +6095,114 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
         else args.steps
     )
     fixed_batch_denom = args.batch_tasks * args.group_size
+    loss_mode = str(getattr(args, "loss_mode", "dr_grpo"))
+    clip_eps_low = float(getattr(args, "clip_eps_low", 0.20))
+    clip_eps_high = float(getattr(args, "clip_eps_high", 0.30))
+    straggler_cutoff = float(getattr(args, "straggler_cutoff", 1.0))
+    straggler_grace_seconds = float(getattr(args, "straggler_grace_seconds", 0.0))
+    rollout_concurrency = int(getattr(args, "rollout_concurrency", 2))
+    compaction_window_tokens = int(getattr(args, "compaction_window_tokens", 32768))
+    compact_at_tokens = getattr(args, "compact_at_tokens", None)
+    max_segments = int(getattr(args, "max_segments", 1))
+    async_prefetch = bool(getattr(args, "async_prefetch", False))
+    max_resample_rounds = int(getattr(args, "max_resample_rounds", 0))
+    use_per_rollout_async = should_use_per_rollout_async(args)
 
-    try:
-        for global_step in range(start_global_step + 1, target_end_step + 1):
-            if stop_requested:
-                break
-            t_step0 = time.perf_counter()
-            step_rows = select_step_rows(
-                curriculum_rows,
-                cursor_state=cursor_state,
-                batch_tasks=args.batch_tasks,
-                seed=args.seed,
-            )
-            step_prompts = [get_encoded_prompt(r) for r in step_rows]
-            step_ipc_dir = ipc_dir / f"step_{global_step:06d}"
+    def _tokenize_tool_text(text: str) -> list[int]:
+        tok = getattr(processor, "tokenizer", processor)
+        if hasattr(tok, "tokenize_segment") and callable(tok.tokenize_segment):
+            return [int(x) for x in tok.tokenize_segment(text, allow_special=True)]
+        encoded = tok(text, add_special_tokens=False)
+        ids = encoded["input_ids"]
+        if ids and isinstance(ids[0], list):
+            ids = ids[0]
+        return [int(x) for x in ids]
 
-            # 1. Rollout vLLM worker call with exact prompt token-ID alignment verification
-            if int(getattr(args, "max_turns", 1)) > 1:
+    def _run_rollout_for_step(
+        step_num: int,
+        pv_for_step: int,
+        vllm_dir_for_step: Path | None,
+        _adapter_name: str | None,
+        rows_for_step: Sequence[Mapping[str, Any]],
+    ) -> dict[str, Any]:
+        prompts_for_step = [get_encoded_prompt(r) for r in rows_for_step]
+        step_ipc = ipc_dir / f"step_{step_num:06d}"
+        if int(getattr(args, "max_turns", 1)) > 1 or use_per_rollout_async:
 
-                def _tokenize_tool_text(text: str) -> list[int]:
-                    tok = getattr(processor, "tokenizer", processor)
-                    if hasattr(tok, "tokenize_segment") and callable(tok.tokenize_segment):
-                        return [int(x) for x in tok.tokenize_segment(text, allow_special=True)]
-                    encoded = tok(text, add_special_tokens=False)
-                    ids = encoded["input_ids"]
-                    if ids and isinstance(ids[0], list):
-                        ids = ids[0]
-                    return [int(x) for x in ids]
-
-                vllm_resp = run_multiturn_rollout_step(
-                    generate_fn=lambda req_body: http_json(
-                        f"{args.vllm_url.rstrip('/')}/generate",
-                        req_body,
-                        timeout=args.vllm_timeout,
+            def _gen_on_ep(req_body: dict[str, Any], _ep_idx: int, ep_url: str) -> dict[str, Any]:
+                resp = http_json(
+                    f"{ep_url.rstrip('/')}/generate", req_body, timeout=args.vllm_timeout
+                )
+                v_task = resp["tasks"][0]
+                return {
+                    "prompt_token_ids": v_task.get("prompt_token_ids"),
+                    "candidate": v_task["candidates"][0],
+                    "elapsed_seconds": float(resp.get("elapsed_seconds", 0.0)),
+                    "output_tokens": int(
+                        resp.get(
+                            "total_output_tokens",
+                            len(v_task["candidates"][0].get("token_ids", [])),
+                        )
                     ),
+                    "adapter_name": resp.get("adapter_name"),
+                }
+
+            if use_per_rollout_async:
+                resp = run_async_per_rollout_step(
+                    rollout_turn_fn=_gen_on_ep,
                     tool_executor=tool_client,
                     tokenize_fn=_tokenize_tool_text,
-                    global_step=global_step,
-                    policy_version=cursor_state["policy_version"],
-                    active_vllm_dir=active_vllm_dir,
-                    step_prompts=step_prompts,
+                    global_step=step_num,
+                    policy_version=pv_for_step,
+                    active_vllm_dir=vllm_dir_for_step,
+                    step_prompts=prompts_for_step,
                     reasoning_effort=args.reasoning_effort,
                     group_size=args.group_size,
                     seed=args.seed,
                     r3_mode=effective_r3_mode,
-                    step_ipc_dir=step_ipc_dir,
+                    step_ipc_dir=step_ipc,
+                    temperature=args.temperature,
+                    top_p=args.top_p,
+                    top_k=args.top_k,
+                    max_tokens=args.max_tokens,
+                    max_length=args.max_length,
+                    max_turns=int(args.max_turns),
+                    rollout_concurrency=rollout_concurrency,
+                    straggler_cutoff=straggler_cutoff,
+                    straggler_grace_seconds=straggler_grace_seconds,
+                    compaction_window_tokens=compaction_window_tokens,
+                    compact_at_tokens=compact_at_tokens,
+                    max_segments=max_segments,
+                    family=family,
+                    enable_thinking=args.enable_thinking,
+                    processor=processor,
+                    endpoint_pool=vllm_pool,
+                    max_consecutive_identical_tool_calls=int(
+                        getattr(args, "max_consecutive_identical_tool_calls", 2)
+                    ),
+                    max_images_per_rollout=getattr(args, "max_images_per_rollout", None),
+                )
+            else:
+
+                def _gen_pooled(req_body: dict[str, Any]) -> dict[str, Any]:
+                    with vllm_pool.lease() as (_idx, ep_url):
+                        return http_json(
+                            f"{ep_url.rstrip('/')}/generate", req_body, timeout=args.vllm_timeout
+                        )
+
+                resp = run_multiturn_rollout_step(
+                    generate_fn=_gen_pooled,
+                    tool_executor=tool_client,
+                    tokenize_fn=_tokenize_tool_text,
+                    global_step=step_num,
+                    policy_version=pv_for_step,
+                    active_vllm_dir=vllm_dir_for_step,
+                    step_prompts=prompts_for_step,
+                    reasoning_effort=args.reasoning_effort,
+                    group_size=args.group_size,
+                    seed=args.seed,
+                    r3_mode=effective_r3_mode,
+                    step_ipc_dir=step_ipc,
                     temperature=args.temperature,
                     top_p=args.top_p,
                     top_k=args.top_k,
@@ -4094,31 +6212,101 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                     family=family,
                     enable_thinking=args.enable_thinking,
                     processor=processor,
+                    max_consecutive_identical_tool_calls=int(
+                        getattr(args, "max_consecutive_identical_tool_calls", 2)
+                    ),
+                    max_images_per_rollout=getattr(args, "max_images_per_rollout", None),
                 )
+        else:
+            vllm_req = build_vllm_rollout_request(
+                global_step=step_num,
+                policy_version=pv_for_step,
+                active_vllm_dir=vllm_dir_for_step,
+                step_prompts=prompts_for_step,
+                reasoning_effort=args.reasoning_effort,
+                group_size=args.group_size,
+                seed=args.seed,
+                r3_mode=effective_r3_mode,
+                step_ipc_dir=step_ipc,
+                temperature=args.temperature,
+                top_p=args.top_p,
+                top_k=args.top_k,
+                max_tokens=args.max_tokens,
+                family=family,
+                enable_thinking=args.enable_thinking,
+            )
+            with vllm_pool.lease() as (_idx, ep_url):
+                resp = http_json(
+                    f"{ep_url.rstrip('/')}/generate", vllm_req, timeout=args.vllm_timeout
+                )
+            resp.setdefault("rollout_policy_version", int(pv_for_step))
+        return {"step_prompts": prompts_for_step, "vllm_resp": resp, "step_ipc_dir": step_ipc}
+
+    prefetcher: AsyncBatchPrefetcher | None = None
+    if async_prefetch and start_global_step < target_end_step:
+        prefetcher = AsyncBatchPrefetcher(
+            curriculum_rows=curriculum_rows,
+            initial_cursor_state=cursor_state,
+            batch_tasks=args.batch_tasks,
+            seed=args.seed,
+            rollout_fn=_run_rollout_for_step,
+        )
+        prefetcher.enqueue(
+            global_step=start_global_step + 1,
+            policy_version=int(cursor_state["policy_version"]),
+            vllm_dir=active_vllm_dir,
+            adapter_name=f"policy-v{int(cursor_state['policy_version']):06d}",
+        )
+
+    try:
+        for global_step in range(start_global_step + 1, target_end_step + 1):
+            if stop_requested:
+                break
+            t_step0 = time.perf_counter()
+
+            if prefetcher is not None:
+                ready = prefetcher.pop_ready()
+                # CRITICAL: commit cursor advancement ONLY now that batch enters training!
+                commit_prefetch_cursor(cursor_state, ready["after_cursor"])
+                rollout_pv = int(ready["rollout_policy_version"])
+                step_rows = ready["step_rows"]
+                pack_out = ready["vllm_resp"]
+                step_prompts = pack_out["step_prompts"]
+                vllm_resp = pack_out["vllm_resp"]
+                step_ipc_dir = pack_out["step_ipc_dir"]
+                last_loaded_vllm_dir = ready["vllm_dir"]
+
+                if global_step < target_end_step and not stop_requested:
+                    prefetcher.enqueue(
+                        global_step=global_step + 1,
+                        policy_version=int(cursor_state["policy_version"]),
+                        vllm_dir=active_vllm_dir,
+                        adapter_name=f"policy-v{int(cursor_state['policy_version']):06d}",
+                    )
             else:
-                vllm_req = build_vllm_rollout_request(
-                    global_step=global_step,
-                    policy_version=cursor_state["policy_version"],
-                    active_vllm_dir=active_vllm_dir,
-                    step_prompts=step_prompts,
-                    reasoning_effort=args.reasoning_effort,
-                    group_size=args.group_size,
+                step_rows = select_step_rows(
+                    curriculum_rows,
+                    cursor_state=cursor_state,
+                    batch_tasks=args.batch_tasks,
                     seed=args.seed,
-                    r3_mode=effective_r3_mode,
-                    step_ipc_dir=step_ipc_dir,
-                    temperature=args.temperature,
-                    top_p=args.top_p,
-                    top_k=args.top_k,
-                    max_tokens=args.max_tokens,
-                    family=family,
-                    enable_thinking=args.enable_thinking,
                 )
-                vllm_resp = http_json(
-                    f"{args.vllm_url.rstrip('/')}/generate", vllm_req, timeout=args.vllm_timeout
+                rollout_pv = int(cursor_state["policy_version"])
+                pack_out = _run_rollout_for_step(
+                    global_step,
+                    rollout_pv,
+                    active_vllm_dir,
+                    f"policy-v{rollout_pv:06d}",
+                    step_rows,
                 )
+                step_prompts = pack_out["step_prompts"]
+                vllm_resp = pack_out["vllm_resp"]
+                step_ipc_dir = pack_out["step_ipc_dir"]
+                last_loaded_vllm_dir = active_vllm_dir
+
             t_roll = float(vllm_resp["elapsed_seconds"])
-            last_loaded_vllm_dir = active_vllm_dir
             protected_after_rollout: set[Path] = {active_vllm_dir}
+            if prefetcher is not None and prefetcher.inflight_vllm_dir is not None:
+                protected_after_rollout.add(prefetcher.inflight_vllm_dir)
             if args.sanity_probe and int(cursor_state["policy_version"]) < 1:
                 protected_after_rollout.add(vllm_v0_path)
             prune_staging_adapters(
@@ -4134,7 +6322,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 vllm_tasks=vllm_resp["tasks"],
                 reward_backend=reward_backend,
                 global_step=global_step,
-                policy_version=cursor_state["policy_version"],
+                policy_version=rollout_pv,
                 advantage_norm=args.advantage_norm,
                 on_control_fault=args.on_control_fault,
                 max_consecutive_control_faults=args.max_consecutive_control_faults,
@@ -4142,11 +6330,63 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 consecutive_control_faults=consecutive_control_faults,
                 family=family,
                 enable_thinking=args.enable_thinking,
+                loss_mode=loss_mode,
+                straggler_cutoff=straggler_cutoff,
             )
             consecutive_control_faults = scored_pack["consecutive_control_faults"]
+
+            # DAPO dynamic sampling resample rounds if all groups had std == 0.0
+            resample_round = 0
+            while (
+                loss_mode == "cispo"
+                and scored_pack["nonzero_var_groups"] == 0
+                and resample_round < max_resample_rounds
+                and not stop_requested
+            ):
+                resample_round += 1
+                res_rows = (
+                    prefetcher.select_resample_rows()
+                    if prefetcher is not None
+                    else select_step_rows(
+                        curriculum_rows,
+                        cursor_state=cursor_state,
+                        batch_tasks=args.batch_tasks,
+                        seed=args.seed + resample_round * 10007,
+                    )
+                )
+                res_pack = _run_rollout_for_step(
+                    global_step,
+                    int(cursor_state["policy_version"]),
+                    active_vllm_dir,
+                    f"policy-v{int(cursor_state['policy_version']):06d}",
+                    res_rows,
+                )
+                res_scored = _collect_valid_step_items(
+                    step_prompts=res_pack["step_prompts"],
+                    vllm_tasks=res_pack["vllm_resp"]["tasks"],
+                    reward_backend=reward_backend,
+                    global_step=global_step,
+                    policy_version=int(cursor_state["policy_version"]),
+                    advantage_norm=args.advantage_norm,
+                    on_control_fault=args.on_control_fault,
+                    max_consecutive_control_faults=args.max_consecutive_control_faults,
+                    identity_box=identity_box,
+                    consecutive_control_faults=consecutive_control_faults,
+                    family=family,
+                    enable_thinking=args.enable_thinking,
+                    loss_mode=loss_mode,
+                    straggler_cutoff=straggler_cutoff,
+                )
+                consecutive_control_faults = res_scored["consecutive_control_faults"]
+                if res_scored["nonzero_var_groups"] > 0:
+                    scored_pack = res_scored
+                    step_prompts = res_pack["step_prompts"]
+                    vllm_resp = res_pack["vllm_resp"]
+                    rollout_pv = int(cursor_state["policy_version"])
+                    break
             t_score = time.perf_counter() - t_sc0
 
-            # 3. Trainer HF BF16 backward + optimizer + scheduler step under fixed B * G denominator
+            # 3. Trainer HF BF16 backward + optimizer + scheduler step
             cur_lr = float(optimizer.param_groups[0]["lr"])
             t_bwd0 = time.perf_counter()
             bwd_res = backward_and_step_batch(
@@ -4177,6 +6417,15 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 sanity_check_train_eval=(
                     args.sanity_probe and global_step == start_global_step + 1
                 ),
+                loss_mode=loss_mode,
+                clip_eps_low=clip_eps_low,
+                clip_eps_high=clip_eps_high,
+                z_pos=scored_pack["z_pos"],
+                z_neg=scored_pack["z_neg"],
+                global_active_tokens=scored_pack["global_active_tokens"],
+                train_policy_version=int(cursor_state["policy_version"]),
+                async_prefetch=async_prefetch,
+                is_multiturn=(int(getattr(args, "max_turns", 1)) > 1 or max_segments > 1),
             )
             t_bwd = time.perf_counter() - t_bwd0
 
@@ -4198,7 +6447,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
 
                 if args.sanity_probe and pv == 1:
                     probe_report = http_json(
-                        f"{args.vllm_url.rstrip('/')}/probe",
+                        f"{resolved_vllm_urls[0].rstrip('/')}/probe",
                         {
                             "prompt": step_prompts[0].get("vllm_prompt"),
                             "prompt_text": step_prompts[0]["prompt_text"],
@@ -4227,6 +6476,8 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 protected_after_export: set[Path] = {active_vllm_dir}
                 if last_loaded_vllm_dir is not None:
                     protected_after_export.add(last_loaded_vllm_dir)
+                if prefetcher is not None and prefetcher.inflight_vllm_dir is not None:
+                    protected_after_export.add(prefetcher.inflight_vllm_dir)
                 prune_staging_adapters(
                     staging_dir,
                     keep_last=args.staging_keep_last,
@@ -4266,6 +6517,8 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             val_g = max(scored_pack["valid_groups"], 1)
             step_rec = {
                 "step": global_step,
+                "loss_mode": loss_mode,
+                "rollout_policy_version": rollout_pv,
                 "policy_version_after": cursor_state["policy_version"],
                 "optimizer_steps": cursor_state["optimizer_steps"],
                 "updated": bwd_res["updated"],
@@ -4281,6 +6534,8 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 "nonzero_var_groups": scored_pack["nonzero_var_groups"],
                 "valid_groups": scored_pack["valid_groups"],
                 "nonzero_var_group_frac": round(scored_pack["nonzero_var_groups"] / val_g, 4),
+                "z_pos": round(float(bwd_res.get("z_pos", 0.0)), 4),
+                "z_neg": round(float(bwd_res.get("z_neg", 0.0)), 4),
                 "excluded_faults": scored_pack["excluded_fault_tasks"],
                 "batch_denom": fixed_batch_denom,
                 "pg_loss": round(bwd_res["pg_loss"], 6),
@@ -4317,6 +6572,8 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             if stop_requested:
                 break
     finally:
+        if prefetcher is not None:
+            prefetcher.close(wait=False)
         signal.signal(signal.SIGTERM, prev_sigterm)
         if r3 is not None:
             r3.remove()
@@ -4324,10 +6581,11 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             reward_backend.signal_exit()
         reward_backend.close()
         wb.finish()
-        try:
-            http_json(f"{args.vllm_url.rstrip('/')}/shutdown", {}, timeout=10.0)
-        except Exception:  # noqa: BLE001
-            pass
+        for url in resolved_vllm_urls:
+            try:
+                http_json(f"{url.rstrip('/')}/shutdown", {}, timeout=10.0)
+            except Exception:  # noqa: BLE001
+                pass
 
     total_delta_l2 = math.sqrt(
         sum(

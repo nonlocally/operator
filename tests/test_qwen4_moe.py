@@ -1661,22 +1661,23 @@ def test_multi_image_load_rows_and_collate_vlm_microbatch_gt1(tmp_path: Path):
 
 def test_max_length_131072_cap_across_all_five_trainers(tmp_path: Path):
     rev_sha = "b" * 40
-    for parser_fn in (
-        sft_train.arguments,
-        rl_train.arguments,
-        vllm_train.arguments,
-        fsdp_sft.arguments,
-        fsdp_grpo.arguments,
-    ):
+    cap_by_parser = (
+        (sft_train.arguments, 131072),
+        (rl_train.arguments, 131072),
+        (vllm_train.arguments, 262144),
+        (fsdp_sft.arguments, 262144),
+        (fsdp_grpo.arguments, 262144),
+    )
+    for parser_fn, expected_cap in cap_by_parser:
         base_argv = ["--model", "dummy-qwen4", "--output-dir", str(tmp_path / "out")]
         if parser_fn in (sft_train.arguments, rl_train.arguments):
             base_argv.extend(["--revision", rev_sha, "--run-name", "qwen4-len-test"])
         if parser_fn in (rl_train.arguments, vllm_train.arguments, fsdp_grpo.arguments):
             base_argv.extend(["--data-dir", str(tmp_path)])
-        ns = parser_fn([*base_argv, "--max-length", "131072"])
-        assert ns.max_length == 131072
+        ns = parser_fn([*base_argv, "--max-length", str(expected_cap)])
+        assert ns.max_length == expected_cap
         with pytest.raises(SystemExit):
-            parser_fn([*base_argv, "--max-length", "131073"])
+            parser_fn([*base_argv, "--max-length", str(expected_cap + 1)])
 
 
 def test_qwen4_slurm_templates_exist_and_zero_leakage():

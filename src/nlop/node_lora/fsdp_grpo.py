@@ -30,6 +30,7 @@ import random
 import re
 import shutil
 import signal
+import threading
 import time
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
@@ -37,7 +38,6 @@ from pathlib import Path
 from typing import Any
 
 from nlop.data import (
-    augment_prompt_batch_with_tool_images,
     build_mm_token_type_ids,
     encode_visual_tool_observation,
     extract_row_image_paths,
@@ -104,12 +104,12 @@ from nlop.node_lora.vllm_rust_client import (
 from nlop.rewards import RewardSourceError, build_reward_backend, is_sha256_hex
 from nlop.rewards.protocol import is_loopback_host
 from nlop.rl_lora.checkpoint import CheckpointError
+from nlop.rl_lora.loss import cispo_sequence_loss, compute_sign_balanced_denominators
 from nlop.rl_lora.r3 import CheckpointSafeR3, assert_zero_lora_dropout
 from nlop.rl_lora.vllm_backend import (
     GLM5_FLASH_LAYOUT,
     MoERoutingLayout,
     OffPolicyCorrectionConfig,
-    cross_engine_parity_diagnostics,
     verify_prompt_token_alignment,
     vllm_routed_experts_to_r3_snapshot,
 )
@@ -117,21 +117,31 @@ from nlop.rl_lora.vllm_train import (
     ADVANTAGE_NORM_MODES,
     CONTROL_FAULT_MODES,
     DEFAULT_STAGING_KEEP_LAST,
+    LOSS_MODES,
     PARITY_GATE_MODES,
     R3_MODES,
     REWARD_BACKENDS,
     TIS_MODES,
     TOKEN_NORM_MODES,
+    AsyncBatchPrefetcher,
     ToolHTTPClient,
+    VLLMEndpointPool,
+    _close_session_safe,
     _collect_valid_step_items,
     _invoke_tool_callback,
     _json_bytes,
+    _resolve_dynamic_segment_prompt,
+    assert_safe_lora_hot_reload,
+    commit_prefetch_cursor,
     completion_logprobs_fast,
     cosine_warmup_lr_multiplier,
+    cross_engine_parity_diagnostics,
     dr_grpo_sequence_loss,
     merge_multiturn_routed_experts,
+    normalize_vllm_urls,
     prune_staging_adapters,
     resolve_token_norm,
+    run_async_per_rollout_step,
 )
 from nlop.telemetry import OptionalWandbLogger, append_jsonl, atomic_write_json
 
@@ -187,6 +197,18 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Fast node-local IPC directory for routed_experts .npy files (default: <output-dir>/ipc).",
     )
     parser.add_argument("--vllm-url", default="http://127.0.0.1:8000")
+    parser.add_argument(
+        "--vllm-urls",
+        nargs="+",
+        default=None,
+        help="Optional list of vLLM-rs rollout server URLs for least-inflight routing & broadcast.",
+    )
+    parser.add_argument(
+        "--vllm-allow-non-loopback",
+        action="store_true",
+        default=False,
+        help="Explicitly permit non-loopback vLLM-rs server URLs.",
+    )
     parser.add_argument("--vllm-timeout", type=float, default=600.0)
     parser.add_argument(
         "--vllm-base-model",
@@ -222,6 +244,9 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Maximum completion tokens per rollout (default 6144).",
     )
     parser.add_argument("--max-length", type=int, default=16384)
+    parser.add_argument("--compaction-window-tokens", type=int, default=32768)
+    parser.add_argument("--compact-at-tokens", type=int, default=None)
+    parser.add_argument("--max-segments", type=int, default=1)
     parser.add_argument("--max-image-pixels", type=int, default=256 * 28 * 28)
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--top-p", type=float, default=1.0)
@@ -232,11 +257,18 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Reasoning effort (strictly in {'low', 'high', 'max'} for glm5_next; default 'low').",
     )
     parser.add_argument("--rollout-concurrency", type=int, default=2)
+    parser.add_argument("--async-prefetch", action="store_true", default=False)
+    parser.add_argument("--straggler-cutoff", type=float, default=1.0)
+    parser.add_argument("--straggler-grace-seconds", type=float, default=0.0)
     parser.add_argument("--lr", type=float, default=8e-6)
     parser.add_argument("--min-lr", type=float, default=None)
     parser.add_argument("--warmup-steps", type=int, default=3)
     parser.add_argument("--kl-coef", type=float, default=0.02)
     parser.add_argument("--clip-epsilon", type=float, default=0.2)
+    parser.add_argument("--loss-mode", choices=LOSS_MODES, default="dr_grpo")
+    parser.add_argument("--clip-eps-low", type=float, default=0.20)
+    parser.add_argument("--clip-eps-high", type=float, default=0.30)
+    parser.add_argument("--max-resample-rounds", type=int, default=0)
     parser.add_argument("--tis-cap", type=float, default=2.0)
     parser.add_argument("--max-grad-norm", type=float, default=1.0)
     parser.add_argument("--advantage-norm", choices=ADVANTAGE_NORM_MODES, default="dr_grpo")
@@ -410,13 +442,16 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ("steps", 1, 100_000),
         ("batch_tasks", 1, 128),
         ("group_size", 2, 64),
-        ("max_tokens", 1, 32768),
-        ("max_length", 128, 131072),
-        ("lora_rank", 1, 128),
+        ("max_tokens", 1, 262144),
+        ("max_length", 128, 262144),
+        ("lora_rank", 1, 512),
         ("lm_head_chunk_size", 1, 16384),
         ("save_every", 1, 100_000),
-        ("rollout_concurrency", 1, 32),
+        ("rollout_concurrency", 1, 512),
         ("max_turns", 1, 64),
+        ("compaction_window_tokens", 128, 262144),
+        ("max_segments", 1, 32),
+        ("max_resample_rounds", 0, 16),
         ("seed", 0, 2**63 - 1),
     ):
         val = getattr(args, name)
@@ -432,8 +467,8 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
     if args.lora_alpha is None:
         args.lora_alpha = args.lora_rank * 2
-    if not 1 <= args.lora_alpha <= 512:
-        parser.error("--lora-alpha must be in 1..512")
+    if not 1 <= args.lora_alpha <= 2048:
+        parser.error("--lora-alpha must be in 1..2048")
 
     if args.min_lr is None:
         args.min_lr = min(2e-6, args.lr) if math.isfinite(args.lr) and args.lr > 0 else 0.0
@@ -445,15 +480,21 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ("temperature", 0.0, 2.0, False),
         ("top_p", 0.0, 1.0, False),
         ("clip_epsilon", 0.0, 0.99, False),
+        ("clip_eps_low", 0.0, 0.99, True),
+        ("clip_eps_high", 0.0, 10.0, True),
         ("max_grad_norm", 0.0, 100.0, False),
         ("reward_timeout", 0.0, 7200.0, False),
         ("tool_timeout", 0.0, 3600.0, False),
+        ("straggler_cutoff", 0.0, 1.0, False),
+        ("straggler_grace_seconds", 0.0, 3600.0, True),
     ):
         val = getattr(args, name)
         valid_low = val >= low if allow_zero else val > low
         if not math.isfinite(val) or not (valid_low and val <= high):
             bracket = "[" if allow_zero else "("
             parser.error(f"--{name.replace('_', '-')} must be finite and in {bracket}{low},{high}]")
+    if args.compact_at_tokens is not None and not 128 <= args.compact_at_tokens <= 262144:
+        parser.error("--compact-at-tokens must be in 128..262144")
     if args.min_lr > args.lr:
         parser.error("--min-lr must be <= --lr")
     if not math.isfinite(args.tis_cap) or args.tis_cap <= 1.0:
@@ -462,6 +503,9 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("--top-k must be >= -1")
     if args.max_tokens > args.max_length:
         parser.error("--max-tokens must be <= --max-length")
+
+    args.resolved_vllm_urls = normalize_vllm_urls(args.vllm_url, getattr(args, "vllm_urls", None))
+    args.vllm_url = args.resolved_vllm_urls[0]
 
     if args.max_turns > 1:
         eff_tool_url = args.tool_server_url or (
@@ -550,15 +594,67 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
 # ---------------------------------------------------------------------------
 
 
+def compute_global_cispo_denominators(
+    local_items: Sequence[tuple[Mapping[str, Any], Mapping[str, Any], float]],
+    *,
+    device: Any | None = None,
+    all_reduce_sum_fn: Callable[[list[float]], list[float]] | None = None,
+) -> tuple[float, float, float]:
+    """Compute global ``(Z_+, Z_-, active_tokens)`` across FSDP ranks via ``SUM`` all-reduce.
+
+    Intended to run BEFORE ``plan_grpo_waves(...)`` so every rank and wave shares identical
+    globally normalized CISPO positive/negative gradient denominators.
+    """
+    if local_items:
+        advs = [float(adv) for _p, _vc, adv in local_items]
+        r_masks = [float(vc.get("rollout_mask", 1.0)) for _p, vc, _adv in local_items]
+        a_masks: list[Sequence[int] | Sequence[float]] = []
+        for _p, vc, _adv in local_items:
+            raw_am = vc.get("assistant_mask")
+            if raw_am is None and vc.get("completion_mask") is not None:
+                raw_am = vc.get("completion_mask")
+            if raw_am is None:
+                raw_am = [1] * len(vc["token_ids"])
+            a_masks.append(raw_am)
+        local_z_pos, local_z_neg, local_active = compute_sign_balanced_denominators(
+            advs, r_masks, a_masks
+        )
+    else:
+        local_z_pos, local_z_neg, local_active = 0.0, 0.0, 0.0
+
+    local_vec = [float(local_z_pos), float(local_z_neg), float(local_active)]
+    if all_reduce_sum_fn is not None:
+        reduced = [float(x) for x in all_reduce_sum_fn(local_vec)]
+    else:
+        import torch
+        import torch.distributed as dist
+
+        if dist.is_available() and dist.is_initialized():
+            t = torch.tensor(local_vec, dtype=torch.float64, device=device)
+            dist.all_reduce(t, op=dist.ReduceOp.SUM)
+            reduced = [float(x) for x in t.tolist()]
+        else:
+            reduced = local_vec
+
+    if len(reduced) != 3:
+        raise ValueError(f"Expected 3 reduced CISPO denominators, got {len(reduced)}")
+    return float(reduced[0]), float(reduced[1]), float(reduced[2])
+
+
 def plan_grpo_waves(
     valid_items: Sequence[tuple[Mapping[str, Any], Mapping[str, Any], float]],
     world_size: int,
+    *,
+    z_pos: float | None = None,
+    z_neg: float | None = None,
+    global_active_tokens: float | None = None,
 ) -> list[list[dict[str, Any]]]:
     """Partition valid GRPO candidates into heterogeneous ``world_size``-wide FSDP2 waves.
 
     - Each wave has exactly ``world_size`` slots (one per FSDP rank).
     - Real slots carry ``is_real=True`` and ``loss_scale=float(world_size)`` so FSDP2's
-      ``1 / world_size`` gradient averaging yields the exact ``1 / (B * G)`` batch sum.
+      ``1 / world_size`` gradient averaging yields the exact ``1 / (B * G)`` batch sum
+      (or exact global CISPO ``1 / Z_+`` / ``1 / Z_-`` weighting).
     - Uneven tail waves (e.g. 8 candidates on ``world_size=6`` -> wave 1 has 2 real + 4 dummy)
       pad trailing slots with ``is_real=False``, ``loss_scale=0.0``, using the **shortest**
       real candidate as the dummy template so padded ranks execute identical FSDP2 & R3
@@ -592,10 +688,25 @@ def plan_grpo_waves(
             "token_ids": [int(t) for t in vc["token_ids"]],
             "old_logprobs": [float(x) for x in vc["old_logprobs"]],
             "advantage": float(adv) if is_real else 0.0,
+            "rollout_mask": float(vc.get("rollout_mask", 1.0)) if is_real else 0.0,
             "loss_scale": float(world_size) if is_real else 0.0,
             "routed_experts_path": vc.get("routed_experts_path"),
             "routed_experts_b64": vc.get("routed_experts_b64"),
         }
+        if z_pos is not None:
+            slot["z_pos"] = float(z_pos)
+        if z_neg is not None:
+            slot["z_neg"] = float(z_neg)
+        if global_active_tokens is not None:
+            slot["global_active_tokens"] = float(global_active_tokens)
+        if "prompt_ids" in vc and vc["prompt_ids"] is not None:
+            slot["prompt_ids"] = [int(t) for t in vc["prompt_ids"]]
+        if "rollout_policy_version" in vc and vc["rollout_policy_version"] is not None:
+            slot["rollout_policy_version"] = int(vc["rollout_policy_version"])
+        if "segment_idx" in vc and vc["segment_idx"] is not None:
+            slot["segment_idx"] = int(vc["segment_idx"])
+        if "trajectory_id" in vc and vc["trajectory_id"] is not None:
+            slot["trajectory_id"] = str(vc["trajectory_id"])
         if asst_mask is not None:
             slot["assistant_mask"] = [int(m) for m in asst_mask]
         if (
@@ -754,6 +865,25 @@ def build_node_grpo_identity(
     if bool(getattr(args, "allow_vision_lora", False)):
         identity["allow_vision_lora"] = True
         identity["vision_lora_scope"] = str(getattr(args, "vision_lora_scope", "merger"))
+    loss_mode_val = str(getattr(args, "loss_mode", "dr_grpo"))
+    if loss_mode_val != "dr_grpo":
+        identity["loss_mode"] = loss_mode_val
+        identity["clip_eps_low"] = float(getattr(args, "clip_eps_low", 0.20))
+        identity["clip_eps_high"] = float(getattr(args, "clip_eps_high", 0.30))
+    straggler_cutoff_val = float(getattr(args, "straggler_cutoff", 1.0))
+    if straggler_cutoff_val < 1.0:
+        identity["straggler_cutoff"] = straggler_cutoff_val
+    if bool(getattr(args, "async_prefetch", False)):
+        identity["async_prefetch"] = True
+    max_segments_val = int(getattr(args, "max_segments", 1))
+    if max_segments_val > 1:
+        identity["max_segments"] = max_segments_val
+        identity["compaction_window_tokens"] = int(getattr(args, "compaction_window_tokens", 32768))
+        if getattr(args, "compact_at_tokens", None) is not None:
+            identity["compact_at_tokens"] = int(getattr(args, "compact_at_tokens"))
+    max_resample_val = int(getattr(args, "max_resample_rounds", 0))
+    if max_resample_val > 0:
+        identity["max_resample_rounds"] = max_resample_val
     return identity
 
 
@@ -922,6 +1052,7 @@ def _render_node_grpo_prompt_and_flags(
             messages,
             reasoning_effort=reasoning_effort,
             clear_thinking=True,
+            tools=tool_declarations,
         )
     else:
         hf_prompt = render_family_chat_prompt(
@@ -942,6 +1073,97 @@ def _render_node_grpo_prompt_and_flags(
         )
     )
     return hf_prompt, prefilled_open, prefilled_text
+
+
+class VLLMRustClientPool:
+    """Thread-safe least-inflight pool & LoRA adapter broadcaster over >=1 ``VLLMRustClient``."""
+
+    def __init__(self, clients: Sequence[Any]) -> None:
+        client_list = list(clients)
+        if not client_list:
+            raise ValueError("VLLMRustClientPool requires at least one VLLMRustClient")
+        self.clients = client_list
+        self._pool = VLLMEndpointPool(client_list)
+        self.config = getattr(client_list[0], "config", None)
+
+    @property
+    def endpoint_pool(self) -> VLLMEndpointPool:
+        return self._pool
+
+    @property
+    def total_inflight(self) -> int:
+        return self._pool.total_inflight
+
+    def load_lora_adapter(
+        self,
+        adapter_name: str,
+        adapter_path: str | Path,
+        *,
+        load_inplace: bool = False,
+        inflight_rollouts: int | None = None,
+    ) -> list[Any]:
+        inflight = self.total_inflight if inflight_rollouts is None else int(inflight_rollouts)
+        assert_safe_lora_hot_reload(load_inplace=load_inplace, inflight_rollouts=inflight)
+        return [
+            client.load_lora_adapter(
+                adapter_name,
+                adapter_path,
+                load_inplace=load_inplace,
+            )
+            for client in self.clients
+        ]
+
+    def unload_lora_adapter(self, adapter_name: str) -> list[Any]:
+        return [client.unload_lora_adapter(adapter_name) for client in self.clients]
+
+    def probe_lora_hot_reload(self, *args: Any, **kwargs: Any) -> Any:
+        return self.clients[0].probe_lora_hot_reload(*args, **kwargs)
+
+    def generate_task(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        with self._pool.lease() as (_idx, client):
+            return client.generate_task(*args, **kwargs)
+
+    def generate_batch(
+        self,
+        tasks: Sequence[Mapping[str, Any]],
+        *,
+        max_concurrency: int | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        if len(self.clients) == 1:
+            return self.clients[0].generate_batch(tasks, max_concurrency=max_concurrency, **kwargs)
+        workers = max(1, min(int(max_concurrency or len(tasks)), len(tasks)))
+        t0 = time.monotonic()
+
+        def _run_one(item: tuple[int, Mapping[str, Any]]) -> dict[str, Any]:
+            idx, task = item
+            task_kwargs = dict(kwargs)
+            base_seed = task_kwargs.get("seed")
+            if base_seed is not None:
+                task_kwargs["seed"] = int(base_seed) + idx * 1009
+            return self.generate_task(task, **task_kwargs)
+
+        if workers == 1 or len(tasks) <= 1:
+            results = [_run_one((i, t)) for i, t in enumerate(tasks)]
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                results = list(pool.map(_run_one, enumerate(tasks)))
+        elapsed = time.monotonic() - t0
+        total_toks = sum(int(r.get("completion_tokens", 0)) for r in results)
+        return {
+            "tasks": results,
+            "elapsed_seconds": round(elapsed, 3),
+            "total_completion_tokens": total_toks,
+            "throughput_tok_per_s": round(total_toks / max(elapsed, 1e-6), 2),
+        }
+
+    def close(self) -> None:
+        for client in self.clients:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                close_fn()
 
 
 def run_node_multiturn_rollout_step(
@@ -972,6 +1194,13 @@ def run_node_multiturn_rollout_step(
     encode_tool_obs_fn: Callable[[str, Sequence[str | Path]], Sequence[int]] | None = None,
     load_routed_fn: Callable[[str], Any] | None = None,
     save_routed_fn: Callable[[str, Any], None] | None = None,
+    rollout_concurrency: int = 4,
+    straggler_cutoff: float = 1.0,
+    straggler_grace_seconds: float = 0.0,
+    compaction_window_tokens: int = 32768,
+    compact_at_tokens: int | None = None,
+    max_segments: int = 1,
+    per_rollout_async: bool = False,
 ) -> dict[str, Any]:
     """Execute single-turn or bounded multi-turn tool (+ visual observation) rollouts via ``VLLMRustClient``."""
     if max_turns < 1:
@@ -979,6 +1208,126 @@ def run_node_multiturn_rollout_step(
     adapter = (
         resolve_model_family(family) if family is not None else resolve_model_family("qwen4_moe")
     )
+
+    use_async_workers = bool(
+        per_rollout_async
+        or max_segments > 1
+        or compact_at_tokens is not None
+        or float(straggler_cutoff) < 1.0
+    )
+    if use_async_workers and (
+        max_turns > 1
+        or max_segments > 1
+        or float(straggler_cutoff) < 1.0
+        or compact_at_tokens is not None
+    ):
+        want_routed = bool(return_routed_experts and adapter.is_moe)
+        pool_obj = (
+            vllm_client.endpoint_pool
+            if isinstance(vllm_client, VLLMRustClientPool)
+            else VLLMEndpointPool([vllm_client])
+        )
+
+        def _rust_turn_fn(
+            req_payload: dict[str, Any], _ep_idx: int, ep_client: Any
+        ) -> dict[str, Any]:
+            task_entry = dict(req_payload["tasks"][0])
+            req_max_toks = int(req_payload["sampling"]["max_tokens"])
+            req_ipc = req_payload.get("routed_ipc_dir")
+            req_seed = req_payload.get("seed")
+            if hasattr(ep_client, "generate_task"):
+                v_task = ep_client.generate_task(
+                    task_entry,
+                    adapter_name=adapter_name,
+                    group_size=1,
+                    policy_version=policy_version,
+                    step=global_step,
+                    max_tokens=req_max_toks,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    reasoning_effort=reasoning_effort,
+                    stop_token_ids=stop_token_ids,
+                    return_routed_experts=want_routed,
+                    routed_ipc_dir=req_ipc if want_routed else None,
+                    seed=req_seed,
+                )
+                cand = v_task["candidates"][0]
+                return {
+                    "prompt_token_ids": v_task.get("prompt_token_ids"),
+                    "candidate": cand,
+                    "elapsed_seconds": float(v_task.get("elapsed_seconds", 0.0)),
+                    "output_tokens": int(
+                        v_task.get("completion_tokens", len(cand.get("token_ids", [])))
+                    ),
+                    "adapter_name": adapter_name,
+                }
+            resp = ep_client.generate_batch(
+                [task_entry],
+                adapter_name=adapter_name,
+                group_size=1,
+                policy_version=policy_version,
+                step=global_step,
+                max_tokens=req_max_toks,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                reasoning_effort=reasoning_effort,
+                stop_token_ids=stop_token_ids,
+                return_routed_experts=want_routed,
+                routed_ipc_dir=req_ipc if want_routed else None,
+                max_concurrency=1,
+                seed=req_seed,
+            )
+            v_task = resp["tasks"][0]
+            cand = v_task["candidates"][0]
+            return {
+                "prompt_token_ids": v_task.get("prompt_token_ids"),
+                "candidate": cand,
+                "elapsed_seconds": float(resp.get("elapsed_seconds", 0.0)),
+                "output_tokens": int(
+                    resp.get("total_completion_tokens", len(cand.get("token_ids", [])))
+                ),
+                "adapter_name": adapter_name,
+            }
+
+        async_resp = run_async_per_rollout_step(
+            rollout_turn_fn=_rust_turn_fn,
+            tool_executor=tool_executor,
+            tokenize_fn=tokenize_fn,
+            global_step=global_step,
+            policy_version=policy_version,
+            active_vllm_dir=None,
+            step_prompts=step_prompts,
+            reasoning_effort=reasoning_effort,
+            group_size=group_size,
+            seed=seed,
+            r3_mode="replay" if want_routed else "off",
+            step_ipc_dir=step_ipc_dir,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            max_tokens=max_tokens,
+            max_length=max_length,
+            max_turns=max_turns,
+            rollout_concurrency=rollout_concurrency,
+            straggler_cutoff=straggler_cutoff,
+            straggler_grace_seconds=straggler_grace_seconds,
+            compaction_window_tokens=compaction_window_tokens,
+            compact_at_tokens=compact_at_tokens,
+            max_segments=max_segments,
+            family=adapter,
+            enable_thinking=enable_thinking,
+            processor=processor,
+            encode_tool_obs_fn=encode_tool_obs_fn,
+            load_routed_fn=load_routed_fn,
+            save_routed_fn=save_routed_fn,
+            endpoint_pool=pool_obj,
+        )
+        async_resp.setdefault(
+            "total_completion_tokens", int(async_resp.get("total_output_tokens", 0))
+        )
+        return async_resp
 
     turn0_tasks: list[dict[str, Any]] = []
     for p in step_prompts:
@@ -1074,454 +1423,506 @@ def run_node_multiturn_rollout_step(
         )
 
     trajs: list[list[dict[str, Any]]] = []
-    for t_idx, (prompt_info, v_task) in enumerate(zip(step_prompts, v_tasks0, strict=True)):
-        init_prompt_ids = v_task.get("prompt_token_ids") or prompt_info.get("prompt_ids")
-        if not init_prompt_ids:
-            raise RuntimeError(
-                f"Task {prompt_info['id']} missing prompt_token_ids for node multi-turn RL"
-            )
-        init_prompt_ids = [int(tok) for tok in init_prompt_ids]
-        if prompt_info.get("prompt_ids") is not None:
-            verify_prompt_token_alignment(init_prompt_ids, prompt_info["prompt_ids"])
-
-        init_img_paths: list[str] = []
-        raw_p_imgs = prompt_info.get("image_paths")
-        if isinstance(raw_p_imgs, Sequence) and not isinstance(raw_p_imgs, (str, bytes)):
-            init_img_paths = [str(p) for p in raw_p_imgs if p is not None and str(p)]
-        elif prompt_info.get("image_path"):
-            init_img_paths = [str(prompt_info["image_path"])]
-
-        base_messages: list[dict[str, Any]] = []
-        if prompt_info.get("system_prompt") is not None:
-            base_messages.append({"role": "system", "content": str(prompt_info["system_prompt"])})
-        if init_img_paths:
-            user_content: Any = [
-                *[
-                    {"type": "image_url", "image_url": {"url": encode_image_data_url(image_path=p)}}
-                    for p in init_img_paths
-                ],
-                {"type": "text", "text": str(prompt_info["prompt_text"])},
-            ]
-        else:
-            user_content = str(prompt_info["prompt_text"])
-        base_messages.append({"role": "user", "content": user_content})
-
-        task_trajs: list[dict[str, Any]] = []
-        for c_idx, cand0 in enumerate(v_task["candidates"]):
-            toks0 = [int(tok) for tok in cand0["token_ids"]]
-            lps0 = [float(lp) for lp in cand0["old_logprobs"]]
-            raw0 = str(cand0.get("raw_text") or "")
-            routed_segs: list[tuple[int, int, str]] = []
-            if want_routed and cand0.get("routed_experts_path"):
-                routed_segs.append(
-                    (len(init_prompt_ids), len(toks0), str(cand0["routed_experts_path"]))
-                )
-            task_trajs.append(
-                {
-                    "task_idx": t_idx,
-                    "cand_idx": c_idx,
-                    "task_id": str(prompt_info["id"]),
-                    "candidate_id": str(cand0["candidate_id"]),
-                    "image_paths": list(init_img_paths),
-                    "tool_image_paths": [],
-                    "tool_declarations": prompt_info.get("tool_declarations"),
-                    "prefilled_open": bool(prompt_info.get("prefilled_open", False)),
-                    "prefilled_text": bool(prompt_info.get("prefilled_text", False)),
-                    "messages": [dict(m) for m in base_messages],
-                    "initial_prompt_ids": list(init_prompt_ids),
-                    "cur_prompt_ids": list(init_prompt_ids) + list(toks0),
-                    "rollout_token_ids": list(toks0),
-                    "assistant_mask": [1] * len(toks0),
-                    "old_logprobs": list(lps0),
-                    "routed_segments": routed_segs,
-                    "last_turn_cand": dict(cand0),
-                    "full_raw_chunks": [raw0],
-                    "turns": [
-                        {
-                            "turn": 0,
-                            "token_count": len(toks0),
-                            "finish_reason": cand0.get("finish_reason"),
-                            "raw_text": raw0,
-                            "tool_call": None,
-                            "tool_response": None,
-                        }
-                    ],
-                    "tool_calls_executed": 0,
-                    "stop_reason": None,
-                    "active": True,
-                    "next_max_tokens": max_tokens,
-                }
-            )
-        trajs.append(task_trajs)
-
-    think_enabled = adapter.resolve_enable_thinking(
-        enable_thinking=enable_thinking,
-        reasoning_effort=reasoning_effort,
+    can_open_session = tool_executor is not None and callable(
+        getattr(tool_executor, "open_session", None)
     )
 
-    for turn in range(max_turns):
-        continuations: list[dict[str, Any]] = []
-        for task_trajs in trajs:
-            for traj in task_trajs:
-                if not traj["active"]:
-                    continue
-                last_cand = traj["last_turn_cand"]
-                last_raw = str(last_cand.get("raw_text") or "")
-                finish_reason = last_cand.get("finish_reason")
-                if finish_reason == "length" or last_cand.get("truncated_in_thinking"):
-                    traj["active"] = False
-                    traj["stop_reason"] = "length"
-                    continue
+    def _close_traj_session(traj: dict[str, Any]) -> None:
+        sid = traj.get("session_id")
+        if sid is not None:
+            traj["session_id"] = None
+            _close_session_safe(tool_executor, sid)
 
-                last_toks = last_cand.get("token_ids") or []
-                raw_for_parse = last_raw
-                if adapter.name == "qwen4_moe" and processor is not None and last_toks:
-                    tok_dec = getattr(processor, "tokenizer", processor)
-                    if callable(getattr(tok_dec, "decode", None)):
-                        try:
-                            decoded_raw = str(
-                                tok_dec.decode(
-                                    [int(t) for t in last_toks], skip_special_tokens=False
+    try:
+        for t_idx, (prompt_info, v_task) in enumerate(zip(step_prompts, v_tasks0, strict=True)):
+            init_prompt_ids = v_task.get("prompt_token_ids") or prompt_info.get("prompt_ids")
+            if not init_prompt_ids:
+                raise RuntimeError(
+                    f"Task {prompt_info['id']} missing prompt_token_ids for node multi-turn RL"
+                )
+            init_prompt_ids = [int(tok) for tok in init_prompt_ids]
+            if prompt_info.get("prompt_ids") is not None:
+                verify_prompt_token_alignment(init_prompt_ids, prompt_info["prompt_ids"])
+
+            init_img_paths: list[str] = []
+            raw_p_imgs = prompt_info.get("image_paths")
+            if isinstance(raw_p_imgs, Sequence) and not isinstance(raw_p_imgs, (str, bytes)):
+                init_img_paths = [str(p) for p in raw_p_imgs if p is not None and str(p)]
+            elif prompt_info.get("image_path"):
+                init_img_paths = [str(prompt_info["image_path"])]
+
+            base_messages: list[dict[str, Any]] = []
+            if prompt_info.get("system_prompt") is not None:
+                base_messages.append(
+                    {"role": "system", "content": str(prompt_info["system_prompt"])}
+                )
+            if init_img_paths:
+                user_content: Any = [
+                    *[
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": encode_image_data_url(image_path=p)},
+                        }
+                        for p in init_img_paths
+                    ],
+                    {"type": "text", "text": str(prompt_info["prompt_text"])},
+                ]
+            else:
+                user_content = str(prompt_info["prompt_text"])
+            base_messages.append({"role": "user", "content": user_content})
+
+            task_trajs: list[dict[str, Any]] = []
+            for c_idx, cand0 in enumerate(v_task["candidates"]):
+                toks0 = [int(tok) for tok in cand0["token_ids"]]
+                lps0 = [float(lp) for lp in cand0["old_logprobs"]]
+                raw0 = str(cand0.get("raw_text") or "")
+                routed_segs: list[tuple[int, int, str]] = []
+                if want_routed and cand0.get("routed_experts_path"):
+                    routed_segs.append(
+                        (len(init_prompt_ids), len(toks0), str(cand0["routed_experts_path"]))
+                    )
+                cand_id = str(cand0["candidate_id"])
+                session_id: str | None = None
+                if can_open_session:
+                    raw_sid = tool_executor.open_session(
+                        task_id=str(prompt_info["id"]),
+                        metadata={
+                            "candidate_id": cand_id,
+                            "step": global_step,
+                            "cand_idx": c_idx,
+                        },
+                    )
+                    if isinstance(raw_sid, Mapping):
+                        raw_sid = raw_sid.get("session_id")
+                    if raw_sid is not None and str(raw_sid):
+                        session_id = str(raw_sid)
+                task_trajs.append(
+                    {
+                        "task_idx": t_idx,
+                        "cand_idx": c_idx,
+                        "task_id": str(prompt_info["id"]),
+                        "candidate_id": cand_id,
+                        "session_id": session_id,
+                        "image_paths": list(init_img_paths),
+                        "tool_image_paths": [],
+                        "tool_declarations": prompt_info.get("tool_declarations"),
+                        "prefilled_open": bool(prompt_info.get("prefilled_open", False)),
+                        "prefilled_text": bool(prompt_info.get("prefilled_text", False)),
+                        "messages": [dict(m) for m in base_messages],
+                        "initial_prompt_ids": list(init_prompt_ids),
+                        "cur_prompt_ids": list(init_prompt_ids) + list(toks0),
+                        "rollout_token_ids": list(toks0),
+                        "assistant_mask": [1] * len(toks0),
+                        "old_logprobs": list(lps0),
+                        "routed_segments": routed_segs,
+                        "last_turn_cand": dict(cand0),
+                        "full_raw_chunks": [raw0],
+                        "turns": [
+                            {
+                                "turn": 0,
+                                "token_count": len(toks0),
+                                "finish_reason": cand0.get("finish_reason"),
+                                "raw_text": raw0,
+                                "tool_call": None,
+                                "tool_response": None,
+                            }
+                        ],
+                        "tool_calls_executed": 0,
+                        "stop_reason": None,
+                        "active": True,
+                        "next_max_tokens": max_tokens,
+                    }
+                )
+            trajs.append(task_trajs)
+
+        think_enabled = adapter.resolve_enable_thinking(
+            enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
+        )
+
+        for turn in range(max_turns):
+            continuations: list[dict[str, Any]] = []
+            for task_trajs in trajs:
+                for traj in task_trajs:
+                    if not traj["active"]:
+                        continue
+                    last_cand = traj["last_turn_cand"]
+                    last_raw = str(last_cand.get("raw_text") or "")
+                    finish_reason = last_cand.get("finish_reason")
+                    if finish_reason == "length" or last_cand.get("truncated_in_thinking"):
+                        traj["active"] = False
+                        traj["stop_reason"] = "length"
+                        _close_traj_session(traj)
+                        continue
+
+                    last_toks = last_cand.get("token_ids") or []
+                    raw_for_parse = last_raw
+                    if adapter.name == "qwen4_moe" and processor is not None and last_toks:
+                        tok_dec = getattr(processor, "tokenizer", processor)
+                        if callable(getattr(tok_dec, "decode", None)):
+                            try:
+                                decoded_raw = str(
+                                    tok_dec.decode(
+                                        [int(t) for t in last_toks], skip_special_tokens=False
+                                    )
                                 )
-                            )
-                            if decoded_raw:
-                                raw_for_parse = decoded_raw
-                        except Exception:  # noqa: BLE001
-                            pass
+                                if decoded_raw:
+                                    raw_for_parse = decoded_raw
+                            except Exception:  # noqa: BLE001
+                                pass
 
-                if adapter.name == "qwen4_moe":
                     calls = adapter.parse_tool_calls(
                         raw_for_parse,
                         prefilled_open_think=bool(traj.get("prefilled_open", False)),
                     )
-                else:
-                    single_call = adapter.parse_tool_call(
-                        raw_for_parse,
-                        prefilled_open_think=bool(traj.get("prefilled_open", False)),
-                    )
-                    calls = [single_call] if single_call is not None else []
-                if not calls:
-                    traj["active"] = False
-                    traj["stop_reason"] = "final_answer"
-                    continue
-                if any(not c.complete for c in calls):
-                    traj["active"] = False
-                    traj["stop_reason"] = "truncated_tool_call"
-                    continue
+                    if not calls:
+                        traj["active"] = False
+                        traj["stop_reason"] = "final_answer"
+                        _close_traj_session(traj)
+                        continue
+                    if any(not c.complete for c in calls):
+                        traj["active"] = False
+                        traj["stop_reason"] = "truncated_tool_call"
+                        _close_traj_session(traj)
+                        continue
 
-                call = calls[0]
-                traj["turns"][-1]["tool_call"] = {
-                    "name": call.name,
-                    "args": call.args if call.valid_json else {},
-                    "raw_args": call.raw_args,
-                    "valid_json": call.valid_json,
-                }
-                if turn + 1 >= max_turns:
-                    traj["active"] = False
-                    traj["stop_reason"] = "max_turns"
-                    continue
-
-                all_obs_images: list[Path] = []
-                tool_msg_parts: list[str] = []
-                tool_turn_msgs: list[dict[str, Any]] = []
-                asst_tc_specs: list[dict[str, Any]] = []
-                any_done = False
-                last_tool_resp: dict[str, Any] = {}
-
-                for c_idx_in_turn, cur_call in enumerate(calls):
-                    tc_id = f"call_{traj['candidate_id']}_t{turn}_{c_idx_in_turn}"
-                    asst_tc_specs.append(
-                        {
-                            "id": tc_id,
-                            "type": "function",
-                            "function": {
-                                "name": cur_call.name,
-                                "arguments": json.dumps(
-                                    cur_call.args if cur_call.valid_json else {},
-                                    ensure_ascii=False,
-                                ),
-                            },
-                        }
-                    )
-                    if not cur_call.valid_json:
-                        tool_resp = {
-                            "ok": False,
-                            "output": f"Invalid tool JSON arguments: {cur_call.parse_error}",
-                            "done": False,
-                        }
-                    else:
-                        try:
-                            tool_resp = _invoke_tool_callback(
-                                tool_executor,
-                                tool_name=cur_call.name,
-                                args=cur_call.args,
-                                task_id=traj["task_id"],
-                                turn=turn,
-                            )
-                        except Exception as exc:
-                            if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower():
-                                tool_resp = {
-                                    "ok": False,
-                                    "output": f"Tool execution timed out: {exc}",
-                                    "done": False,
-                                }
-                            else:
-                                raise
-                    obs_images = materialize_tool_response_images(
-                        tool_resp,
-                        scratch_dir=step_ipc_dir / "tool_images",
-                        prefix=f"{traj['candidate_id']}_t{turn}_{c_idx_in_turn}",
-                    )
-                    all_obs_images.extend(obs_images)
-                    traj["tool_calls_executed"] += 1
-                    last_tool_resp = dict(tool_resp)
-                    if tool_resp.get("done"):
-                        any_done = True
-
-                    is_last_call = c_idx_in_turn == len(calls) - 1
-                    part_msg = adapter.format_tool_response(
-                        cur_call.name,
-                        tool_resp["output"],
-                        is_error=False,
-                        image_count=len(obs_images),
-                        enable_thinking=think_enabled,
-                        include_image_pad=False,
-                    )
-                    if not is_last_call and adapter.name == "qwen4_moe":
-                        asst_hdr = "<|im_start|>assistant\n"
-                        if asst_hdr in part_msg:
-                            part_msg = part_msg.split(asst_hdr, 1)[0]
-                    tool_msg_parts.append(part_msg)
-
-                    obs_part_strs = [str(p) for p in obs_images]
-                    if obs_part_strs:
-                        tool_content: Any = [
-                            *[
-                                {
-                                    "type": "image_url",
-                                    "image_url": {"url": encode_image_data_url(image_path=p)},
-                                }
-                                for p in obs_part_strs
-                            ],
-                            {"type": "text", "text": str(tool_resp["output"])},
-                        ]
-                    else:
-                        tool_content = str(tool_resp["output"])
-                    t_msg_dict: dict[str, Any] = {
-                        "role": "tool",
-                        "name": cur_call.name,
-                        "content": tool_content,
+                    call = calls[0]
+                    traj["turns"][-1]["tool_call"] = {
+                        "name": call.name,
+                        "args": call.args if call.valid_json else {},
+                        "raw_args": call.raw_args,
+                        "valid_json": call.valid_json,
                     }
-                    if adapter.name == "qwen4_moe":
-                        t_msg_dict["tool_call_id"] = tc_id
-                    tool_turn_msgs.append(t_msg_dict)
+                    if turn + 1 >= max_turns:
+                        traj["active"] = False
+                        traj["stop_reason"] = "max_turns"
+                        _close_traj_session(traj)
+                        continue
 
-                traj["turns"][-1]["tool_response"] = {
-                    **last_tool_resp,
-                    **(
-                        {"materialized_images": [str(p) for p in all_obs_images]}
-                        if all_obs_images
-                        else {}
-                    ),
-                }
-                tool_msg = "".join(tool_msg_parts)
-                ended_with_im_end = raw_for_parse.rstrip(" ").endswith("<|im_end|>") or (
-                    bool(last_toks) and int(last_toks[-1]) in adapter.stop_token_ids
-                )
-                if (
-                    adapter.name in ("qwen4_moe", "qwen3_5", "qwen3_5_moe")
-                    and ended_with_im_end
-                    and not raw_for_parse.endswith("\n")
-                    and tool_msg.startswith("<|im_start|>")
-                ):
-                    tool_msg = "\n" + tool_msg
-                traj["full_raw_chunks"].append(tool_msg)
+                    all_obs_images: list[Path] = []
+                    tool_msg_parts: list[str] = []
+                    tool_turn_msgs: list[dict[str, Any]] = []
+                    asst_tc_specs: list[dict[str, Any]] = []
+                    any_done = False
+                    last_tool_resp: dict[str, Any] = {}
 
-                if any_done:
-                    traj["active"] = False
-                    traj["stop_reason"] = "tool_done"
-                    if not traj["last_turn_cand"].get("final_text"):
-                        traj["last_turn_cand"]["final_text"] = last_tool_resp["output"]
-                        traj["last_turn_cand"]["completion"] = last_tool_resp["output"]
-                    continue
-
-                if all_obs_images:
-                    if encode_tool_obs_fn is not None:
-                        tool_token_ids = [
-                            int(tok) for tok in encode_tool_obs_fn(tool_msg, all_obs_images)
-                        ]
-                    else:
-                        tool_token_ids = encode_visual_tool_observation(
-                            tool_msg,
-                            all_obs_images,
-                            processor=processor,
-                            tokenize_fn=tokenize_fn,
+                    for c_idx_in_turn, cur_call in enumerate(calls):
+                        tc_id = f"call_{traj['candidate_id']}_t{turn}_{c_idx_in_turn}"
+                        asst_tc_specs.append(
+                            {
+                                "id": tc_id,
+                                "type": "function",
+                                "function": {
+                                    "name": cur_call.name,
+                                    "arguments": json.dumps(
+                                        cur_call.args if cur_call.valid_json else {},
+                                        ensure_ascii=False,
+                                    ),
+                                },
+                            }
                         )
-                else:
-                    tool_token_ids = [int(tok) for tok in tokenize_fn(tool_msg)]
-                if not tool_token_ids:
-                    raise RuntimeError(
-                        f"Tokenizer produced zero tokens for tool output of {call.name!r}"
-                    )
-                next_prompt_len = (
-                    len(traj["initial_prompt_ids"])
-                    + len(traj["rollout_token_ids"])
-                    + len(tool_token_ids)
-                )
-                if next_prompt_len >= max_length:
-                    traj["active"] = False
-                    traj["stop_reason"] = "max_length"
-                    continue
+                        if not cur_call.valid_json:
+                            tool_resp = {
+                                "ok": False,
+                                "output": f"Invalid tool JSON arguments: {cur_call.parse_error}",
+                                "done": False,
+                            }
+                        else:
+                            try:
+                                tool_resp = _invoke_tool_callback(
+                                    tool_executor,
+                                    tool_name=cur_call.name,
+                                    args=cur_call.args,
+                                    task_id=traj["task_id"],
+                                    turn=turn,
+                                    session_id=traj.get("session_id"),
+                                )
+                            except Exception as exc:
+                                if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower():
+                                    tool_resp = {
+                                        "ok": False,
+                                        "output": f"Tool execution timed out: {exc}",
+                                        "done": False,
+                                    }
+                                else:
+                                    raise
+                        obs_images = materialize_tool_response_images(
+                            tool_resp,
+                            scratch_dir=step_ipc_dir / "tool_images",
+                            prefix=f"{traj['candidate_id']}_t{turn}_{c_idx_in_turn}",
+                        )
+                        all_obs_images.extend(obs_images)
+                        traj["tool_calls_executed"] += 1
+                        last_tool_resp = dict(tool_resp)
+                        if tool_resp.get("done"):
+                            any_done = True
 
-                obs_strs = [str(p) for p in all_obs_images]
-                will_have_images = bool(traj["image_paths"] or obs_strs)
-                if adapter.name == "qwen4_moe":
-                    parsed_prev = adapter.parse_thinking_trace(
-                        raw_for_parse,
-                        prefilled_open=bool(traj.get("prefilled_open", False)),
-                    )
-                    vis_prefix = parsed_prev.final_text.split("<tool_call>")[0].strip()
-                    asst_turn_msg: dict[str, Any] = {
-                        "role": "assistant",
-                        "content": vis_prefix,
-                        "tool_calls": asst_tc_specs,
+                        is_last_call = c_idx_in_turn == len(calls) - 1
+                        part_msg = adapter.format_tool_response(
+                            cur_call.name,
+                            tool_resp["output"],
+                            is_error=False,
+                            image_count=len(obs_images),
+                            enable_thinking=think_enabled,
+                            include_image_pad=False,
+                        )
+                        if not is_last_call:
+                            if adapter.name == "qwen4_moe":
+                                asst_hdr = "<|im_start|>assistant\n"
+                                if asst_hdr in part_msg:
+                                    part_msg = part_msg.split(asst_hdr, 1)[0]
+                            elif adapter.name.startswith("glm5"):
+                                asst_hdr = "<|assistant|>\n"
+                                if asst_hdr in part_msg:
+                                    part_msg = part_msg.split(asst_hdr, 1)[0]
+                        tool_msg_parts.append(part_msg)
+
+                        obs_part_strs = [str(p) for p in obs_images]
+                        if obs_part_strs:
+                            tool_content: Any = [
+                                *[
+                                    {
+                                        "type": "image_url",
+                                        "image_url": {"url": encode_image_data_url(image_path=p)},
+                                    }
+                                    for p in obs_part_strs
+                                ],
+                                {"type": "text", "text": str(tool_resp["output"])},
+                            ]
+                        else:
+                            tool_content = str(tool_resp["output"])
+                        t_msg_dict: dict[str, Any] = {
+                            "role": "tool",
+                            "name": cur_call.name,
+                            "content": tool_content,
+                        }
+                        if adapter.name in ("qwen4_moe", "glm5_next") or adapter.is_inkling:
+                            t_msg_dict["tool_call_id"] = tc_id
+                        tool_turn_msgs.append(t_msg_dict)
+
+                    traj["turns"][-1]["tool_response"] = {
+                        **last_tool_resp,
+                        **(
+                            {"materialized_images": [str(p) for p in all_obs_images]}
+                            if all_obs_images
+                            else {}
+                        ),
                     }
-                    if parsed_prev.thinking_text:
-                        asst_turn_msg["reasoning_content"] = parsed_prev.thinking_text
-                    # Multimodal Qwen4 continuations go through `/v1/chat/completions`, which
-                    # re-renders `tool_calls` using special `<tool_call>` tokens (248058/248059)
-                    # and canonical JSON formatting (e.g. `0.80 -> 0.8`). Pre-verify exact token
-                    # equality with the native Qwen4 chat template so a rare non-canonical float
-                    # or boundary whitespace in one rollout cleanly ends only that trajectory
-                    # instead of failing strict prompt-token alignment for the whole batch.
+                    tool_msg = "".join(tool_msg_parts)
+                    ended_with_im_end = raw_for_parse.rstrip(" ").endswith("<|im_end|>") or (
+                        bool(last_toks) and int(last_toks[-1]) in adapter.stop_token_ids
+                    )
                     if (
-                        will_have_images
-                        and processor is not None
-                        and is_native_qwen4_processor(processor)
+                        adapter.name in ("qwen4_moe", "qwen3_5", "qwen3_5_moe")
+                        and ended_with_im_end
+                        and not raw_for_parse.endswith("\n")
+                        and tool_msg.startswith("<|im_start|>")
                     ):
-                        _probe_prefix = encode_qwen4_chat_tokens(
-                            processor,
-                            [{"role": "user", "content": ""}],
-                            reasoning_effort=reasoning_effort,
-                            enable_thinking=think_enabled,
-                            add_generation_prompt=True,
+                        tool_msg = "\n" + tool_msg
+                    traj["full_raw_chunks"].append(tool_msg)
+
+                    if any_done:
+                        traj["active"] = False
+                        traj["stop_reason"] = "tool_done"
+                        if not traj["last_turn_cand"].get("final_text"):
+                            traj["last_turn_cand"]["final_text"] = last_tool_resp["output"]
+                            traj["last_turn_cand"]["completion"] = last_tool_resp["output"]
+                        _close_traj_session(traj)
+                        continue
+
+                    if all_obs_images:
+                        if encode_tool_obs_fn is not None:
+                            tool_token_ids = [
+                                int(tok) for tok in encode_tool_obs_fn(tool_msg, all_obs_images)
+                            ]
+                        else:
+                            tool_token_ids = encode_visual_tool_observation(
+                                tool_msg,
+                                all_obs_images,
+                                processor=processor,
+                                tokenize_fn=tokenize_fn,
+                            )
+                    else:
+                        tool_token_ids = [int(tok) for tok in tokenize_fn(tool_msg)]
+                    if not tool_token_ids:
+                        raise RuntimeError(
+                            f"Tokenizer produced zero tokens for tool output of {call.name!r}"
                         )
-                        _probe_full = encode_qwen4_chat_tokens(
-                            processor,
-                            [{"role": "user", "content": ""}, asst_turn_msg],
-                            reasoning_effort=reasoning_effort,
-                            enable_thinking=think_enabled,
-                            add_generation_prompt=False,
-                        )
-                        if _probe_full[: len(_probe_prefix)] == _probe_prefix:
-                            _expected_asst_ids = list(_probe_full[len(_probe_prefix) :])
-                            if (
-                                _expected_asst_ids
-                                and _expected_asst_ids[-1] == 198
-                                and (not last_toks or int(last_toks[-1]) != 198)
-                            ):
-                                _expected_asst_ids = _expected_asst_ids[:-1]
-                            if [int(t) for t in last_toks] != _expected_asst_ids:
-                                traj["full_raw_chunks"].pop()
-                                traj["active"] = False
-                                traj["stop_reason"] = "multimodal_toolcall_noncanonical"
-                                continue
-                    if obs_strs:
-                        traj["image_paths"].extend(obs_strs)
-                        traj["tool_image_paths"].extend(obs_strs)
-                    traj["messages"].append(asst_turn_msg)
-                else:
-                    if obs_strs:
-                        traj["image_paths"].extend(obs_strs)
-                        traj["tool_image_paths"].extend(obs_strs)
-                    traj["messages"].append({"role": "assistant", "content": last_raw})
-                traj["messages"].extend(tool_turn_msgs)
+                    next_prompt_len = (
+                        len(traj["initial_prompt_ids"])
+                        + len(traj["rollout_token_ids"])
+                        + len(tool_token_ids)
+                    )
+                    if next_prompt_len >= max_length:
+                        traj["active"] = False
+                        traj["stop_reason"] = "max_length"
+                        _close_traj_session(traj)
+                        continue
 
-                traj["rollout_token_ids"].extend(tool_token_ids)
-                traj["assistant_mask"].extend([0] * len(tool_token_ids))
-                traj["old_logprobs"].extend([0.0] * len(tool_token_ids))
-                traj["cur_prompt_ids"] = traj["initial_prompt_ids"] + traj["rollout_token_ids"]
-                traj["next_max_tokens"] = min(max_tokens, max_length - next_prompt_len)
-                continuations.append(traj)
+                    obs_strs = [str(p) for p in all_obs_images]
+                    will_have_images = bool(traj["image_paths"] or obs_strs)
+                    if adapter.name in ("qwen4_moe", "glm5_next") or adapter.is_inkling:
+                        if adapter.is_inkling:
+                            parsed_prev = adapter.parse_thinking_trace(
+                                raw_for_parse,
+                                prefilled_text=bool(traj.get("prefilled_text", False)),
+                            )
+                            vis_prefix = parsed_prev.final_text.strip()
+                        else:
+                            parsed_prev = adapter.parse_thinking_trace(
+                                raw_for_parse,
+                                prefilled_open=bool(traj.get("prefilled_open", False)),
+                            )
+                            vis_prefix = parsed_prev.final_text.split("<tool_call>")[0].strip()
+                        asst_turn_msg: dict[str, Any] = {
+                            "role": "assistant",
+                            "content": vis_prefix,
+                            "tool_calls": asst_tc_specs,
+                        }
+                        if parsed_prev.thinking_text:
+                            asst_turn_msg["reasoning_content"] = parsed_prev.thinking_text
+                        # Multimodal Qwen4 continuations go through `/v1/chat/completions`, which
+                        # re-renders `tool_calls` using special `<tool_call>` tokens (248058/248059)
+                        # and canonical JSON formatting (e.g. `0.80 -> 0.8`). Pre-verify exact token
+                        # equality with the native Qwen4 chat template so a rare non-canonical float
+                        # or boundary whitespace in one rollout cleanly ends only that trajectory
+                        # instead of failing strict prompt-token alignment for the whole batch.
+                        if (
+                            adapter.name == "qwen4_moe"
+                            and will_have_images
+                            and processor is not None
+                            and is_native_qwen4_processor(processor)
+                        ):
+                            _probe_prefix = encode_qwen4_chat_tokens(
+                                processor,
+                                [{"role": "user", "content": ""}],
+                                reasoning_effort=reasoning_effort,
+                                enable_thinking=think_enabled,
+                                add_generation_prompt=True,
+                            )
+                            _probe_full = encode_qwen4_chat_tokens(
+                                processor,
+                                [{"role": "user", "content": ""}, asst_turn_msg],
+                                reasoning_effort=reasoning_effort,
+                                enable_thinking=think_enabled,
+                                add_generation_prompt=False,
+                            )
+                            if _probe_full[: len(_probe_prefix)] == _probe_prefix:
+                                _expected_asst_ids = list(_probe_full[len(_probe_prefix) :])
+                                if (
+                                    _expected_asst_ids
+                                    and _expected_asst_ids[-1] == 198
+                                    and (not last_toks or int(last_toks[-1]) != 198)
+                                ):
+                                    _expected_asst_ids = _expected_asst_ids[:-1]
+                                if [int(t) for t in last_toks] != _expected_asst_ids:
+                                    traj["full_raw_chunks"].pop()
+                                    traj["active"] = False
+                                    traj["stop_reason"] = "multimodal_toolcall_noncanonical"
+                                    _close_traj_session(traj)
+                                    continue
+                        if obs_strs:
+                            traj["image_paths"].extend(obs_strs)
+                            traj["tool_image_paths"].extend(obs_strs)
+                        traj["messages"].append(asst_turn_msg)
+                    else:
+                        if obs_strs:
+                            traj["image_paths"].extend(obs_strs)
+                            traj["tool_image_paths"].extend(obs_strs)
+                        traj["messages"].append({"role": "assistant", "content": last_raw})
+                    traj["messages"].extend(tool_turn_msgs)
 
-        if not continuations or turn + 1 >= max_turns:
-            break
+                    traj["rollout_token_ids"].extend(tool_token_ids)
+                    traj["assistant_mask"].extend([0] * len(tool_token_ids))
+                    traj["old_logprobs"].extend([0.0] * len(tool_token_ids))
+                    traj["cur_prompt_ids"] = traj["initial_prompt_ids"] + traj["rollout_token_ids"]
+                    traj["next_max_tokens"] = min(max_tokens, max_length - next_prompt_len)
+                    continuations.append(traj)
 
-        next_turn = turn + 1
-        turn_ipc_dir = step_ipc_dir / f"turn_{next_turn:02d}"
-        cont_tasks: list[dict[str, Any]] = []
-        for traj in continuations:
-            traj_imgs = list(traj["image_paths"])
-            cont_entry: dict[str, Any] = {
-                "task_id": f"{traj['candidate_id']}::turn{next_turn}",
-                "expected_prompt_token_ids": list(traj["cur_prompt_ids"]),
-                "max_tokens": int(traj["next_max_tokens"]),
-                "prefilled_open": bool(traj["prefilled_open"]),
-                "prefilled_text": bool(traj["prefilled_text"]),
-            }
-            if traj_imgs:
-                cont_entry["messages"] = list(traj["messages"])
-                cont_entry["image_paths"] = traj_imgs
-                if traj.get("tool_declarations"):
-                    cont_entry["tool_declarations"] = traj["tool_declarations"]
-            else:
-                cont_entry["prompt_token_ids"] = list(traj["cur_prompt_ids"])
-            cont_tasks.append(cont_entry)
+            if not continuations or turn + 1 >= max_turns:
+                break
 
-        turn_resp = vllm_client.generate_batch(
-            cont_tasks,
-            adapter_name=adapter_name,
-            group_size=1,
-            policy_version=policy_version,
-            step=global_step,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            reasoning_effort=reasoning_effort,
-            stop_token_ids=stop_token_ids,
-            return_routed_experts=want_routed,
-            routed_ipc_dir=turn_ipc_dir if want_routed else None,
-            max_concurrency=max_concurrency,
-            seed=seed + next_turn * 1009,
-        )
-        total_elapsed += float(turn_resp.get("elapsed_seconds", 0.0))
-        total_out_tokens += int(turn_resp.get("total_completion_tokens", 0))
-        v_cont_tasks = turn_resp["tasks"]
-        if len(v_cont_tasks) != len(continuations):
-            raise RuntimeError(
-                f"Turn {next_turn} continuation count mismatch: "
-                f"expected {len(continuations)}, got {len(v_cont_tasks)}"
-            )
-        for traj, v_cont in zip(continuations, v_cont_tasks, strict=True):
-            if v_cont.get("prompt_token_ids") is not None:
-                verify_prompt_token_alignment(v_cont["prompt_token_ids"], traj["cur_prompt_ids"])
-            cand_t = v_cont["candidates"][0]
-            toks_t = [int(tok) for tok in cand_t["token_ids"]]
-            lps_t = [float(lp) for lp in cand_t["old_logprobs"]]
-            raw_t = str(cand_t.get("raw_text") or "")
-            prompt_len_t = len(traj["cur_prompt_ids"])
-
-            traj["rollout_token_ids"].extend(toks_t)
-            traj["assistant_mask"].extend([1] * len(toks_t))
-            traj["old_logprobs"].extend(lps_t)
-            traj["cur_prompt_ids"] = traj["initial_prompt_ids"] + traj["rollout_token_ids"]
-            traj["full_raw_chunks"].append(raw_t)
-            traj["last_turn_cand"] = dict(cand_t)
-            if want_routed and cand_t.get("routed_experts_path"):
-                traj["routed_segments"].append(
-                    (prompt_len_t, len(toks_t), str(cand_t["routed_experts_path"]))
-                )
-            traj["turns"].append(
-                {
-                    "turn": next_turn,
-                    "token_count": len(toks_t),
-                    "finish_reason": cand_t.get("finish_reason"),
-                    "raw_text": raw_t,
-                    "tool_call": None,
-                    "tool_response": None,
+            next_turn = turn + 1
+            turn_ipc_dir = step_ipc_dir / f"turn_{next_turn:02d}"
+            cont_tasks: list[dict[str, Any]] = []
+            for traj in continuations:
+                traj_imgs = list(traj["image_paths"])
+                cont_entry: dict[str, Any] = {
+                    "task_id": f"{traj['candidate_id']}::turn{next_turn}",
+                    "expected_prompt_token_ids": list(traj["cur_prompt_ids"]),
+                    "max_tokens": int(traj["next_max_tokens"]),
+                    "prefilled_open": bool(traj["prefilled_open"]),
+                    "prefilled_text": bool(traj["prefilled_text"]),
                 }
+                if traj_imgs:
+                    cont_entry["messages"] = list(traj["messages"])
+                    cont_entry["image_paths"] = traj_imgs
+                    if traj.get("tool_declarations"):
+                        cont_entry["tool_declarations"] = traj["tool_declarations"]
+                else:
+                    cont_entry["prompt_token_ids"] = list(traj["cur_prompt_ids"])
+                cont_tasks.append(cont_entry)
+
+            turn_resp = vllm_client.generate_batch(
+                cont_tasks,
+                adapter_name=adapter_name,
+                group_size=1,
+                policy_version=policy_version,
+                step=global_step,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                reasoning_effort=reasoning_effort,
+                stop_token_ids=stop_token_ids,
+                return_routed_experts=want_routed,
+                routed_ipc_dir=turn_ipc_dir if want_routed else None,
+                max_concurrency=max_concurrency,
+                seed=seed + next_turn * 1009,
             )
+            total_elapsed += float(turn_resp.get("elapsed_seconds", 0.0))
+            total_out_tokens += int(turn_resp.get("total_completion_tokens", 0))
+            v_cont_tasks = turn_resp["tasks"]
+            if len(v_cont_tasks) != len(continuations):
+                raise RuntimeError(
+                    f"Turn {next_turn} continuation count mismatch: "
+                    f"expected {len(continuations)}, got {len(v_cont_tasks)}"
+                )
+            for traj, v_cont in zip(continuations, v_cont_tasks, strict=True):
+                if v_cont.get("prompt_token_ids") is not None:
+                    verify_prompt_token_alignment(
+                        v_cont["prompt_token_ids"], traj["cur_prompt_ids"]
+                    )
+                cand_t = v_cont["candidates"][0]
+                toks_t = [int(tok) for tok in cand_t["token_ids"]]
+                lps_t = [float(lp) for lp in cand_t["old_logprobs"]]
+                raw_t = str(cand_t.get("raw_text") or "")
+                prompt_len_t = len(traj["cur_prompt_ids"])
+
+                traj["rollout_token_ids"].extend(toks_t)
+                traj["assistant_mask"].extend([1] * len(toks_t))
+                traj["old_logprobs"].extend(lps_t)
+                traj["cur_prompt_ids"] = traj["initial_prompt_ids"] + traj["rollout_token_ids"]
+                traj["full_raw_chunks"].append(raw_t)
+                traj["last_turn_cand"] = dict(cand_t)
+                if want_routed and cand_t.get("routed_experts_path"):
+                    traj["routed_segments"].append(
+                        (prompt_len_t, len(toks_t), str(cand_t["routed_experts_path"]))
+                    )
+                traj["turns"].append(
+                    {
+                        "turn": next_turn,
+                        "token_count": len(toks_t),
+                        "finish_reason": cand_t.get("finish_reason"),
+                        "raw_text": raw_t,
+                        "tool_call": None,
+                        "tool_response": None,
+                    }
+                )
+    finally:
+        for task_trajs in trajs:
+            for traj in task_trajs:
+                _close_traj_session(traj)
 
     final_tasks: list[dict[str, Any]] = []
     for t_idx, (prompt_info, task_trajs) in enumerate(zip(step_prompts, trajs, strict=True)):
@@ -1560,7 +1961,7 @@ def run_node_multiturn_rollout_step(
 
             asst_mask = list(traj["assistant_mask"])
             truncated_out = bool(last_cand.get("truncated", False)) or (
-                traj["stop_reason"] == "truncated_tool_call"
+                traj["stop_reason"] in {"truncated_tool_call", "max_length"}
             )
             final_cands.append(
                 {
@@ -1955,46 +2356,71 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
         }
         load_s = time.perf_counter() - t_load0
 
-        # Rank 0 connects to vLLM-rs server + domain-agnostic reward backend + optional tool server + W&B.
-        vllm_client: VLLMRustClient | None = None
+        # Rank 0 connects to one or more vLLM-rs servers + domain-agnostic reward backend + optional tool server + W&B.
+        vllm_client: VLLMRustClientPool | None = None
+        prefetcher: AsyncBatchPrefetcher | None = None
         tool_client: ToolHTTPClient | None = None
         vllm_health: dict[str, Any] = {}
         active_adapter_name: str | None = None
+        last_loaded_vllm_dir: Path | None = None
         vllm_v0_name: str = f"policy-v{int(cursor_state['policy_version']):06d}"
+        resolved_vllm_urls = getattr(args, "resolved_vllm_urls", None) or [args.vllm_url]
+        loss_mode = str(getattr(args, "loss_mode", "dr_grpo"))
+        clip_eps_low = float(getattr(args, "clip_eps_low", 0.20))
+        clip_eps_high = float(getattr(args, "clip_eps_high", 0.30))
+        straggler_cutoff = float(getattr(args, "straggler_cutoff", 1.0))
+        straggler_grace_seconds = float(getattr(args, "straggler_grace_seconds", 0.0))
+        async_prefetch = bool(getattr(args, "async_prefetch", False))
+        compaction_window_tokens = int(getattr(args, "compaction_window_tokens", 32768))
+        compact_at_tokens = getattr(args, "compact_at_tokens", None)
+        max_segments = int(getattr(args, "max_segments", 1))
+        max_resample_rounds = int(getattr(args, "max_resample_rounds", 0))
+        is_multiturn = int(getattr(args, "max_turns", 1)) > 1 or max_segments > 1
+        pinned_unload_adapters: set[str] = set()
 
         startup_status: dict[str, Any] = {"status": "ok"}
         if rank == 0:
             try:
-                probe_client = VLLMRustClient(
-                    VLLMRustClientConfig(
-                        base_url=args.vllm_url,
-                        base_model=args.vllm_base_model or str(args.model),
-                        timeout_seconds=args.vllm_timeout,
-                        model_family=family.name,
-                        layout=moe_layout,
-                        max_concurrency=args.rollout_concurrency,
+                clients_r0: list[Any] = []
+                resolved_base_model = args.vllm_base_model or str(args.model)
+                for url_idx, v_url in enumerate(resolved_vllm_urls):
+                    probe_client = VLLMRustClient(
+                        VLLMRustClientConfig(
+                            base_url=v_url,
+                            base_model=resolved_base_model,
+                            timeout_seconds=args.vllm_timeout,
+                            model_family=family.name,
+                            layout=moe_layout,
+                            max_concurrency=args.rollout_concurrency,
+                        )
                     )
-                )
-                vllm_health = probe_client.wait_ready(timeout_s=args.vllm_timeout)
-                served_models = vllm_health.get("models") or []
-                resolved_base_model = args.vllm_base_model or (
-                    served_models[0] if served_models else str(args.model)
-                )
-                vllm_client = VLLMRustClient(
-                    VLLMRustClientConfig(
-                        base_url=args.vllm_url,
-                        base_model=resolved_base_model,
-                        timeout_seconds=args.vllm_timeout,
-                        model_family=family.name,
-                        layout=moe_layout,
-                        max_concurrency=args.rollout_concurrency,
+                    health = probe_client.wait_ready(timeout_s=args.vllm_timeout)
+                    if url_idx == 0:
+                        vllm_health = health
+                        served_models = vllm_health.get("models") or []
+                        resolved_base_model = args.vllm_base_model or (
+                            served_models[0] if served_models else str(args.model)
+                        )
+                    else:
+                        served_models = health.get("models") or []
+                    client_i = VLLMRustClient(
+                        VLLMRustClientConfig(
+                            base_url=v_url,
+                            base_model=resolved_base_model,
+                            timeout_seconds=args.vllm_timeout,
+                            model_family=family.name,
+                            layout=moe_layout,
+                            max_concurrency=args.rollout_concurrency,
+                        )
                     )
-                )
+                    if vllm_v0_name in served_models:
+                        client_i.unload_lora_adapter(vllm_v0_name)
+                    clients_r0.append(client_i)
+                vllm_client = VLLMRustClientPool(clients_r0)
                 assert active_vllm_dir is not None
-                if vllm_v0_name in served_models:
-                    vllm_client.unload_lora_adapter(vllm_v0_name)
                 vllm_client.load_lora_adapter(vllm_v0_name, active_vllm_dir, load_inplace=False)
                 active_adapter_name = vllm_v0_name
+                last_loaded_vllm_dir = active_vllm_dir
                 prune_staging_adapters(
                     staging_dir,
                     keep_last=args.staging_keep_last,
@@ -2093,9 +2519,12 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
         )
 
         prompt_cache: dict[str, dict[str, Any]] = {}
+        prompt_cache_lock = threading.Lock()
 
         def get_encoded_prompt(task_id: str) -> dict[str, Any]:
-            if task_id not in prompt_cache:
+            with prompt_cache_lock:
+                if task_id in prompt_cache:
+                    return prompt_cache[task_id]
                 row = rows_by_id[task_id]
                 raw_img_paths = extract_row_image_paths(row, data_dir=args.data_dir)
                 has_img = bool(raw_img_paths)
@@ -2229,6 +2658,87 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
         )
         fixed_batch_denom = args.batch_tasks * args.group_size
 
+        def _tokenize_tool_text(text: str) -> list[int]:
+            tok = getattr(processor, "tokenizer", processor)
+            if hasattr(tok, "tokenize_segment") and callable(tok.tokenize_segment):
+                return [int(x) for x in tok.tokenize_segment(text, allow_special=True)]
+            encoded = tok(text, add_special_tokens=False)
+            ids = encoded["input_ids"]
+            if ids and isinstance(ids[0], list):
+                ids = ids[0]
+            return [int(x) for x in ids]
+
+        def _run_rollout_for_step(
+            step_num: int,
+            pv_for_step: int,
+            _vllm_dir_for_step: Any,
+            adapter_name_for_step: str | None,
+            rows_for_step: Sequence[Mapping[str, Any]],
+        ) -> dict[str, Any]:
+            assert vllm_client is not None
+            prompts_for_step = [get_encoded_prompt(str(r["id"])) for r in rows_for_step]
+            stop_ids = GLM5_STOP_TOKEN_IDS if family.name == "glm5_next" else family.stop_token_ids
+            vllm_effort = (
+                resolve_inkling_effort(args.reasoning_effort, enable_thinking=args.enable_thinking)
+                if family.is_inkling
+                else args.reasoning_effort
+            )
+            local_ipc_dir = ipc_dir / f"step_{step_num:06d}"
+            resp = run_node_multiturn_rollout_step(
+                vllm_client=vllm_client,
+                tool_executor=tool_client,
+                tokenize_fn=_tokenize_tool_text,
+                step_prompts=prompts_for_step,
+                adapter_name=adapter_name_for_step,
+                group_size=args.group_size,
+                policy_version=pv_for_step,
+                global_step=step_num,
+                max_tokens=args.max_tokens,
+                max_length=args.max_length,
+                temperature=args.temperature,
+                top_p=args.top_p,
+                top_k=args.top_k,
+                reasoning_effort=vllm_effort,
+                stop_token_ids=stop_ids,
+                return_routed_experts=(effective_r3_mode == "replay"),
+                step_ipc_dir=local_ipc_dir,
+                max_concurrency=args.rollout_concurrency,
+                seed=args.seed + step_num * 97,
+                max_turns=int(getattr(args, "max_turns", 1)),
+                family=family,
+                enable_thinking=args.enable_thinking,
+                processor=processor,
+                rollout_concurrency=args.rollout_concurrency,
+                straggler_cutoff=straggler_cutoff,
+                straggler_grace_seconds=straggler_grace_seconds,
+                compaction_window_tokens=compaction_window_tokens,
+                compact_at_tokens=compact_at_tokens,
+                max_segments=max_segments,
+                per_rollout_async=is_multiturn,
+            )
+            resp.setdefault("rollout_policy_version", int(pv_for_step))
+            return {
+                "step_prompts": prompts_for_step,
+                "vllm_resp": resp,
+                "step_ipc_dir": local_ipc_dir,
+            }
+
+        prefetcher: AsyncBatchPrefetcher | None = None
+        if rank == 0 and async_prefetch and start_global_step < target_end_step:
+            prefetcher = AsyncBatchPrefetcher(
+                curriculum_rows=curriculum_rows,
+                initial_cursor_state=cursor_state,
+                batch_tasks=args.batch_tasks,
+                seed=args.seed,
+                rollout_fn=_run_rollout_for_step,
+            )
+            prefetcher.enqueue(
+                global_step=start_global_step + 1,
+                policy_version=int(cursor_state["policy_version"]),
+                vllm_dir=active_vllm_dir,
+                adapter_name=active_adapter_name,
+            )
+
         for global_step in range(start_global_step + 1, target_end_step + 1):
             stop_t = torch.tensor([1 if stop_requested else 0], dtype=torch.int64, device=device)
             dist.all_reduce(stop_t, op=dist.ReduceOp.MAX)
@@ -2243,6 +2753,10 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             step_pack: dict[str, Any] | None = None
             scored_pack: dict[str, Any] | None = None
             step_prompts_r0: list[dict[str, Any]] = []
+            valid_items_r0: list[tuple[dict[str, Any], dict[str, Any], float]] = []
+            nonzero_var_r0 = 0
+            should_run_bwd_r0 = False
+            rollout_pv_r0 = int(cursor_state["policy_version"])
             t_roll = 0.0
             t_score = 0.0
             vllm_tok_per_s = 0.0
@@ -2250,61 +2764,56 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             if rank == 0:
                 try:
                     assert vllm_client is not None
-                    step_rows = select_step_rows(
-                        curriculum_rows,
-                        cursor_state=cursor_state,
-                        batch_tasks=args.batch_tasks,
-                        seed=args.seed,
-                    )
-                    step_prompts_r0 = [get_encoded_prompt(str(r["id"])) for r in step_rows]
-                    stop_ids = (
-                        GLM5_STOP_TOKEN_IDS if family.name == "glm5_next" else family.stop_token_ids
-                    )
-                    vllm_effort = (
-                        resolve_inkling_effort(
-                            args.reasoning_effort, enable_thinking=args.enable_thinking
+                    if prefetcher is not None:
+                        ready = prefetcher.pop_ready()
+                        commit_prefetch_cursor(cursor_state, ready["after_cursor"])
+                        rollout_pv_r0 = int(ready["rollout_policy_version"])
+                        pack_out = ready["vllm_resp"]
+                        step_prompts_r0 = pack_out["step_prompts"]
+                        vllm_resp = pack_out["vllm_resp"]
+                        step_ipc_dir = pack_out["step_ipc_dir"]
+                        last_loaded_vllm_dir = ready["vllm_dir"]
+                        if global_step < target_end_step and not stop_requested:
+                            prefetcher.enqueue(
+                                global_step=global_step + 1,
+                                policy_version=int(cursor_state["policy_version"]),
+                                vllm_dir=active_vllm_dir,
+                                adapter_name=active_adapter_name,
+                            )
+                    else:
+                        step_rows = select_step_rows(
+                            curriculum_rows,
+                            cursor_state=cursor_state,
+                            batch_tasks=args.batch_tasks,
+                            seed=args.seed,
                         )
-                        if family.is_inkling
-                        else args.reasoning_effort
-                    )
+                        rollout_pv_r0 = int(cursor_state["policy_version"])
+                        pack_out = _run_rollout_for_step(
+                            global_step,
+                            rollout_pv_r0,
+                            active_vllm_dir,
+                            active_adapter_name,
+                            step_rows,
+                        )
+                        step_prompts_r0 = pack_out["step_prompts"]
+                        vllm_resp = pack_out["vllm_resp"]
+                        step_ipc_dir = pack_out["step_ipc_dir"]
+                        last_loaded_vllm_dir = active_vllm_dir
 
-                    def _tokenize_tool_text(text: str) -> list[int]:
-                        tok = getattr(processor, "tokenizer", processor)
-                        if hasattr(tok, "tokenize_segment") and callable(tok.tokenize_segment):
-                            return [int(x) for x in tok.tokenize_segment(text, allow_special=True)]
-                        encoded = tok(text, add_special_tokens=False)
-                        ids = encoded["input_ids"]
-                        if ids and isinstance(ids[0], list):
-                            ids = ids[0]
-                        return [int(x) for x in ids]
-
-                    vllm_resp = run_node_multiturn_rollout_step(
-                        vllm_client=vllm_client,
-                        tool_executor=tool_client,
-                        tokenize_fn=_tokenize_tool_text,
-                        step_prompts=step_prompts_r0,
-                        adapter_name=active_adapter_name,
-                        group_size=args.group_size,
-                        policy_version=cursor_state["policy_version"],
-                        global_step=global_step,
-                        max_tokens=args.max_tokens,
-                        max_length=args.max_length,
-                        temperature=args.temperature,
-                        top_p=args.top_p,
-                        top_k=args.top_k,
-                        reasoning_effort=vllm_effort,
-                        stop_token_ids=stop_ids,
-                        return_routed_experts=(effective_r3_mode == "replay"),
-                        step_ipc_dir=step_ipc_dir,
-                        max_concurrency=args.rollout_concurrency,
-                        seed=args.seed + global_step * 97,
-                        max_turns=int(getattr(args, "max_turns", 1)),
-                        family=family,
-                        enable_thinking=args.enable_thinking,
-                        processor=processor,
-                    )
                     t_roll = float(vllm_resp["elapsed_seconds"])
                     vllm_tok_per_s = float(vllm_resp["throughput_tok_per_s"])
+                    protected_after_rollout: set[Path] = set()
+                    if active_vllm_dir is not None:
+                        protected_after_rollout.add(active_vllm_dir)
+                    if last_loaded_vllm_dir is not None:
+                        protected_after_rollout.add(last_loaded_vllm_dir)
+                    if prefetcher is not None and prefetcher.inflight_vllm_dir is not None:
+                        protected_after_rollout.add(prefetcher.inflight_vllm_dir)
+                    prune_staging_adapters(
+                        staging_dir,
+                        keep_last=args.staging_keep_last,
+                        protected=protected_after_rollout,
+                    )
 
                     t_sc0 = time.perf_counter()
                     scored_pack = _collect_valid_step_items(
@@ -2312,7 +2821,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                         vllm_tasks=vllm_resp["tasks"],
                         reward_backend=reward_backend,
                         global_step=global_step,
-                        policy_version=cursor_state["policy_version"],
+                        policy_version=rollout_pv_r0,
                         advantage_norm=args.advantage_norm,
                         on_control_fault=args.on_control_fault,
                         max_consecutive_control_faults=args.max_consecutive_control_faults,
@@ -2320,22 +2829,69 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                         consecutive_control_faults=consecutive_control_faults,
                         family=family,
                         enable_thinking=args.enable_thinking,
+                        loss_mode=loss_mode,
+                        straggler_cutoff=straggler_cutoff,
                     )
                     consecutive_control_faults = scored_pack["consecutive_control_faults"]
+
+                    resample_round = 0
+                    while (
+                        loss_mode == "cispo"
+                        and scored_pack["nonzero_var_groups"] == 0
+                        and resample_round < max_resample_rounds
+                        and not stop_requested
+                    ):
+                        resample_round += 1
+                        res_rows = (
+                            prefetcher.select_resample_rows()
+                            if prefetcher is not None
+                            else select_step_rows(
+                                curriculum_rows,
+                                cursor_state=cursor_state,
+                                batch_tasks=args.batch_tasks,
+                                seed=args.seed + resample_round * 10007,
+                            )
+                        )
+                        res_pack = _run_rollout_for_step(
+                            global_step,
+                            int(cursor_state["policy_version"]),
+                            active_vllm_dir,
+                            active_adapter_name,
+                            res_rows,
+                        )
+                        res_scored = _collect_valid_step_items(
+                            step_prompts=res_pack["step_prompts"],
+                            vllm_tasks=res_pack["vllm_resp"]["tasks"],
+                            reward_backend=reward_backend,
+                            global_step=global_step,
+                            policy_version=int(cursor_state["policy_version"]),
+                            advantage_norm=args.advantage_norm,
+                            on_control_fault=args.on_control_fault,
+                            max_consecutive_control_faults=args.max_consecutive_control_faults,
+                            identity_box=identity_box,
+                            consecutive_control_faults=consecutive_control_faults,
+                            family=family,
+                            enable_thinking=args.enable_thinking,
+                            loss_mode=loss_mode,
+                            straggler_cutoff=straggler_cutoff,
+                        )
+                        consecutive_control_faults = res_scored["consecutive_control_faults"]
+                        if res_scored["nonzero_var_groups"] > 0:
+                            scored_pack = res_scored
+                            step_prompts_r0 = res_pack["step_prompts"]
+                            vllm_resp = res_pack["vllm_resp"]
+                            rollout_pv_r0 = int(cursor_state["policy_version"])
+                            break
                     t_score = time.perf_counter() - t_sc0
 
-                    valid_items = scored_pack["valid_items"]
-                    nonzero_var = int(scored_pack["nonzero_var_groups"])
-                    should_run_bwd = bool(valid_items) and not (
-                        nonzero_var == 0 and args.kl_coef == 0.0
+                    valid_items_r0 = scored_pack["valid_items"]
+                    nonzero_var_r0 = int(scored_pack["nonzero_var_groups"])
+                    should_run_bwd_r0 = (
+                        bool(valid_items_r0) and nonzero_var_r0 > 0
+                        if loss_mode == "cispo"
+                        else bool(valid_items_r0)
+                        and not (nonzero_var_r0 == 0 and args.kl_coef == 0.0)
                     )
-                    waves = plan_grpo_waves(valid_items, world_size) if should_run_bwd else []
-                    step_pack = {
-                        "status": "ok",
-                        "waves": waves,
-                        "nonzero_var_groups": nonzero_var,
-                        "should_run_bwd": should_run_bwd,
-                    }
                 except BaseException as exc:
                     step_pack = {
                         "status": "error",
@@ -2344,6 +2900,34 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                     }
                     _broadcast_object_from_rank0(step_pack, rank=rank)
                     raise
+
+            # Compute exact global Z_+ / Z_- / active_tokens across all FSDP ranks BEFORE plan_grpo_waves!
+            z_pos, z_neg, global_active_tokens = compute_global_cispo_denominators(
+                valid_items_r0 if (rank == 0 and should_run_bwd_r0) else [],
+                device=device,
+            )
+
+            if rank == 0:
+                if loss_mode == "cispo" and (z_pos + z_neg) <= 0.0 and args.kl_coef == 0.0:
+                    should_run_bwd_r0 = False
+                waves_r0 = (
+                    plan_grpo_waves(
+                        valid_items_r0,
+                        world_size,
+                        z_pos=z_pos,
+                        z_neg=z_neg,
+                        global_active_tokens=global_active_tokens,
+                    )
+                    if should_run_bwd_r0
+                    else []
+                )
+                step_pack = {
+                    "status": "ok",
+                    "waves": waves_r0,
+                    "nonzero_var_groups": nonzero_var_r0,
+                    "should_run_bwd": should_run_bwd_r0,
+                    "rollout_pv": rollout_pv_r0,
+                }
 
             step_pack = _broadcast_object_from_rank0(step_pack, rank=rank)
             if step_pack["status"] != "ok":
@@ -2355,6 +2939,8 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             waves: list[list[dict[str, Any]]] = step_pack["waves"]
             nonzero_var_groups = int(step_pack["nonzero_var_groups"])
             should_run_bwd = bool(step_pack["should_run_bwd"])
+            rollout_pv = int(step_pack["rollout_pv"])
+            train_pv = int(cursor_state["policy_version"])
 
             # 2. All FSDP ranks execute heterogeneous waves in lockstep!
             cur_lr = float(optimizer.param_groups[0]["lr"])
@@ -2387,18 +2973,14 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                     for wave in waves:
                         slot = wave[rank]
                         base_prompt = get_encoded_prompt(slot["task_id"])
-                        tool_img_paths = slot.get("tool_image_paths")
-                        prompt = (
-                            augment_prompt_batch_with_tool_images(
-                                base_prompt, tool_img_paths, processor=processor
-                            )
-                            if tool_img_paths
-                            else base_prompt
+                        prompt = _resolve_dynamic_segment_prompt(
+                            base_prompt, slot, processor=processor
                         )
                         tok_ids = slot["token_ids"]
                         beh_lps = slot["old_logprobs"]
                         is_real = bool(slot["is_real"])
                         adv = float(slot["advantage"])
+                        rollout_mask_val = float(slot.get("rollout_mask", 1.0))
 
                         snap = None
                         if effective_r3_mode == "replay" and r3 is not None:
@@ -2468,11 +3050,15 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                             else:
                                 learner_old_lp_temp = new_lp_temp.detach()
                                 asst_mask = slot.get("assistant_mask")
+                                slot_roll_pv = int(slot.get("rollout_policy_version", rollout_pv))
                                 diag = cross_engine_parity_diagnostics(
                                     beh_lps,
                                     learner_old_lp_temp.float().cpu().tolist(),
                                     off_policy_cfg,
                                     mask=asst_mask,
+                                    rollout_policy_version=slot_roll_pv,
+                                    train_policy_version=train_pv,
+                                    async_prefetch=async_prefetch,
                                 )
                                 if not diag["passed"]:
                                     local_parity_failed = True
@@ -2481,22 +3067,75 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                                     ref_lp_t1 if ref_lp_t1 is not None else new_lp_t1.detach()
                                 )
                                 try:
-                                    scaled_loss, loss_m = dr_grpo_sequence_loss(
-                                        new_logprobs_temp=new_lp_temp,
-                                        learner_old_logprobs_temp=learner_old_lp_temp,
-                                        behavior_logprobs=beh_lps,
-                                        new_logprobs_t1=new_lp_t1,
-                                        ref_logprobs_t1=eff_ref_lp,
-                                        advantage=adv,
-                                        kl_coef=args.kl_coef,
-                                        clip_epsilon=args.clip_epsilon,
-                                        tis_cap=args.tis_cap,
-                                        tis_mode=args.tis_mode,
-                                        token_norm=args.resolved_token_norm,
-                                        max_tokens=args.max_tokens,
-                                        batch_denom=fixed_batch_denom,
-                                        assistant_mask=asst_mask,
-                                    )
+                                    if loss_mode == "cispo":
+                                        scaled_loss, loss_m = cispo_sequence_loss(
+                                            new_logprobs=new_lp_temp,
+                                            behavior_logprobs=beh_lps,
+                                            advantage=adv,
+                                            rollout_mask=rollout_mask_val,
+                                            assistant_mask=asst_mask,
+                                            z_pos=float(slot.get("z_pos", z_pos)),
+                                            z_neg=float(slot.get("z_neg", z_neg)),
+                                            eps_low=clip_eps_low,
+                                            eps_high=clip_eps_high,
+                                            kl_coef=args.kl_coef,
+                                            new_logprobs_t1=new_lp_t1,
+                                            ref_logprobs_t1=ref_lp_t1,
+                                            global_active_tokens=float(
+                                                slot.get(
+                                                    "global_active_tokens", global_active_tokens
+                                                )
+                                            ),
+                                        )
+                                        fsdp_loss = scaled_loss * float(world_size)
+                                        local_items_processed += 1
+                                        local_pg_loss += loss_m["pg_loss"]
+                                        local_kl_ref_loss += loss_m["kl_loss"]
+                                        local_kl_ref_k3_sum += loss_m["kl_ref_k3"]
+                                    else:
+                                        eff_token_norm = (
+                                            "global_active"
+                                            if (
+                                                is_multiturn
+                                                and args.resolved_token_norm == "fixed_budget"
+                                            )
+                                            or args.resolved_token_norm == "global_active"
+                                            else args.resolved_token_norm
+                                        )
+                                        eff_batch_denom = (
+                                            1
+                                            if eff_token_norm == "global_active"
+                                            else fixed_batch_denom
+                                        )
+                                        scaled_loss, loss_m = dr_grpo_sequence_loss(
+                                            new_logprobs_temp=new_lp_temp,
+                                            learner_old_logprobs_temp=learner_old_lp_temp,
+                                            behavior_logprobs=beh_lps,
+                                            new_logprobs_t1=new_lp_t1,
+                                            ref_logprobs_t1=eff_ref_lp,
+                                            advantage=adv,
+                                            kl_coef=args.kl_coef,
+                                            clip_epsilon=args.clip_epsilon,
+                                            tis_cap=args.tis_cap,
+                                            tis_mode=args.tis_mode,
+                                            token_norm=eff_token_norm,
+                                            max_tokens=args.max_tokens,
+                                            batch_denom=eff_batch_denom,
+                                            assistant_mask=asst_mask,
+                                            global_active_tokens=float(
+                                                slot.get(
+                                                    "global_active_tokens", global_active_tokens
+                                                )
+                                            ),
+                                        )
+                                        # Multiply by world_size to cancel FSDP2's 1/world_size grad average!
+                                        fsdp_loss = scaled_loss * float(world_size)
+                                        local_items_processed += 1
+                                        local_pg_loss += loss_m["pg_loss"] / float(eff_batch_denom)
+                                        local_kl_ref_loss += loss_m["kl_loss"] / float(
+                                            eff_batch_denom
+                                        )
+                                        local_kl_ref_k3_sum += loss_m["kl_ref_k3"]
                                 except ValueError:
                                     local_nonfinite_loss = True
                                     fsdp_loss = (
@@ -2504,14 +3143,6 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                                         + new_lp_t1.nan_to_num(0.0).sum()
                                     ) * 0.0
                                 else:
-                                    # Multiply by world_size to cancel FSDP2's 1/world_size grad average!
-                                    fsdp_loss = scaled_loss * float(world_size)
-                                    local_items_processed += 1
-                                    local_pg_loss += loss_m["pg_loss"] / float(fixed_batch_denom)
-                                    local_kl_ref_loss += loss_m["kl_loss"] / float(
-                                        fixed_batch_denom
-                                    )
-                                    local_kl_ref_k3_sum += loss_m["kl_ref_k3"]
                                     local_k3_beh_sum += float(diag["k3_kl"])
                                     local_mean_abs_sum += float(diag["mean_abs_error"])
                                     local_tis_clip_sum += float(diag["tis_clipped_fraction"])
@@ -2678,10 +3309,19 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                         _export_and_verify_vllm(hf_cur, vllm_cur)
                         new_adapter_name = f"policy-v{pv:06d}"
                         prev_adapter_name = active_adapter_name
+                        if prev_adapter_name is not None and prev_adapter_name != new_adapter_name:
+                            pinned_unload_adapters.add(prev_adapter_name)
                         if args.sanity_probe and pv == 1 and prev_adapter_name is not None:
                             # Load new adapter alongside previous so probe compares both cleanly.
                             vllm_client.load_lora_adapter(
-                                new_adapter_name, vllm_cur, load_inplace=False
+                                new_adapter_name,
+                                vllm_cur,
+                                load_inplace=False,
+                                inflight_rollouts=(
+                                    1
+                                    if (prefetcher is not None and prefetcher.has_inflight)
+                                    else vllm_client.total_inflight
+                                ),
                             )
                             probe_effort = (
                                 resolve_inkling_effort(
@@ -2701,23 +3341,39 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                                 max_tokens=16,
                                 seed=args.seed,
                             )
-                            vllm_client.unload_lora_adapter(prev_adapter_name)
                             if not probe_report.get("logprobs_changed"):
                                 raise RuntimeError(
                                     f"vLLM-rs LoRA hot-reload did not change logprobs: {probe_report}"
                                 )
                         else:
-                            if prev_adapter_name is not None:
-                                vllm_client.unload_lora_adapter(prev_adapter_name)
                             vllm_client.load_lora_adapter(
-                                new_adapter_name, vllm_cur, load_inplace=False
+                                new_adapter_name,
+                                vllm_cur,
+                                load_inplace=False,
+                                inflight_rollouts=(
+                                    1
+                                    if (prefetcher is not None and prefetcher.has_inflight)
+                                    else vllm_client.total_inflight
+                                ),
                             )
                         active_adapter_name = new_adapter_name
                         active_vllm_dir = vllm_cur
+                        inflight_adapter = (
+                            prefetcher.inflight_adapter_name if prefetcher is not None else None
+                        )
+                        for old_ad in sorted(pinned_unload_adapters):
+                            if old_ad != active_adapter_name and old_ad != inflight_adapter:
+                                vllm_client.unload_lora_adapter(old_ad)
+                                pinned_unload_adapters.discard(old_ad)
+                        protected_dirs: set[Path] = {active_vllm_dir}
+                        if last_loaded_vllm_dir is not None:
+                            protected_dirs.add(last_loaded_vllm_dir)
+                        if prefetcher is not None and prefetcher.inflight_vllm_dir is not None:
+                            protected_dirs.add(prefetcher.inflight_vllm_dir)
                         prune_staging_adapters(
                             staging_dir,
                             keep_last=args.staging_keep_last,
-                            protected={active_vllm_dir},
+                            protected=protected_dirs,
                         )
                     except BaseException as exc:
                         sync_status = {
@@ -2959,6 +3615,10 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
         if r3 is not None:
             r3.remove()
         if rank == 0:
+            if prefetcher is not None:
+                prefetcher.close(wait=False)
+            if vllm_client is not None:
+                vllm_client.close()
             if reward_backend is not None:
                 if args.signal_exit_on_done and hasattr(reward_backend, "signal_exit"):
                     reward_backend.signal_exit()
