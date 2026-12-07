@@ -138,6 +138,13 @@ QWEN35_VLLM_LORA_TARGET_MODULES: tuple[str, ...] = (
     "out_proj",
 )
 
+QWEN35_VLLM_ALL_LINEAR_LORA_TARGET_MODULES: tuple[str, ...] = (
+    *QWEN35_VLLM_LORA_TARGET_MODULES,
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+)
+
 
 def validate_qwen4_vllm_lora_targets(
     targets: Sequence[str],

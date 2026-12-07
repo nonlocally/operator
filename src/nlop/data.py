@@ -146,6 +146,131 @@ def _validate_history_turn(row_id: str, turn_idx: int, turn: dict[str, Any]) -> 
             raise ValueError(f"Row {row_id} history[{turn_idx}] {text_field!r} must be a string")
 
 
+_VALID_MESSAGE_ROLES = frozenset({"system", "developer", "user", "assistant", "tool"})
+_VALID_LOSS_STRINGS = frozenset({"all", "none", "true", "false", "1", "0", "yes", "no"})
+
+
+def resolve_messages_row_id(row: Mapping[str, Any]) -> str:
+    """Resolve a stable unique ID for a ``messages``-format SFT row."""
+    raw_id = row.get("id")
+    if isinstance(raw_id, str) and raw_id.strip():
+        return raw_id.strip()
+    if isinstance(raw_id, int) and not isinstance(raw_id, bool):
+        return str(raw_id)
+    base = row.get("key")
+    if not isinstance(base, str) or not base.strip():
+        base = row.get("task_id")
+    if not isinstance(base, str) or not base.strip():
+        raise ValueError("Every messages row needs nonempty string 'id', 'key', or 'task_id'")
+    parts = [base.strip()]
+    for field in ("run", "copy", "segment"):
+        val = row.get(field)
+        if val is not None and val != "":
+            parts.append(f"{field}={val}")
+    return "#".join(parts)
+
+
+def normalize_messages_sft_row(
+    row: dict[str, Any],
+    *,
+    source_stem: str = "",
+    default_split: str = "train",
+    prompt_only: bool = False,
+) -> dict[str, Any]:
+    """Validate and normalize a Goedel-V3 / OpenAI ``messages``-format SFT row."""
+    raw_messages = row.get("messages")
+    if not isinstance(raw_messages, list) or not raw_messages:
+        raise ValueError("messages row requires a non-empty 'messages' list")
+
+    row_id = resolve_messages_row_id(row)
+    row["id"] = row_id
+
+    has_assistant = False
+    for idx, msg in enumerate(raw_messages):
+        if not isinstance(msg, Mapping):
+            raise ValueError(f"Row {row_id} messages[{idx}] must be a dict")
+        role = msg.get("role")
+        if not isinstance(role, str) or role not in _VALID_MESSAGE_ROLES:
+            raise ValueError(
+                f"Row {row_id} messages[{idx}] invalid role {role!r}; "
+                f"expected one of {sorted(_VALID_MESSAGE_ROLES)}"
+            )
+        if role == "assistant":
+            has_assistant = True
+        if "loss" in msg and msg["loss"] is not None:
+            loss_val = msg["loss"]
+            if isinstance(loss_val, bool):
+                pass
+            elif isinstance(loss_val, str) and loss_val.strip().lower() in _VALID_LOSS_STRINGS:
+                pass
+            else:
+                raise ValueError(
+                    f"Row {row_id} messages[{idx}] unsupported loss value {loss_val!r}"
+                )
+
+    if prompt_only:
+        if has_assistant:
+            raise ValueError(f"{row_id}: prompt-only input must not include assistant messages")
+    elif not has_assistant:
+        raise ValueError(f"Row {row_id} 'messages' requires at least one assistant turn")
+
+    raw_split = row.get("split")
+    if raw_split is None or (isinstance(raw_split, str) and not raw_split.strip()):
+        inferred = "eval" if source_stem in {"eval", "val", "validation"} else default_split
+        row["split"] = inferred
+    elif not isinstance(raw_split, str):
+        raise ValueError(f"Row {row_id} 'split' must be a string")
+
+    for int_field, min_val in (
+        ("num_tokens", 0),
+        ("loss_tokens", 0),
+        ("segment", 0),
+        ("segments", 1),
+    ):
+        val = row.get(int_field)
+        if val is not None:
+            if type(val) is not int or val < min_val:
+                raise ValueError(
+                    f"Row {row_id} {int_field!r} must be an integer >= {min_val}, got {val!r}"
+                )
+
+    if not isinstance(row.get("prompt"), str) or not str(row["prompt"]).strip():
+        prefix_msgs: list[Mapping[str, Any]] = []
+        for msg in raw_messages:
+            if msg.get("role") == "assistant":
+                break
+            prefix_msgs.append(msg)
+        user_texts = [
+            msg.get("content")
+            for msg in prefix_msgs
+            if msg.get("role") == "user" and isinstance(msg.get("content"), str)
+        ]
+        if user_texts and user_texts[0].strip():
+            row["prompt"] = user_texts[0]
+        else:
+            row["prompt"] = json.dumps(
+                prefix_msgs or raw_messages[:1], sort_keys=True, ensure_ascii=False
+            )
+
+    if not prompt_only and (
+        not isinstance(row.get("target"), str) or not str(row["target"]).strip()
+    ):
+        asst_parts: list[str] = []
+        for msg in raw_messages:
+            if msg.get("role") != "assistant":
+                continue
+            c = msg.get("content")
+            if isinstance(c, str) and c.strip():
+                asst_parts.append(c)
+            elif msg.get("tool_calls"):
+                asst_parts.append(json.dumps(msg["tool_calls"], sort_keys=True, ensure_ascii=False))
+            elif isinstance(msg.get("reasoning_content"), str) and msg["reasoning_content"].strip():
+                asst_parts.append(msg["reasoning_content"])
+        row["target"] = "\n".join(asst_parts) if asst_parts else "<assistant>"
+
+    return row
+
+
 def load_rows(
     data_dir: Path | str | None,
     vision: bool,
@@ -154,30 +279,43 @@ def load_rows(
     prompt_only: bool = False,
     require_eval: bool = True,
     optional_images: bool = False,
+    default_split: str = "train",
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
-    """Load validated JSONL train/eval splits with dedup and symlink-safe image checks."""
+    """Load validated JSONL/Parquet train/eval splits with dedup and symlink-safe image checks."""
+    row_sources: list[tuple[dict[str, Any], str]] = []
     if data_dir is None:
         if vision:
             raise ValueError("A vision model requires --data-dir containing JSONL and image files")
         if prompt_only:
             raise ValueError("Prompt-only loading requires --data-dir containing JSONL files")
-        rows = synthetic_rows()
+        row_sources = [(r, "") for r in synthetic_rows()]
     else:
         data_dir = Path(data_dir).resolve(strict=True)
         files = sorted(data_dir.glob("*.jsonl"))
-        if not files:
+        parquet_files = sorted(data_dir.glob("*.parquet")) if not files else []
+        if not files and not parquet_files:
             raise ValueError(
                 f"No root-level *.jsonl files in {data_dir} "
                 "(expected root-level JSONL files such as train.jsonl / eval.jsonl)"
             )
-        rows = []
         for path in files:
+            stem = path.stem.lower()
             for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
                 if line.strip():
                     row = json.loads(line)
                     if not isinstance(row, dict):
                         raise ValueError(f"{path.name}:{line_number}: expected a JSON object")
-                    rows.append(row)
+                    row_sources.append((row, stem))
+        if parquet_files:
+            import pyarrow.parquet as pq
+
+            for path in parquet_files:
+                stem = path.stem.lower()
+                table = pq.read_table(path)
+                for row in table.to_pylist():
+                    if not isinstance(row, dict):
+                        raise ValueError(f"{path.name}: expected row dicts")
+                    row_sources.append((row, stem))
 
     seen: set[str] = set()
     content_splits: dict[str, str] = {}
@@ -190,18 +328,26 @@ def load_rows(
         else ("id", "prompt", "target", "split")
     )
 
-    for original in rows:
+    for original, source_stem in row_sources:
         row = dict(original)
-        for key in required_keys:
-            if not isinstance(row.get(key), str) or not row[key].strip():
-                raise ValueError(f"Every row needs nonempty string {key!r}")
+        if "messages" in row and row["messages"] is not None:
+            row = normalize_messages_sft_row(
+                row,
+                source_stem=source_stem,
+                default_split=default_split,
+                prompt_only=prompt_only,
+            )
+        else:
+            for key in required_keys:
+                if not isinstance(row.get(key), str) or not row[key].strip():
+                    raise ValueError(f"Every row needs nonempty string {key!r}")
 
         if prompt_only:
             if any(row.get(key) not in (None, "") for key in _PROMPT_ONLY_FORBIDDEN_KEYS):
                 raise ValueError(
                     f"{row['id']}: prompt-only input must not include supervised targets"
                 )
-        elif raw_completion:
+        elif raw_completion and not (isinstance(row.get("messages"), list) and row["messages"]):
             completion = row.get("raw_completion")
             if completion is None:
                 completion = row.get("target")
@@ -312,7 +458,7 @@ def load_rows(
             raise ValueError(f"The same model input appears in train and eval: {row['id']}")
         content_splits[content] = split
 
-        digest.update(json.dumps(original, sort_keys=True).encode("utf-8"))
+        digest.update(json.dumps(original, sort_keys=True, default=str).encode("utf-8"))
         digest.update(image_hash.encode("utf-8"))
         for extra_hash in extra_image_hashes:
             digest.update(extra_hash.encode("utf-8"))

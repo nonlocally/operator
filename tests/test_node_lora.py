@@ -997,8 +997,10 @@ def test_node_loader_spec_registry_lookup_and_extensibility():
     spec = fsdp_loader.get_node_loader_spec("glm5_next")
     assert spec is fsdp_loader.GLM5_NEXT_NODE_LOADER
     assert spec.default_attn_implementation == "sdpa"
+    assert fsdp_loader.get_node_loader_spec("qwen3_5") is fsdp_loader.QWEN35_NODE_LOADER
+    assert fsdp_loader.get_node_loader_spec("qwen3_5_text") is fsdp_loader.QWEN35_NODE_LOADER
     with pytest.raises(ValueError, match="does not have a registered node FSDP2 loader"):
-        fsdp_loader.get_node_loader_spec("qwen3_5")
+        fsdp_loader.get_node_loader_spec("unknown_unregistered_family")
 
     # Verify unfused per-expert 2D -> fused 3D MoE planning & FP8 scale discovery
     weight_map = {

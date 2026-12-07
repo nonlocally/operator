@@ -32,7 +32,7 @@ import random
 import re
 import signal
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -45,6 +45,7 @@ from nlop.data import (
     extract_row_system_prompt,
     extract_row_tool_declarations,
     load_rows,
+    normalize_messages_sft_row,
     prepare_output_directory,
 )
 from nlop.inkling import (
@@ -65,10 +66,12 @@ from nlop.model_families import (
     IMAGE_RESOLUTION_MODES,
     MODEL_FAMILIES,
     ModelFamilyAdapter,
+    _filter_apply_chat_template_kwargs,
     build_image_processor_kwargs,
     detect_model_family,
     encode_qwen4_sft_tokens_and_labels,
     is_native_qwen4_processor,
+    normalize_family_thinking_kwargs,
     normalize_qwen4_reasoning_effort,
     render_family_sft_pair,
     resolve_inkling_effort,
@@ -84,6 +87,7 @@ from nlop.node_lora.fsdp_loader import (
     load_adapter_into_fsdp2,
     load_fsdp_sft_checkpoint,
     save_fsdp_sft_checkpoint,
+    save_on_cpu,
 )
 from nlop.node_lora.glm5_patches import (
     normalize_glm5_reasoning_effort,
@@ -192,6 +196,36 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Token supervision mode ('assistant' masks prompt to -100; 'full_document' supervises all tokens).",
     )
     parser.add_argument(
+        "--sft-all-turns",
+        action="store_true",
+        default=False,
+        help=(
+            "Supervise all assistant turns (preserving historical <think> blocks) on "
+            "multi-turn 'messages' rows."
+        ),
+    )
+    parser.add_argument(
+        "--full-ft",
+        action="store_true",
+        default=False,
+        help="Train full model weights under FSDP2 instead of PEFT LoRA adapters.",
+    )
+    parser.add_argument(
+        "--save-on-cpu",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Use rank-0 CPU-offloaded StateDictOptions for final HF safetensors export "
+            "(auto-enabled for --full-ft)."
+        ),
+    )
+    parser.add_argument(
+        "--gradient-checkpointing",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable activation/gradient checkpointing (default: on).",
+    )
+    parser.add_argument(
         "--save-every",
         type=int,
         default=0,
@@ -295,9 +329,9 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     for name, low, high in (
         ("steps", 1, 100_000),
         ("batch_size", 1, 256),
-        ("max_length", 128, 131072),
+        ("max_length", 128, 262144),
         ("max_new_tokens", 1, 32768),
-        ("lora_rank", 1, 128),
+        ("lora_rank", 1, 512),
         ("lm_head_chunk_size", 1, 16384),
         ("eval_limit", 1, 1024),
         ("seed", 0, 2**63 - 1),
@@ -312,10 +346,12 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("--save-every must be >= 0")
     if args.resume is not None and args.init_adapter is not None:
         parser.error("--resume and --init-adapter are mutually exclusive")
+    if args.full_ft and args.init_adapter is not None:
+        parser.error("--full-ft and --init-adapter are mutually exclusive")
     if args.lora_alpha is None:
         args.lora_alpha = args.lora_rank * 2
-    if not 1 <= args.lora_alpha <= 512:
-        parser.error("--lora-alpha must be in 1..512")
+    if not 1 <= args.lora_alpha <= 2048:
+        parser.error("--lora-alpha must be in 1..2048")
 
     if args.min_lr is None:
         args.min_lr = min(1e-5, args.lr) if math.isfinite(args.lr) and args.lr > 0 else 0.0
@@ -363,7 +399,9 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
                 )
             except ValueError as exc:
                 parser.error(str(exc))
-        elif "inkling" in str(args.model).lower():
+        elif "inkling" in str(args.model).lower() or any(
+            tok in str(args.model).lower() for tok in ("qwen3", "qwen3.5", "qwen3_5", "goedel")
+        ):
             try:
                 normalize_inkling_effort(args.reasoning_effort)
             except ValueError as exc:
@@ -603,6 +641,445 @@ def _prepare_qwen4_sft_messages(
     return normalized
 
 
+_ASSISTANT_TURN_HEADERS: tuple[str, ...] = (
+    "<|im_start|>assistant\n",
+    "<|im_start|>assistant",
+    "<|assistant|>\n",
+    "<|assistant|>",
+    "<|start_header_id|>assistant<|end_header_id|>\n\n",
+    "<|start_header_id|>assistant<|end_header_id|>\n",
+)
+_TURN_END_NEWLINE_SUFFIXES: tuple[str, ...] = (
+    "<|im_end|>\n",
+    "<|endoftext|>\n",
+    "<|eot_id|>\n",
+    "<|end_message|>\n",
+)
+
+
+def _is_turn_supervised(msg: Mapping[str, Any], *, sft_all_turns: bool) -> bool:
+    if msg.get("role") != "assistant":
+        return False
+    if "loss" in msg and msg["loss"] is not None:
+        loss_val = msg["loss"]
+        if isinstance(loss_val, bool):
+            return loss_val
+        if isinstance(loss_val, str):
+            norm = loss_val.strip().lower()
+            if norm in ("all", "true", "1", "yes"):
+                return True
+            if norm in ("none", "false", "0", "no", ""):
+                return False
+        raise ValueError(f"Unsupported message loss value: {loss_val!r}")
+    return bool(sft_all_turns)
+
+
+def _normalize_multiturn_messages_for_template(
+    raw_messages: Sequence[Mapping[str, Any]],
+    *,
+    row_id: Any,
+    vision: bool,
+    row_image_paths: Sequence[Any],
+) -> tuple[list[dict[str, Any]], list[Any], list[int]]:
+    """Normalize ``messages`` for chat-template rendering and return per-turn image counts."""
+    normalized: list[dict[str, Any]] = []
+    explicit_img_slots = 0
+    msg_images: list[Any] = []
+    cum_img_counts: list[int] = []
+
+    for msg in raw_messages:
+        if not isinstance(msg, Mapping):
+            raise ValueError(f"Row {row_id}: every entry in 'messages' must be a dict")
+        role = str(msg.get("role") or "")
+        content = msg.get("content")
+        m_imgs = msg.get("images")
+        has_m_imgs = isinstance(m_imgs, list) and len(m_imgs) > 0
+        if has_m_imgs and not vision:
+            raise ValueError(f"Non-vision row {row_id} message cannot include 'images'")
+        if has_m_imgs:
+            msg_images.extend(m_imgs)
+
+        if isinstance(content, list):
+            parts = [dict(p) if isinstance(p, Mapping) else p for p in content]
+            existing_imgs = sum(
+                1 for p in parts if isinstance(p, Mapping) and p.get("type") == "image"
+            )
+            if has_m_imgs and existing_imgs == 0:
+                parts = [*({"type": "image"} for _ in m_imgs), *parts]
+                explicit_img_slots += len(m_imgs)
+            else:
+                explicit_img_slots += existing_imgs
+            norm_content: Any = parts
+        else:
+            text_val = "" if content is None else str(content)
+            if has_m_imgs:
+                norm_content = [
+                    *({"type": "image"} for _ in m_imgs),
+                    {"type": "text", "text": text_val},
+                ]
+                explicit_img_slots += len(m_imgs)
+            else:
+                norm_content = text_val
+
+        out_msg: dict[str, Any] = {"role": role, "content": norm_content}
+        if msg.get("reasoning_content") is not None:
+            out_msg["reasoning_content"] = msg["reasoning_content"]
+        elif msg.get("reasoning") is not None:
+            out_msg["reasoning_content"] = msg["reasoning"]
+        if msg.get("tool_calls"):
+            out_msg["tool_calls"] = msg["tool_calls"]
+        if msg.get("tool_call_id") is not None:
+            out_msg["tool_call_id"] = msg["tool_call_id"]
+        if msg.get("name") is not None:
+            out_msg["name"] = msg["name"]
+        normalized.append(out_msg)
+        cum_img_counts.append(explicit_img_slots)
+
+    expected_imgs = len(row_image_paths) if vision else 0
+    if expected_imgs > 0 and explicit_img_slots == 0:
+        injected = False
+        for idx, out_msg in enumerate(normalized):
+            if out_msg["role"] == "user" and not injected:
+                c = out_msg["content"]
+                if isinstance(c, list):
+                    out_msg["content"] = [*({"type": "image"} for _ in range(expected_imgs)), *c]
+                else:
+                    out_msg["content"] = [
+                        *({"type": "image"} for _ in range(expected_imgs)),
+                        {"type": "text", "text": str(c)},
+                    ]
+                injected = True
+            if injected:
+                cum_img_counts[idx] = expected_imgs
+        explicit_img_slots = expected_imgs if injected else 0
+
+    if expected_imgs != explicit_img_slots:
+        raise ValueError(
+            f"Row {row_id}: message image placeholders ({explicit_img_slots}) disagree with "
+            f"row images ({expected_imgs})"
+        )
+    return normalized, msg_images, cum_img_counts
+
+
+def _map_char_spans_with_offsets(
+    offsets: Sequence[Sequence[int]],
+    spans: Sequence[tuple[int, int]],
+    total_len: int,
+) -> list[tuple[int, int]] | None:
+    if len(offsets) != total_len or total_len == 0:
+        return None
+    mapped: list[tuple[int, int]] = []
+    for c0, c1 in spans:
+        if not (0 <= c0 < c1):
+            return None
+        tok_start: int | None = None
+        for idx in range(total_len):
+            s_off, e_off = int(offsets[idx][0]), int(offsets[idx][1])
+            if e_off > c0:
+                if s_off != c0:
+                    return None
+                tok_start = idx
+                break
+        if tok_start is None:
+            return None
+        tok_end = total_len
+        for idx in range(tok_start, total_len):
+            s_off = int(offsets[idx][0])
+            if s_off >= c1:
+                tok_end = idx
+                break
+        if tok_end <= tok_start:
+            return None
+        prev_end = int(offsets[tok_end - 1][1])
+        if prev_end != c1:
+            return None
+        mapped.append((tok_start, tok_end))
+    return mapped
+
+
+def _encode_multiturn_messages_sft(
+    row: Mapping[str, Any],
+    processor: Any,
+    *,
+    vision: bool,
+    max_length: int,
+    family: ModelFamilyAdapter,
+    reasoning_effort: str,
+    enable_thinking: bool | None,
+    loss_mode: str,
+    sft_all_turns: bool,
+    row_image_paths: Sequence[Any],
+    tool_declarations: Sequence[Mapping[str, Any]] | None,
+) -> dict[str, Any]:
+    """Encode a Goedel-V3 / OpenAI ``messages`` row with exact per-turn loss alignment."""
+    import torch
+
+    raw_messages = row["messages"]
+    has_loss_meta = any(isinstance(m, Mapping) and m.get("loss") is not None for m in raw_messages)
+    all_turns_active = bool(sft_all_turns or has_loss_meta)
+
+    if all_turns_active:
+        supervised_indices = [
+            idx
+            for idx, msg in enumerate(raw_messages)
+            if _is_turn_supervised(msg, sft_all_turns=sft_all_turns)
+        ]
+    else:
+        last_asst = max(
+            (idx for idx, msg in enumerate(raw_messages) if msg.get("role") == "assistant"),
+            default=-1,
+        )
+        supervised_indices = [last_asst] if last_asst >= 0 else []
+
+    if not supervised_indices:
+        raise ValueError(f"{row['id']}: zero supervised assistant turns in 'messages'")
+
+    norm_messages, msg_images, cum_img_counts = _normalize_multiturn_messages_for_template(
+        raw_messages,
+        row_id=row.get("id", "<unknown>"),
+        vision=vision,
+        row_image_paths=row_image_paths,
+    )
+    all_image_paths = list(row_image_paths) if row_image_paths else list(msg_images)
+    has_any_image = bool(all_image_paths)
+    images: list[Any] = []
+    if has_any_image:
+        from PIL import Image
+
+        for img_path in all_image_paths:
+            with Image.open(img_path) as source:
+                images.append(source.convert("RGB"))
+
+    extra = normalize_family_thinking_kwargs(
+        family,
+        processor=processor,
+        reasoning_effort=reasoning_effort,
+        enable_thinking=enable_thinking,
+        preserve_thinking=True if all_turns_active else False,
+    )
+    template_kwargs: dict[str, Any] = {
+        "tokenize": False,
+        "add_generation_prompt": False,
+        **extra,
+    }
+    if all_turns_active:
+        template_kwargs["preserve_thinking"] = True
+        template_kwargs["clear_thinking"] = False
+    raw_tools = row.get("tools")
+    effective_tools: list[dict[str, Any]] | None = None
+    if isinstance(raw_tools, Sequence) and not isinstance(raw_tools, (str, bytes)) and raw_tools:
+        effective_tools = [dict(t) for t in raw_tools if isinstance(t, Mapping)]
+    elif tool_declarations:
+        effective_tools = [dict(t) for t in tool_declarations]
+    if effective_tools:
+        template_kwargs["tools"] = effective_tools
+    filtered_kwargs = _filter_apply_chat_template_kwargs(processor, template_kwargs)
+
+    full_text = str(processor.apply_chat_template(norm_messages, **filtered_kwargs))
+
+    needed_prefixes: set[int] = set()
+    for k in supervised_indices:
+        needed_prefixes.add(k)
+        if k > 0:
+            needed_prefixes.add(k - 1)
+    prefix_source_msgs = norm_messages
+    if not all_turns_active and len(supervised_indices) == 1:
+        only_k = supervised_indices[0]
+        prefix_source_msgs = [
+            {mk: mv for mk, mv in m.items() if mk != "reasoning_content"}
+            if (idx < only_k and m.get("role") == "assistant")
+            else m
+            for idx, m in enumerate(norm_messages)
+        ]
+    prefixes: dict[int, str] = {}
+    for k in sorted(needed_prefixes):
+        if k == len(norm_messages) - 1:
+            prefixes[k] = full_text
+        else:
+            prefixes[k] = str(
+                processor.apply_chat_template(prefix_source_msgs[: k + 1], **filtered_kwargs)
+            )
+
+    char_spans: list[tuple[int, int, int]] = []
+    for k in supervised_indices:
+        prev_prefix = "" if k == 0 else prefixes[k - 1]
+        cur_prefix = prefixes[k]
+        if not full_text.startswith(cur_prefix) or not cur_prefix.startswith(prev_prefix):
+            if not all_turns_active and k == len(norm_messages) - 1:
+                found_hdr_pos = -1
+                found_hdr_len = 0
+                for hdr in _ASSISTANT_TURN_HEADERS:
+                    pos = full_text.rfind(hdr)
+                    if pos > found_hdr_pos:
+                        found_hdr_pos = pos
+                        found_hdr_len = len(hdr)
+                if found_hdr_pos >= 0:
+                    sup_c0 = found_hdr_pos + found_hdr_len
+                    sup_c1 = len(full_text)
+                    if full_text.endswith(_TURN_END_NEWLINE_SUFFIXES):
+                        sup_c1 -= 1
+                    if sup_c1 > sup_c0:
+                        char_spans.append((k, sup_c0, sup_c1))
+                        continue
+            raise ValueError(
+                f"{row['id']}: chat template prefix mismatch at turn {k} during boundary alignment"
+            )
+        turn_text = cur_prefix[len(prev_prefix) :]
+        header_offset = 0
+        matched_hdr = False
+        for hdr in _ASSISTANT_TURN_HEADERS:
+            if turn_text.startswith(hdr):
+                header_offset = len(hdr)
+                matched_hdr = True
+                break
+        if not matched_hdr and k == 0:
+            for hdr in _ASSISTANT_TURN_HEADERS:
+                pos = turn_text.find(hdr)
+                if pos >= 0:
+                    header_offset = pos + len(hdr)
+                    matched_hdr = True
+                    break
+        sup_c0 = len(prev_prefix) + header_offset
+        sup_c1 = len(cur_prefix)
+        if turn_text.endswith(_TURN_END_NEWLINE_SUFFIXES):
+            sup_c1 -= 1
+        if sup_c1 <= sup_c0:
+            raise ValueError(f"{row['id']}: empty supervised assistant span at turn {k}")
+        char_spans.append((k, sup_c0, sup_c1))
+
+    def _tokenize(text: str, imgs: Sequence[Any] | None = None) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "text": [text],
+            "return_tensors": "pt",
+            "padding": False,
+            "truncation": False,
+        }
+        if imgs:
+            kwargs["images"] = list(imgs)
+        else:
+            kwargs["add_special_tokens"] = False
+        return dict(processor(**kwargs))
+
+    full = _tokenize(full_text, images if has_any_image else None)
+    full.pop("position_ids", None)
+    full.pop("rope_deltas", None)
+    if has_any_image and full.get("mm_token_type_ids") is None and "input_ids" in full:
+        full["mm_token_type_ids"] = build_mm_token_type_ids(
+            full["input_ids"],
+            image_token_id=family.image_pad_token_id,
+            video_token_id=family.video_pad_token_id,
+        )
+
+    full_ids = [int(t) for t in full["input_ids"][0].tolist()]
+    length = len(full_ids)
+    if length > max_length:
+        raise ValueError(
+            f"{row['id']}: {length} tokens exceeds --max-length={max_length}; no truncation applied"
+        )
+    if has_any_image:
+        if "pixel_values" not in full or not full["pixel_values"].numel():
+            raise ValueError(f"{row['id']}: vision processor omitted image tensors")
+    else:
+        for key in ("pixel_values", "image_grid_thw"):
+            if key in full:
+                raise ValueError(f"{row['id']}: unexpected image tensor {key!r} for text-only row")
+
+    token_spans: list[tuple[int, int]] | None = None
+    if not has_any_image:
+        tok_target = getattr(processor, "tokenizer", processor)
+        try:
+            off_enc = tok_target(
+                text=[full_text],
+                return_tensors=None,
+                padding=False,
+                truncation=False,
+                add_special_tokens=False,
+                return_offsets_mapping=True,
+            )
+            raw_offs = off_enc.get("offset_mapping") if isinstance(off_enc, Mapping) else None
+            if isinstance(raw_offs, list) and raw_offs and isinstance(raw_offs[0], list):
+                raw_offs = raw_offs[0]
+            if raw_offs is not None and hasattr(raw_offs, "tolist"):
+                raw_offs = raw_offs.tolist()
+            if isinstance(raw_offs, Sequence):
+                token_spans = _map_char_spans_with_offsets(
+                    raw_offs, [(c0, c1) for _, c0, c1 in char_spans], length
+                )
+        except (TypeError, KeyError, ValueError):
+            token_spans = None
+
+    if token_spans is None:
+        token_spans = []
+        for k, c0, c1 in char_spans:
+            n_imgs = cum_img_counts[k] if has_any_image else 0
+            turn_imgs = images[:n_imgs] if (has_any_image and n_imgs > 0) else None
+            if c0 == 0:
+                start_ids: list[int] = []
+            else:
+                start_ids = [
+                    int(t) for t in _tokenize(full_text[:c0], turn_imgs)["input_ids"][0].tolist()
+                ]
+            end_ids = [
+                int(t) for t in _tokenize(full_text[:c1], turn_imgs)["input_ids"][0].tolist()
+            ]
+            if full_ids[: len(start_ids)] != start_ids or full_ids[: len(end_ids)] != end_ids:
+                raise ValueError(
+                    f"{row['id']}: token boundary prefix drift at turn {k} "
+                    "(exact cumulative prefix alignment failed)"
+                )
+            if len(end_ids) <= len(start_ids):
+                raise ValueError(f"{row['id']}: zero supervised tokens at turn {k}")
+            token_spans.append((len(start_ids), len(end_ids)))
+
+    if loss_mode == "full_document":
+        labels = list(full_ids)
+        prompt_len: int | None = None
+        prompt_batch: dict[str, Any] = {
+            "input_ids": full["input_ids"][:, :0],
+            "attention_mask": full["attention_mask"][:, :0],
+        }
+    elif loss_mode == "assistant":
+        labels = [-100] * length
+        for tok_start, tok_end in token_spans:
+            for pos in range(tok_start, tok_end):
+                labels[pos] = full_ids[pos]
+        first_sup = token_spans[0][0]
+        prompt_len = first_sup if first_sup > 0 else None
+        slice_len = first_sup if first_sup > 0 else 0
+        prompt_batch = {
+            "input_ids": full["input_ids"][:, :slice_len],
+            "attention_mask": full["attention_mask"][:, :slice_len],
+        }
+        if has_any_image:
+            for vkey in ("pixel_values", "image_grid_thw", "mm_token_type_ids"):
+                if vkey in full:
+                    prompt_batch[vkey] = (
+                        full[vkey][:, :slice_len] if vkey == "mm_token_type_ids" else full[vkey]
+                    )
+    else:
+        raise ValueError(
+            f"Unsupported loss_mode {loss_mode!r}; expected 'assistant' or 'full_document'"
+        )
+
+    full["labels"] = torch.tensor([labels], dtype=full["input_ids"].dtype)
+    supervised = sum(tok != -100 for tok in labels[1:])
+    if supervised <= 0:
+        raise ValueError(f"{row['id']}: zero supervised completion tokens")
+
+    first_c0 = char_spans[0][1]
+    return {
+        "id": row["id"],
+        "full": full,
+        "prompt": prompt_batch,
+        "tokens": length,
+        "prompt_tokens": prompt_len,
+        "supervised_tokens": int(supervised),
+        "has_image": has_any_image,
+        "rendered_prompt_sha256": hashlib.sha256(full_text[:first_c0].encode("utf-8")).hexdigest(),
+        "target_sha256": hashlib.sha256(str(row.get("target", "")).encode("utf-8")).hexdigest(),
+    }
+
+
 def encode_node_sft_example(
     row: Mapping[str, Any],
     processor: Any,
@@ -615,6 +1092,7 @@ def encode_node_sft_example(
     enable_thinking: bool | None = None,
     loss_mode: str = "assistant",
     per_row_reasoning_effort: bool = False,
+    sft_all_turns: bool = False,
 ) -> dict[str, Any]:
     """Encode one SFT/RFT/CPT example with optional images and strict ``-100`` masking."""
     import torch
@@ -631,6 +1109,29 @@ def encode_node_sft_example(
     use_native_qwen4_tokens = bool(
         family.name == "qwen4_moe" and is_native_qwen4_processor(processor)
     )
+    raw_messages = row.get("messages")
+    has_messages = isinstance(raw_messages, list) and len(raw_messages) > 0
+    has_turn_loss_meta = has_messages and any(
+        isinstance(m, Mapping) and m.get("loss") is not None for m in raw_messages
+    )
+    if (
+        has_messages
+        and not raw_completion
+        and (not use_native_qwen4_tokens or sft_all_turns or has_turn_loss_meta)
+    ):
+        return _encode_multiturn_messages_sft(
+            row,
+            processor,
+            vision=vision,
+            max_length=max_length,
+            family=family,
+            reasoning_effort=reasoning_effort,
+            enable_thinking=enable_thinking,
+            loss_mode=loss_mode,
+            sft_all_turns=bool(sft_all_turns),
+            row_image_paths=row_image_paths,
+            tool_declarations=tool_declarations,
+        )
 
     if family.is_inkling and (
         history or system_prompt is not None or tool_declarations is not None
@@ -737,6 +1238,7 @@ def encode_node_sft_example(
                 reasoning_effort=reasoning_effort,
                 raw_completion=raw_completion,
                 clear_thinking=True,
+                tools=tool_declarations,
             )
         else:
             prompt_text, full_text = render_family_sft_pair(
@@ -1156,6 +1658,74 @@ def _collective_any_flag(flag: bool, device: Any) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _pack_row_is_train(row: Mapping[str, Any], *, default_is_train: bool = True) -> bool:
+    """Return True iff a raw JSONL/Parquet row belongs to the training split for packing."""
+    raw_split = row.get("split")
+    if isinstance(raw_split, str) and raw_split.strip():
+        return raw_split.strip().lower() == "train"
+    if raw_split is None or (isinstance(raw_split, str) and not raw_split.strip()):
+        return bool(default_is_train and isinstance(row.get("messages"), list) and row["messages"])
+    return False
+
+
+def _resolve_pack_sequence_sources(
+    data_dir: Path | str | None,
+    *,
+    rows: Sequence[Mapping[str, Any]],
+    output_dir: Path,
+    rank: int,
+) -> tuple[list[Path], Callable[[Mapping[str, Any]], bool] | None]:
+    """Resolve JSONL/Parquet pack sources and row filter matching ``data.load_rows`` split rules."""
+    import torch.distributed as dist
+
+    if data_dir is None:
+        syn_path = output_dir / ".synthetic_train.jsonl"
+        if rank == 0:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            syn_path.write_text(
+                "\n".join(json.dumps(r, sort_keys=True) for r in rows) + "\n",
+                encoding="utf-8",
+            )
+        if dist.is_available() and dist.is_initialized():
+            dist.barrier()
+        return [syn_path], None
+
+    data_root = Path(data_dir).resolve(strict=True)
+    jsonl_paths = sorted(data_root.glob("*.jsonl"))
+    if jsonl_paths:
+        non_eval_jsonl = [
+            p for p in jsonl_paths if p.stem.lower() not in {"eval", "val", "validation"}
+        ]
+        if non_eval_jsonl:
+            return non_eval_jsonl, _pack_row_is_train
+        return jsonl_paths, lambda r: _pack_row_is_train(r, default_is_train=False)
+
+    parquet_paths = sorted(data_root.glob("*.parquet"))
+    if not parquet_paths:
+        raise ValueError(
+            f"No root-level *.jsonl or *.parquet files in {data_root} for --pack-sequences"
+        )
+
+    pq_jsonl = output_dir / ".packed_parquet_train.jsonl"
+    if rank == 0:
+        import pyarrow.parquet as pq
+
+        output_dir.mkdir(parents=True, exist_ok=True)
+        with pq_jsonl.open("w", encoding="utf-8") as fh:
+            for pq_path in parquet_paths:
+                default_is_train = pq_path.stem.lower() not in {"eval", "val", "validation"}
+                pf = pq.ParquetFile(pq_path)
+                for batch in pf.iter_batches(batch_size=1024):
+                    for raw_row in batch.to_pylist():
+                        if not isinstance(raw_row, dict):
+                            raise ValueError(f"{pq_path.name}: expected row dicts")
+                        if _pack_row_is_train(raw_row, default_is_train=default_is_train):
+                            fh.write(json.dumps(raw_row, sort_keys=True, ensure_ascii=False) + "\n")
+    if dist.is_available() and dist.is_initialized():
+        dist.barrier()
+    return [pq_jsonl], None
+
+
 def _init_distributed() -> tuple[int, int, int, Any, Any, bool]:
     import torch
     import torch.distributed as dist
@@ -1287,6 +1857,11 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             processor = AutoTokenizer.from_pretrained(str(args.model), **load_kwargs)
 
         lazy_mode = bool(args.lazy_encode or args.pack_sequences)
+        sft_all_turns = bool(getattr(args, "sft_all_turns", False))
+        full_ft = bool(getattr(args, "full_ft", False))
+        save_on_cpu_arg = getattr(args, "save_on_cpu", None)
+        eff_save_on_cpu = bool(full_ft) if save_on_cpu_arg is None else bool(save_on_cpu_arg)
+        grad_ckpt = bool(getattr(args, "gradient_checkpointing", True))
         step_schedule: list[list[int]] = []
         train_by_idx: dict[int, dict[str, Any]] = {}
         if not args.pack_sequences:
@@ -1307,6 +1882,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                         enable_thinking=args.enable_thinking,
                         loss_mode=args.loss_mode,
                         per_row_reasoning_effort=args.per_row_reasoning_effort,
+                        sft_all_turns=sft_all_turns,
                     )
                     # Drop unused duplicate prompt pixel_values to halve host RAM footprint.
                     encoded.pop("prompt", None)
@@ -1325,6 +1901,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 enable_thinking=args.enable_thinking,
                 loss_mode=args.loss_mode,
                 per_row_reasoning_effort=args.per_row_reasoning_effort,
+                sft_all_turns=sft_all_turns,
             )
             encoded.pop("prompt", None)
             eval_data.append(encoded)
@@ -1343,7 +1920,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             lora_dropout=0.0,
             attn_implementation=args.attn_implementation,
             lora_targets=args.lora_targets,
-            gradient_checkpointing=True,
+            gradient_checkpointing=grad_ckpt,
             init_adapter=args.init_adapter,
             model_family=family.name,
             revision=args.revision,
@@ -1353,6 +1930,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             allow_vision_lora=allow_vision_lora,
             vision_lora_scope=vision_lora_scope,
             ple_cpu_offload=ple_cpu_offload,
+            full_ft=full_ft,
         )
         load_s = time.perf_counter() - t_load0
 
@@ -1390,6 +1968,10 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
         if allow_vision_lora:
             run_identity["allow_vision_lora"] = True
             run_identity["vision_lora_scope"] = vision_lora_scope
+        if full_ft:
+            run_identity["full_ft"] = True
+        if sft_all_turns:
+            run_identity["sft_all_turns"] = True
 
         run_config: dict[str, Any] = {
             "workflow": "node_sft_rft",
@@ -1404,6 +1986,10 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             "min_lr": args.min_lr,
             "warmup_steps": args.warmup_steps,
             "max_length": args.max_length,
+            "full_ft": full_ft,
+            "save_on_cpu": eff_save_on_cpu,
+            "sft_all_turns": sft_all_turns,
+            "gradient_checkpointing": grad_ckpt,
             "lora_rank": built["lora_rank"],
             "lora_alpha": built["lora_alpha"],
             "lora_target_count": len(built["target_modules"]),
@@ -1419,9 +2005,13 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 "full-checkpoint-resume"
                 if args.resume is not None
                 else (
-                    "adapter-warm-start; fresh optimizer/RNG/dataloader"
-                    if args.init_adapter is not None
-                    else "fresh-lora"
+                    "full-ft"
+                    if full_ft
+                    else (
+                        "adapter-warm-start; fresh optimizer/RNG/dataloader"
+                        if args.init_adapter is not None
+                        else "fresh-lora"
+                    )
                 )
             ),
             "attn_implementation": built["attn_implementation"],
@@ -1467,24 +2057,18 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
 
         stream: PackedSequenceStream | None = None
         if args.pack_sequences:
-            if args.data_dir is None:
-                syn_path = output_dir / ".synthetic_train.jsonl"
-                if rank == 0:
-                    syn_path.write_text(
-                        "\n".join(json.dumps(r, sort_keys=True) for r in rows) + "\n",
-                        encoding="utf-8",
-                    )
-                if dist.is_available() and dist.is_initialized():
-                    dist.barrier()
-                pack_paths = [syn_path]
-                pack_filter = None
-            else:
-                pack_paths = sorted(Path(args.data_dir).resolve(strict=True).glob("*.jsonl"))
-                pack_filter = lambda r: str(r.get("split", "")).strip().lower() == "train"  # noqa: E731
+            pack_paths, pack_filter = _resolve_pack_sequence_sources(
+                args.data_dir,
+                rows=rows,
+                output_dir=output_dir,
+                rank=rank,
+            )
 
             def _encode_raw_for_pack(raw_row: dict[str, Any]) -> dict[str, Any]:
                 row_copy = dict(raw_row)
-                if args.raw_completion:
+                if "messages" in row_copy and row_copy["messages"] is not None:
+                    row_copy = normalize_messages_sft_row(row_copy)
+                elif args.raw_completion:
                     comp = row_copy.get("raw_completion")
                     if comp is None:
                         comp = row_copy.get("target")
@@ -1500,6 +2084,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                     enable_thinking=args.enable_thinking,
                     loss_mode=args.loss_mode,
                     per_row_reasoning_effort=args.per_row_reasoning_effort,
+                    sft_all_turns=sft_all_turns,
                 )
                 return {
                     "id": str(row_copy["id"]),
@@ -1540,6 +2125,9 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 scheduler=scheduler,
                 expected_identity=run_identity,
                 device=device,
+                rank=rank,
+                world_size=world_size,
+                full_ft=full_ft,
                 allow_vision_lora=allow_vision_lora,
             )
             resumed_state = resumed["state"]
@@ -1549,10 +2137,17 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             if stream is not None:
                 stream.load_state_dict(resumed_state["packed_stream_state"])
 
-        initial_local = {
-            name: _param_local_view(param).detach().float().cpu().clone()
-            for name, param in trainable.items()
-        }
+        if full_ft:
+            tracked_names = sorted(trainable)[:8]
+            initial_local = {
+                name: _param_local_view(trainable[name]).detach().float().cpu().clone()
+                for name in tracked_names
+            }
+        else:
+            initial_local = {
+                name: _param_local_view(param).detach().float().cpu().clone()
+                for name, param in trainable.items()
+            }
 
         before = evaluate_fsdp_sft(
             model,
@@ -1622,6 +2217,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                             enable_thinking=args.enable_thinking,
                             loss_mode=args.loss_mode,
                             per_row_reasoning_effort=args.per_row_reasoning_effort,
+                            sft_all_turns=sft_all_turns,
                         )
                         encoded.pop("prompt", None)
                         batch_examples.append(encoded)
@@ -1800,6 +2396,8 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                     state=ckpt_state,
                     identity=run_identity,
                     rank=rank,
+                    world_size=world_size,
+                    full_ft=full_ft,
                     allow_vision_lora=allow_vision_lora,
                 )
                 if rank == 0:
@@ -1813,7 +2411,10 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
         local_delta_sq = 0.0
         local_changed = 0
         local_nonfinite_param = False
-        for name, param in trainable.items():
+        delta_items = (
+            ((name, trainable[name]) for name in initial_local) if full_ft else trainable.items()
+        )
+        for name, param in delta_items:
             cur_local = _param_local_view(param).detach().float().cpu()
             if not bool(torch.isfinite(cur_local).all()):
                 local_nonfinite_param = True
@@ -1829,11 +2430,11 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
         )
         dist.all_reduce(delta_vec, op=dist.ReduceOp.SUM)
         if delta_vec[2].item() > 0.0:
-            raise RuntimeError("Nonfinite trained LoRA parameter detected after training")
+            raise RuntimeError("Nonfinite trained parameter detected after training")
         global_delta_sq = float(delta_vec[0].item())
         global_changed = int(round(delta_vec[1].item()))
         if history and (global_changed == 0 or global_delta_sq == 0.0):
-            raise RuntimeError("Optimizer completed without changing any LoRA weights")
+            raise RuntimeError("Optimizer completed without changing any trainable weights")
 
         after = evaluate_fsdp_sft(
             model,
@@ -1849,61 +2450,74 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             wb.log({f"eval_after/{k}": v for k, v in after.items()}, step=args.steps + 1)
             print(json.dumps({"event": "eval_after", **after}), flush=True)
 
-        adapter_dir = output_dir / "adapter"
-        gather_and_save_peft_adapter(
-            model,
-            adapter_dir,
-            processor=processor,
-            adapter_name="default",
-            rank=rank,
-            overwrite=True,
-            allow_vision_lora=allow_vision_lora,
-        )
-
-        reload_report = verify_fsdp2_adapter_reload_parity(
-            model,
-            adapter_dir,
-            eval_data[0],
-            device=device,
-            completion_only_logits=use_completion_only_logits,
-            allow_vision_lora=allow_vision_lora,
-        )
-
+        reload_report: dict[str, Any] = {}
         vllm_export_metrics: dict[str, Any] = {}
-        if args.export_vllm_adapter:
-
-            def _export_vllm_on_rank0() -> dict[str, Any]:
-                vllm_dir = output_dir / "adapter-vllm"
-                if allow_vision_lora:
-                    vllm_export = loader_spec.export_vllm_adapter(
-                        adapter_dir,
-                        vllm_dir,
-                        overwrite=True,
-                        allow_vision_lora=True,
-                    )
-                    loader_spec.verify_vllm_adapter(
-                        vllm_dir, expected_hf_dir=adapter_dir, allow_vision_lora=True
-                    )
-                else:
-                    vllm_export = loader_spec.export_vllm_adapter(
-                        adapter_dir, vllm_dir, overwrite=True
-                    )
-                    loader_spec.verify_vllm_adapter(vllm_dir, expected_hf_dir=adapter_dir)
-                return {
-                    "vllm_adapter_format": vllm_export.get("format"),
-                    "vllm_adapter_manifest_sha256": vllm_export["manifest_sha256"],
-                    "vllm_adapter_payload_sha256": vllm_export["payload_sha256"],
-                    "vllm_adapter_tensor_count": vllm_export["tensor_count"],
-                    "vllm_adapter_remapped_forget_gate_tensors": vllm_export.get(
-                        "remapped_forget_gate_tensors", 0
-                    ),
-                }
-
-            exported_res = _run_rank0_and_broadcast_error(
-                _export_vllm_on_rank0, rank=rank, context="vLLM adapter export"
+        hf_export_dir: Path | None = None
+        if full_ft:
+            if eff_save_on_cpu:
+                hf_export_dir = save_on_cpu(
+                    model,
+                    output_dir / "hf_model",
+                    processor=processor,
+                    config=config,
+                    rank=rank,
+                    overwrite=True,
+                )
+        else:
+            adapter_dir = output_dir / "adapter"
+            gather_and_save_peft_adapter(
+                model,
+                adapter_dir,
+                processor=processor,
+                adapter_name="default",
+                rank=rank,
+                overwrite=True,
+                allow_vision_lora=allow_vision_lora,
             )
-            if rank == 0 and isinstance(exported_res, dict):
-                vllm_export_metrics = exported_res
+
+            reload_report = verify_fsdp2_adapter_reload_parity(
+                model,
+                adapter_dir,
+                eval_data[0],
+                device=device,
+                completion_only_logits=use_completion_only_logits,
+                allow_vision_lora=allow_vision_lora,
+            )
+
+            if args.export_vllm_adapter:
+
+                def _export_vllm_on_rank0() -> dict[str, Any]:
+                    vllm_dir = output_dir / "adapter-vllm"
+                    if allow_vision_lora:
+                        vllm_export = loader_spec.export_vllm_adapter(
+                            adapter_dir,
+                            vllm_dir,
+                            overwrite=True,
+                            allow_vision_lora=True,
+                        )
+                        loader_spec.verify_vllm_adapter(
+                            vllm_dir, expected_hf_dir=adapter_dir, allow_vision_lora=True
+                        )
+                    else:
+                        vllm_export = loader_spec.export_vllm_adapter(
+                            adapter_dir, vllm_dir, overwrite=True
+                        )
+                        loader_spec.verify_vllm_adapter(vllm_dir, expected_hf_dir=adapter_dir)
+                    return {
+                        "vllm_adapter_format": vllm_export.get("format"),
+                        "vllm_adapter_manifest_sha256": vllm_export["manifest_sha256"],
+                        "vllm_adapter_payload_sha256": vllm_export["payload_sha256"],
+                        "vllm_adapter_tensor_count": vllm_export["tensor_count"],
+                        "vllm_adapter_remapped_forget_gate_tensors": vllm_export.get(
+                            "remapped_forget_gate_tensors", 0
+                        ),
+                    }
+
+                exported_res = _run_rank0_and_broadcast_error(
+                    _export_vllm_on_rank0, rank=rank, context="vLLM adapter export"
+                )
+                if rank == 0 and isinstance(exported_res, dict):
+                    vllm_export_metrics = exported_res
 
         metrics: dict[str, Any] = {
             "status": "stopped_sigterm" if stop_requested else "passed",
@@ -1917,6 +2531,10 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             "eval_loss_delta": after["loss"] - before["loss"],
             "lora_delta_l2": math.sqrt(global_delta_sq),
             "lora_changed_elements": global_changed,
+            "full_ft": full_ft,
+            "save_on_cpu": eff_save_on_cpu,
+            "sft_all_turns": sft_all_turns,
+            **({"hf_model_dir": str(hf_export_dir)} if hf_export_dir is not None else {}),
             **reload_report,
             "steps": args.steps,
             "steps_completed": steps_completed,
@@ -1942,27 +2560,30 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 output_dir / "metrics-summary.json",
                 {k: v for k, v in metrics.items() if k != "history"},
             )
-            wb.log(
-                {
-                    "validation/adapter_reload_match": int(
-                        reload_report["adapter_reload_logits_match"]
-                    ),
-                    "validation/adapter_reload_max_abs": reload_report[
-                        "adapter_reload_logits_max_absolute_error"
-                    ],
-                    "validation/lora_delta_l2": metrics["lora_delta_l2"],
-                },
-                step=args.steps + 1,
-            )
+            wb_payload: dict[str, Any] = {
+                "validation/lora_delta_l2": metrics["lora_delta_l2"],
+            }
+            if "adapter_reload_logits_match" in reload_report:
+                wb_payload["validation/adapter_reload_match"] = int(
+                    reload_report["adapter_reload_logits_match"]
+                )
+                wb_payload["validation/adapter_reload_max_abs"] = reload_report[
+                    "adapter_reload_logits_max_absolute_error"
+                ]
+            wb.log(wb_payload, step=args.steps + 1)
             print(
                 json.dumps(
                     {
                         "event": "passed",
                         "eval_loss_delta": metrics["eval_loss_delta"],
-                        "adapter_reload_logits_match": reload_report["adapter_reload_logits_match"],
+                        "full_ft": full_ft,
+                        "adapter_reload_logits_match": reload_report.get(
+                            "adapter_reload_logits_match"
+                        ),
                         "vllm_adapter_tensor_count": vllm_export_metrics.get(
                             "vllm_adapter_tensor_count"
                         ),
+                        "hf_model_dir": str(hf_export_dir) if hf_export_dir is not None else None,
                     }
                 ),
                 flush=True,
