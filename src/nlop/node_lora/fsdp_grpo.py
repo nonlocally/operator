@@ -22,6 +22,7 @@ Importing this module uses ONLY the Python standard library and stdlib-only
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import json
 import math
@@ -991,6 +992,19 @@ def _load_slot_r3_snapshot(
     )
 
 
+def _resolve_nccl_timeout_seconds() -> int:
+    raw = os.environ.get("NLOP_NCCL_TIMEOUT_SECONDS", "").strip()
+    if not raw:
+        return 3600
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"NLOP_NCCL_TIMEOUT_SECONDS must be a positive integer, got {raw!r}"
+        ) from exc
+    return max(60, val)
+
+
 def _init_distributed() -> tuple[int, int, int, Any, Any, bool]:
     import torch
     import torch.distributed as dist
@@ -1008,7 +1022,11 @@ def _init_distributed() -> tuple[int, int, int, Any, Any, bool]:
 
     created_pg = False
     if not dist.is_initialized():
-        dist.init_process_group(backend="nccl", device_id=device)
+        dist.init_process_group(
+            backend="nccl",
+            device_id=device,
+            timeout=datetime.timedelta(seconds=_resolve_nccl_timeout_seconds()),
+        )
         created_pg = True
     world_size = dist.get_world_size()
     rank = dist.get_rank()

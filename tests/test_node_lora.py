@@ -2613,3 +2613,47 @@ def test_node_lora_forbids_torch_inference_mode_under_fsdp2():
                     f"{py_file.name}:{node.lineno} contains hardcoded '/tmp' string literal: "
                     f"{node.value!r}"
                 )
+
+
+def test_fsdp_init_distributed_nccl_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_init_distributed() sets an explicit NCCL watchdog timeout (default 3600s, env-overridable)."""
+    import datetime
+
+    torch = pytest.importorskip("torch")
+    import torch.distributed as dist
+    from torch.distributed import device_mesh
+
+    for mod in (fsdp_grpo, fsdp_sft):
+        recorded: list[dict[str, Any]] = []
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
+        monkeypatch.setattr(torch.cuda, "set_device", lambda _idx: None)
+        monkeypatch.setattr(dist, "is_initialized", lambda: False)
+        monkeypatch.setattr(dist, "get_world_size", lambda: 4)
+        monkeypatch.setattr(dist, "get_rank", lambda: 0)
+        monkeypatch.setattr(device_mesh, "init_device_mesh", lambda *a, **kw: ("mesh", a, kw))
+        monkeypatch.setattr(
+            dist,
+            "init_process_group",
+            lambda **kw: recorded.append(kw),
+        )
+        monkeypatch.setenv("RANK", "0")
+        monkeypatch.setenv("LOCAL_RANK", "0")
+        monkeypatch.setenv("WORLD_SIZE", "4")
+
+        monkeypatch.delenv("NLOP_NCCL_TIMEOUT_SECONDS", raising=False)
+        mod._init_distributed()
+        assert recorded[-1]["backend"] == "nccl"
+        assert recorded[-1]["timeout"] == datetime.timedelta(seconds=3600)
+
+        monkeypatch.setenv("NLOP_NCCL_TIMEOUT_SECONDS", "7200")
+        mod._init_distributed()
+        assert recorded[-1]["timeout"] == datetime.timedelta(seconds=7200)
+
+        monkeypatch.setenv("NLOP_NCCL_TIMEOUT_SECONDS", "15")
+        mod._init_distributed()
+        assert recorded[-1]["timeout"] == datetime.timedelta(seconds=60)
+
+        monkeypatch.setenv("NLOP_NCCL_TIMEOUT_SECONDS", "not-an-int")
+        with pytest.raises(ValueError, match="NLOP_NCCL_TIMEOUT_SECONDS"):
+            mod._init_distributed()
