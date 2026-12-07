@@ -2652,6 +2652,20 @@ def _bounded_tool_fault_response(
     }
 
 
+def _restore_missing_stop_token_text(
+    raw_text: str, tok_ids: Sequence[int], adapter: ModelFamilyAdapter
+) -> str:
+    if (
+        tok_ids
+        and adapter.stop_token_ids
+        and int(tok_ids[-1]) == int(adapter.stop_token_ids[0])
+        and adapter.raw_completion_eos_token
+        and not raw_text.endswith(adapter.raw_completion_eos_token)
+    ):
+        return raw_text + adapter.raw_completion_eos_token
+    return raw_text
+
+
 def _callable_accepts_kwarg(fn: Any, kwarg: str) -> bool:
     try:
         sig = inspect.signature(fn)
@@ -3243,7 +3257,9 @@ def run_async_per_rollout_step(
                 sum_cand = sum_res["candidate"]
                 s_toks = [int(t) for t in sum_cand["token_ids"]]
                 s_lps = [float(x) for x in sum_cand["old_logprobs"]]
-                s_raw = str(sum_cand.get("raw_text") or "")
+                s_raw = _restore_missing_stop_token_text(
+                    str(sum_cand.get("raw_text") or ""), s_toks, adapter
+                )
 
                 # CRITICAL invariant: assistant_mask = 0 on summary-generation tokens!
                 seg_rollout_toks.extend(s_toks)
@@ -3392,14 +3408,16 @@ def run_async_per_rollout_step(
                 cand_t = turn_res["candidate"]
                 toks_t = [int(tok) for tok in cand_t["token_ids"]]
                 lps_t = [float(lp) for lp in cand_t["old_logprobs"]]
-                raw_t = str(cand_t.get("raw_text") or "")
+                raw_t = _restore_missing_stop_token_text(
+                    str(cand_t.get("raw_text") or ""), toks_t, adapter
+                )
 
                 seg_rollout_toks.extend(toks_t)
                 seg_asst_mask.extend([1] * len(toks_t))
                 seg_old_lps.extend(lps_t)
                 seg_vllm_prompt = seg_vllm_prompt + raw_t
                 seg_raw_chunks.append(raw_t)
-                last_cand = dict(cand_t)
+                last_cand = {**cand_t, "raw_text": raw_t}
                 if want_routed and cand_t.get("routed_experts_path"):
                     seg_routed_segs.append(
                         (prompt_len_t, len(toks_t), str(cand_t["routed_experts_path"]))
@@ -4243,7 +4261,9 @@ def run_multiturn_rollout_step(
         for c_idx, cand0 in enumerate(v_task["candidates"]):
             toks0 = [int(tok) for tok in cand0["token_ids"]]
             lps0 = [float(lp) for lp in cand0["old_logprobs"]]
-            raw0 = str(cand0.get("raw_text") or "")
+            raw0 = _restore_missing_stop_token_text(
+                str(cand0.get("raw_text") or ""), toks0, adapter
+            )
             routed_segs: list[tuple[int, int, str]] = []
             if want_routed and cand0.get("routed_experts_path"):
                 routed_segs.append(
@@ -4266,7 +4286,7 @@ def run_multiturn_rollout_step(
                     "assistant_mask": [1] * len(toks0),
                     "old_logprobs": list(lps0),
                     "routed_segments": routed_segs,
-                    "last_turn_cand": dict(cand0),
+                    "last_turn_cand": {**cand0, "raw_text": raw0},
                     "full_raw_chunks": [raw0],
                     "turns": [
                         {
@@ -4560,7 +4580,9 @@ def run_multiturn_rollout_step(
             cand_t = v_cont["candidates"][0]
             toks_t = [int(tok) for tok in cand_t["token_ids"]]
             lps_t = [float(lp) for lp in cand_t["old_logprobs"]]
-            raw_t = str(cand_t.get("raw_text") or "")
+            raw_t = _restore_missing_stop_token_text(
+                str(cand_t.get("raw_text") or ""), toks_t, adapter
+            )
             prompt_len_t = len(traj["cur_prompt_ids"])
 
             traj["rollout_token_ids"].extend(toks_t)
@@ -4569,7 +4591,7 @@ def run_multiturn_rollout_step(
             traj["cur_prompt_ids"] = traj["initial_prompt_ids"] + traj["rollout_token_ids"]
             traj["cur_vllm_prompt"] = traj["cur_vllm_prompt"] + raw_t
             traj["full_raw_chunks"].append(raw_t)
-            traj["last_turn_cand"] = dict(cand_t)
+            traj["last_turn_cand"] = {**cand_t, "raw_text": raw_t}
             if want_routed and cand_t.get("routed_experts_path"):
                 traj["routed_segments"].append(
                     (prompt_len_t, len(toks_t), str(cand_t["routed_experts_path"]))
