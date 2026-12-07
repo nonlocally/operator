@@ -3080,6 +3080,26 @@ def run_async_per_rollout_step(
                 if hasattr(merged_arr, "shape")
                 else [actual_merged_len]
             )
+        elif want_routed and len(seg_routed_segs) == 1:
+            expected_merged_len = len(seg_init_pids) + len(seg_toks) - 1
+            if (
+                isinstance(routed_shape_out, Sequence)
+                and not isinstance(routed_shape_out, (str, bytes))
+                and len(routed_shape_out) >= 1
+            ):
+                actual_len = int(routed_shape_out[0])
+            else:
+                assert load_routed_fn is not None
+                arr0 = load_routed_fn(seg_routed_segs[0][2])
+                actual_len = int(arr0.shape[0]) if hasattr(arr0, "shape") else len(arr0)
+                routed_shape_out = (
+                    [int(x) for x in arr0.shape] if hasattr(arr0, "shape") else [actual_len]
+                )
+            if actual_len != expected_merged_len:
+                raise RuntimeError(
+                    f"Merged routed_experts length mismatch for {cand_id} seg {seg_idx}: "
+                    f"expected {expected_merged_len}, got {actual_len}"
+                )
         return routed_path_out, routed_shape_out
 
     def _build_turn_request(
@@ -3218,6 +3238,7 @@ def run_async_per_rollout_step(
         seg_rollout_toks: list[int] = []
         seg_asst_mask: list[int] = []
         seg_old_lps: list[float] = []
+        last_routed_rollout_len = 0
         seg_routed_segs: list[tuple[int, int, str]] = []
         seg_turns: list[dict[str, Any]] = []
         seg_raw_chunks: list[str] = []
@@ -3225,6 +3246,10 @@ def run_async_per_rollout_step(
         turn_in_seg = 0
 
         def _commit_current_segment() -> None:
+            if len(seg_rollout_toks) > last_routed_rollout_len:
+                del seg_rollout_toks[last_routed_rollout_len:]
+                del seg_asst_mask[last_routed_rollout_len:]
+                del seg_old_lps[last_routed_rollout_len:]
             if not seg_rollout_toks and not seg_turns:
                 return
             assert seg_init_pids is not None
@@ -3261,8 +3286,8 @@ def run_async_per_rollout_step(
         def _compact_into_next_segment(extra_note: str = "") -> None:
             nonlocal seg_idx, seg_init_pids, seg_vllm_prompt, seg_messages, seg_img_paths
             nonlocal seg_tool_img_paths, seg_rollout_toks, seg_asst_mask, seg_old_lps
-            nonlocal seg_routed_segs, seg_turns, seg_raw_chunks, last_cand, turn_in_seg
-            nonlocal traj_elapsed, traj_out_tokens
+            nonlocal last_routed_rollout_len, seg_routed_segs, seg_turns, seg_raw_chunks
+            nonlocal last_cand, turn_in_seg, traj_elapsed, traj_out_tokens
 
             assert seg_init_pids is not None and tokenize_fn is not None
             cur_seg_len = len(seg_init_pids) + len(seg_rollout_toks)
@@ -3334,6 +3359,7 @@ def run_async_per_rollout_step(
                 seg_rollout_toks.extend(s_toks)
                 seg_asst_mask.extend([0] * len(s_toks))
                 seg_old_lps.extend(s_lps)
+                last_routed_rollout_len = len(seg_rollout_toks)
                 seg_vllm_prompt = seg_vllm_prompt + s_raw
                 seg_raw_chunks.append(s_raw)
                 if want_routed and sum_cand.get("routed_experts_path"):
@@ -3391,6 +3417,7 @@ def run_async_per_rollout_step(
             seg_rollout_toks = []
             seg_asst_mask = []
             seg_old_lps = []
+            last_routed_rollout_len = 0
             seg_routed_segs = []
             seg_turns = []
             seg_raw_chunks = []
@@ -3484,6 +3511,7 @@ def run_async_per_rollout_step(
                 seg_rollout_toks.extend(toks_t)
                 seg_asst_mask.extend([1] * len(toks_t))
                 seg_old_lps.extend(lps_t)
+                last_routed_rollout_len = len(seg_rollout_toks)
                 seg_vllm_prompt = seg_vllm_prompt + raw_t
                 seg_raw_chunks.append(raw_t)
                 last_cand = {**cand_t, "raw_text": raw_t}
@@ -4355,6 +4383,7 @@ def run_multiturn_rollout_step(
                     "cur_prompt_ids": list(init_prompt_ids) + list(toks0),
                     "cur_vllm_prompt": str(req_task["prompt"]) + raw0,
                     "rollout_token_ids": list(toks0),
+                    "last_routed_rollout_len": len(toks0),
                     "assistant_mask": [1] * len(toks0),
                     "old_logprobs": list(lps0),
                     "routed_segments": routed_segs,
@@ -4662,6 +4691,7 @@ def run_multiturn_rollout_step(
             traj["rollout_token_ids"].extend(toks_t)
             traj["assistant_mask"].extend([1] * len(toks_t))
             traj["old_logprobs"].extend(lps_t)
+            traj["last_routed_rollout_len"] = len(traj["rollout_token_ids"])
             traj["cur_prompt_ids"] = traj["initial_prompt_ids"] + traj["rollout_token_ids"]
             traj["cur_vllm_prompt"] = traj["cur_vllm_prompt"] + raw_t
             traj["full_raw_chunks"].append(raw_t)
@@ -4686,6 +4716,11 @@ def run_multiturn_rollout_step(
     for t_idx, (prompt_info, task_trajs) in enumerate(zip(step_prompts, trajs, strict=True)):
         final_cands: list[dict[str, Any]] = []
         for c_idx, traj in enumerate(task_trajs):
+            routed_len = int(traj.get("last_routed_rollout_len", len(traj["rollout_token_ids"])))
+            if len(traj["rollout_token_ids"]) > routed_len:
+                del traj["rollout_token_ids"][routed_len:]
+                del traj["assistant_mask"][routed_len:]
+                del traj["old_logprobs"][routed_len:]
             last_cand = traj["last_turn_cand"]
             routed_path_out: str | None = last_cand.get("routed_experts_path")
             routed_shape_out = last_cand.get("routed_experts_shape")
@@ -4716,6 +4751,28 @@ def run_multiturn_rollout_step(
                     if hasattr(merged_arr, "shape")
                     else [actual_merged_len]
                 )
+            elif want_routed and len(traj["routed_segments"]) == 1:
+                expected_merged_len = (
+                    len(traj["initial_prompt_ids"]) + len(traj["rollout_token_ids"]) - 1
+                )
+                if (
+                    isinstance(routed_shape_out, Sequence)
+                    and not isinstance(routed_shape_out, (str, bytes))
+                    and len(routed_shape_out) >= 1
+                ):
+                    actual_len = int(routed_shape_out[0])
+                else:
+                    assert load_routed_fn is not None
+                    arr0 = load_routed_fn(traj["routed_segments"][0][2])
+                    actual_len = int(arr0.shape[0]) if hasattr(arr0, "shape") else len(arr0)
+                    routed_shape_out = (
+                        [int(x) for x in arr0.shape] if hasattr(arr0, "shape") else [actual_len]
+                    )
+                if actual_len != expected_merged_len:
+                    raise RuntimeError(
+                        f"Merged routed_experts length mismatch for {traj['candidate_id']}: "
+                        f"expected {expected_merged_len}, got {actual_len}"
+                    )
 
             asst_mask = list(traj["assistant_mask"])
             truncated_out = bool(last_cand.get("truncated", False)) or (

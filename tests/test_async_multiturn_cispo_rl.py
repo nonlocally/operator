@@ -2128,3 +2128,415 @@ def test_dynamic_sampling_accumulates_mixed_groups_and_cli_identity_compat():
         assert ident["overlong_penalty_coef"] == 0.5
         assert ident["overlong_buffer_tokens"] == 4096
         assert ident["min_mixed_groups"] == 2
+
+
+def test_run_async_per_rollout_step_routed_experts_trims_trailing_tool_tokens(
+    tmp_path: Path,
+) -> None:
+    tok = _DummyTokenizer()
+    counter = {"n": 0}
+    cnt_lock = threading.Lock()
+
+    def _save_routed(
+        ipc_dir: Path,
+        prompt_ids: list[int],
+        toks: list[int],
+        *,
+        corrupt_delta: int = 0,
+    ) -> tuple[str, list[int]]:
+        with cnt_lock:
+            counter["n"] += 1
+            idx = counter["n"]
+        seq_len = max(1, len(prompt_ids) + len(toks) - 1 + corrupt_delta)
+        arr = np.zeros((seq_len, 2, 2), dtype=np.int32)
+        p = ipc_dir / f"seg_{idx}.npy"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        np.save(p, arr)
+        return str(p), list(arr.shape)
+
+    def _make_prompt(tid: str) -> dict[str, Any]:
+        return {
+            "id": tid,
+            "prompt_text": f"task {tid}",
+            "vllm_prompt": f"<user>task {tid}</user>\n<assistant>",
+            "prompt_ids": [1, 2, 3],
+            "prefilled_open": False,
+            "prefilled_text": False,
+            "image_path": None,
+            "image_paths": [],
+        }
+
+    # --- Subcase A & B: straggler_cutoff after tool append (2 segs AND 1 seg) ---
+    for single_seg_only, corrupt_short in ((False, False), (True, False), (True, True)):
+        fast_done = threading.Event()
+        slow_in_target_tool = threading.Event()
+        sub_dir = tmp_path / f"strag_{single_seg_only}_{corrupt_short}"
+
+        class _CutoffToolExecutor:
+            def execute_tool(
+                self,
+                *,
+                tool_name: str,
+                args: dict[str, Any],
+                task_id: str,
+                turn: int,
+                **_kwargs: Any,
+            ) -> dict[str, Any]:
+                del tool_name, task_id, turn
+                if args.get("wait_fast"):
+                    slow_in_target_tool.set()
+                    fast_done.wait(timeout=2.0)
+                    time.sleep(0.02)
+                return {
+                    "ok": True,
+                    "output": "tool output trailing tokens",
+                    "done": False,
+                }
+
+        def _cutoff_rollout_turn(
+            req_payload: dict[str, Any], _ep_idx: int, _ep_url: str
+        ) -> dict[str, Any]:
+            entry = req_payload["tasks"][0]
+            tid = entry["task_id"]
+            pids = list(entry.get("expected_prompt_token_ids") or [1, 2, 3])
+            toks = [30, 31, 32, 33, 34, 35]
+            if "-fast-" in tid:
+                slow_in_target_tool.wait(timeout=2.0)
+                raw = "done"
+            elif tid.endswith("::s0t0"):
+                wait_flag = "true" if single_seg_only else "false"
+                raw = f'<tool_call>{{"name": "bash", "arguments": {{"wait_fast": {wait_flag}}}}}</tool_call>'
+            else:
+                raw = '<tool_call>{"name": "bash", "arguments": {"wait_fast": true}}</tool_call>'
+            r_path, r_shape = _save_routed(
+                sub_dir / "raw",
+                pids,
+                toks,
+                corrupt_delta=-2 if (corrupt_short and "-slow-" in tid) else 0,
+            )
+            if "-fast-" in tid:
+                fast_done.set()
+            return {
+                "prompt_token_ids": pids,
+                "candidate": {
+                    "candidate_id": f"{tid}-c0",
+                    "token_ids": toks,
+                    "old_logprobs": [-0.2] * len(toks),
+                    "raw_text": raw,
+                    "finish_reason": "stop",
+                    "truncated": False,
+                    "routed_experts_path": r_path,
+                    "routed_experts_shape": r_shape,
+                },
+                "elapsed_seconds": 0.005,
+                "output_tokens": len(toks),
+            }
+
+        kwargs = {
+            "rollout_turn_fn": _cutoff_rollout_turn,
+            "tool_executor": _CutoffToolExecutor(),
+            "tokenize_fn": lambda s: tok(s)["input_ids"],
+            "global_step": 1,
+            "policy_version": 0,
+            "active_vllm_dir": None,
+            "step_prompts": [_make_prompt("fast"), _make_prompt("slow")],
+            "reasoning_effort": "low",
+            "group_size": 1,
+            "seed": 7,
+            "r3_mode": "replay",
+            "step_ipc_dir": sub_dir,
+            "temperature": 1.0,
+            "top_p": 1.0,
+            "top_k": -1,
+            "max_tokens": 32,
+            "max_length": 512,
+            "max_turns": 4,
+            "rollout_concurrency": 4,
+            "straggler_cutoff": 0.5,
+            "straggler_grace_seconds": 0.0,
+            "family": "qwen4_moe",
+            "processor": tok,
+        }
+        if corrupt_short:
+            with pytest.raises(RuntimeError, match="Merged routed_experts length mismatch"):
+                vllm_train.run_async_per_rollout_step(**kwargs)
+            continue
+
+        resp = vllm_train.run_async_per_rollout_step(**kwargs)
+        slow_cand = [t for t in resp["tasks"] if t["task_id"] == "slow"][0]["candidates"][0]
+        assert slow_cand["stop_reason"] == "straggler_cutoff"
+        assert slow_cand["truncated"] is True
+        expected_turns = 1 if single_seg_only else 2
+        assert len(slow_cand["turns"]) == expected_turns
+        assert slow_cand["turns"][-1]["tool_response"] is not None
+        assert (
+            len(slow_cand["token_ids"])
+            == len(slow_cand["assistant_mask"])
+            == len(slow_cand["old_logprobs"])
+        )
+        arr = np.load(slow_cand["routed_experts_path"])
+        assert arr.shape[0] == len(slow_cand["prompt_ids"]) + len(slow_cand["token_ids"]) - 1
+
+    # --- Subcase C: max_length triggered after Turn 1 appends tool_token_ids ---
+    class _LongToolExecutor:
+        def execute_tool(self, **_kwargs: Any) -> dict[str, Any]:
+            return {"ok": True, "output": "x" * 24, "done": False}
+
+    def _maxlen_rollout_turn(
+        req_payload: dict[str, Any], _ep_idx: int, _ep_url: str
+    ) -> dict[str, Any]:
+        entry = req_payload["tasks"][0]
+        pids = list(entry.get("expected_prompt_token_ids") or [1, 2, 3])
+        toks = [40, 41, 42, 43, 44, 45]
+        r_path, r_shape = _save_routed(tmp_path / "maxlen" / "raw", pids, toks)
+        return {
+            "prompt_token_ids": pids,
+            "candidate": {
+                "candidate_id": f"{entry['task_id']}-c0",
+                "token_ids": toks,
+                "old_logprobs": [-0.1] * len(toks),
+                "raw_text": '<tool_call>{"name": "bash", "arguments": {}}</tool_call>',
+                "finish_reason": "stop",
+                "truncated": False,
+                "routed_experts_path": r_path,
+                "routed_experts_shape": r_shape,
+            },
+            "elapsed_seconds": 0.005,
+            "output_tokens": len(toks),
+        }
+
+    resp_len = vllm_train.run_async_per_rollout_step(
+        rollout_turn_fn=_maxlen_rollout_turn,
+        tool_executor=_LongToolExecutor(),
+        tokenize_fn=lambda s: [20 + (ord(c) % 40) for c in s[:16]] or [21],
+        global_step=2,
+        policy_version=0,
+        active_vllm_dir=None,
+        step_prompts=[_make_prompt("maxlen")],
+        reasoning_effort="low",
+        group_size=1,
+        seed=11,
+        r3_mode="replay",
+        step_ipc_dir=tmp_path / "maxlen",
+        temperature=1.0,
+        top_p=1.0,
+        top_k=-1,
+        max_tokens=32,
+        max_length=40,
+        max_turns=5,
+        max_consecutive_identical_tool_calls=10,
+        rollout_concurrency=1,
+        family="qwen4_moe",
+        processor=tok,
+    )
+    len_cand = resp_len["tasks"][0]["candidates"][0]
+    assert len_cand["stop_reason"] == "max_length"
+    assert len_cand["truncated"] is True
+    assert len_cand["turns"][-1]["tool_response"] is not None
+    arr_len = np.load(len_cand["routed_experts_path"])
+    assert arr_len.shape[0] == len(len_cand["prompt_ids"]) + len(len_cand["token_ids"]) - 1
+
+    # --- Subcase D: max_segments=2 compaction + seg 1 hitting max_segments ---
+    def _compact_rollout_turn(
+        req_payload: dict[str, Any], _ep_idx: int, _ep_url: str
+    ) -> dict[str, Any]:
+        entry = req_payload["tasks"][0]
+        pids = list(entry.get("expected_prompt_token_ids") or [1, 2, 3])
+        toks = [50, 51, 52, 53, 54, 55]
+        is_summary = "::summary" in entry["task_id"]
+        raw = (
+            "summary text"
+            if is_summary
+            else '<tool_call>{"name": "bash", "arguments": {}}</tool_call>'
+        )
+        r_path, r_shape = _save_routed(tmp_path / "maxseg" / "raw", pids, toks)
+        return {
+            "prompt_token_ids": pids,
+            "candidate": {
+                "candidate_id": f"{entry['task_id']}-c0",
+                "token_ids": toks,
+                "old_logprobs": [-0.1] * len(toks),
+                "raw_text": raw,
+                "finish_reason": "stop",
+                "truncated": False,
+                "routed_experts_path": r_path,
+                "routed_experts_shape": r_shape,
+            },
+            "elapsed_seconds": 0.005,
+            "output_tokens": len(toks),
+        }
+
+    resp_seg = vllm_train.run_async_per_rollout_step(
+        rollout_turn_fn=_compact_rollout_turn,
+        tool_executor=_LongToolExecutor(),
+        tokenize_fn=lambda s: [20 + (ord(c) % 40) for c in s[:10]] or [21],
+        global_step=3,
+        policy_version=0,
+        active_vllm_dir=None,
+        step_prompts=[_make_prompt("maxseg")],
+        reasoning_effort="low",
+        group_size=1,
+        seed=13,
+        r3_mode="replay",
+        step_ipc_dir=tmp_path / "maxseg",
+        temperature=1.0,
+        top_p=1.0,
+        top_k=-1,
+        max_tokens=32,
+        max_length=128,
+        max_turns=6,
+        max_consecutive_identical_tool_calls=10,
+        rollout_concurrency=1,
+        compaction_window_tokens=64,
+        compact_at_tokens=20,
+        max_segments=2,
+        family="qwen4_moe",
+        processor=tok,
+    )
+    seg_cand = resp_seg["tasks"][0]["candidates"][0]
+    assert seg_cand["stop_reason"] == "max_segments"
+    assert seg_cand["truncated"] is True
+    assert len(seg_cand["segments"]) == 2
+    for seg in seg_cand["segments"]:
+        assert len(seg["token_ids"]) == len(seg["assistant_mask"]) == len(seg["old_logprobs"])
+        seg_arr = np.load(seg["routed_experts_path"])
+        assert seg_arr.shape[0] == len(seg["prompt_ids"]) + len(seg["token_ids"]) - 1
+
+
+def test_sync_and_node_multiturn_rollout_step_routed_experts_trims_trailing_tool_tokens(
+    tmp_path: Path,
+) -> None:
+    counter = {"n": 0}
+
+    def _tokenize(text: str) -> list[int]:
+        return [20 + (ord(c) % 40) for c in text[:18]] or [21]
+
+    class _SyncToolExecutor:
+        def execute_tool(self, **_kwargs: Any) -> dict[str, Any]:
+            return {"ok": True, "output": "z" * 24, "done": False}
+
+    for is_node in (False, True):
+        for max_length_val, expected_turns in ((26, 1), (45, 2)):
+            run_dir = tmp_path / f"{'node' if is_node else 'vllm'}_{expected_turns}"
+
+            def _gen_fn(
+                req_payload: dict[str, Any],
+                _run_dir: Path = run_dir,
+            ) -> dict[str, Any]:
+                out_tasks: list[dict[str, Any]] = []
+                for t in req_payload["tasks"]:
+                    pids = list(t.get("expected_prompt_token_ids") or [1, 2, 3])
+                    toks = [40, 41, 42, 43, 44, 45]
+                    counter["n"] += 1
+                    arr = np.zeros((len(pids) + len(toks) - 1, 2, 2), dtype=np.int32)
+                    p = _run_dir / f"r_{counter['n']}.npy"
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    np.save(p, arr)
+                    out_tasks.append(
+                        {
+                            "task_id": t["task_id"],
+                            "prompt_token_ids": pids,
+                            "candidates": [
+                                {
+                                    "candidate_id": f"{t['task_id']}-c0",
+                                    "token_ids": toks,
+                                    "old_logprobs": [-0.15] * len(toks),
+                                    "raw_text": '<tool_call>{"name": "bash", "arguments": {}}</tool_call>',
+                                    "finish_reason": "stop",
+                                    "truncated": False,
+                                    "routed_experts_path": str(p),
+                                    "routed_experts_shape": list(arr.shape),
+                                }
+                            ],
+                        }
+                    )
+                return {
+                    "status": "ok",
+                    "elapsed_seconds": 0.01,
+                    "total_output_tokens": 6 * len(out_tasks),
+                    "total_completion_tokens": 6 * len(out_tasks),
+                    "throughput_tok_per_s": 600.0,
+                    "tasks": out_tasks,
+                }
+
+            prompt_list = [
+                {
+                    "id": "t0",
+                    "prompt_text": "solve",
+                    "vllm_prompt": "<user>solve</user>\n<assistant>",
+                    "prompt_ids": [1, 2, 3],
+                    "prefilled_open": False,
+                    "prefilled_text": False,
+                    "image_path": None,
+                    "image_paths": [],
+                }
+            ]
+            if is_node:
+
+                class _NodeClient:
+                    def generate_batch(
+                        self, tasks: list[dict[str, Any]], **_kwargs: Any
+                    ) -> dict[str, Any]:
+                        return _gen_fn({"tasks": tasks})
+
+                resp = fsdp_grpo.run_node_multiturn_rollout_step(
+                    vllm_client=_NodeClient(),
+                    tool_executor=_SyncToolExecutor(),
+                    tokenize_fn=_tokenize,
+                    step_prompts=prompt_list,
+                    adapter_name=None,
+                    group_size=1,
+                    policy_version=0,
+                    global_step=1,
+                    max_tokens=32,
+                    max_length=max_length_val,
+                    temperature=1.0,
+                    top_p=1.0,
+                    top_k=-1,
+                    reasoning_effort="low",
+                    stop_token_ids=None,
+                    return_routed_experts=True,
+                    step_ipc_dir=run_dir,
+                    max_concurrency=1,
+                    seed=5,
+                    max_turns=4,
+                    family="qwen4_moe",
+                    load_routed_fn=np.load,
+                    save_routed_fn=lambda p, a: np.save(p, a),
+                )
+            else:
+                resp = vllm_train.run_multiturn_rollout_step(
+                    generate_fn=_gen_fn,
+                    tool_executor=_SyncToolExecutor(),
+                    tokenize_fn=_tokenize,
+                    global_step=1,
+                    policy_version=0,
+                    active_vllm_dir=None,
+                    step_prompts=prompt_list,
+                    reasoning_effort="low",
+                    group_size=1,
+                    seed=5,
+                    r3_mode="replay",
+                    step_ipc_dir=run_dir,
+                    temperature=1.0,
+                    top_p=1.0,
+                    top_k=-1,
+                    max_tokens=32,
+                    max_length=max_length_val,
+                    max_turns=4,
+                    family="qwen4_moe",
+                    load_routed_fn=np.load,
+                    save_routed_fn=lambda p, a: np.save(p, a),
+                )
+            task_out = resp["tasks"][0]
+            cand = task_out["candidates"][0]
+            assert cand["truncated"] is True
+            assert len(cand["turns"]) == expected_turns
+            assert cand["turns"][-1]["tool_response"] is not None
+            assert (
+                len(cand["token_ids"]) == len(cand["assistant_mask"]) == len(cand["old_logprobs"])
+            )
+            arr_out = np.load(cand["routed_experts_path"])
+            assert (
+                arr_out.shape[0] == len(task_out["prompt_token_ids"]) + len(cand["token_ids"]) - 1
+            )
