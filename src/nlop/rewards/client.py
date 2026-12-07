@@ -28,12 +28,17 @@ from nlop.rewards.protocol import (
     RewardConfigError,
     RewardMeasurementFault,
     RewardRequestError,
+    RewardSessionError,
     RewardSourceError,
     dump_strict_json,
     is_loopback_host,
     is_safe_id,
     is_sha256_hex,
+    normalize_close_session_request,
+    normalize_open_session_request,
     normalize_score_request,
+    normalize_tool_request,
+    normalize_tool_response,
     parse_strict_json,
     validate_response,
 )
@@ -222,6 +227,14 @@ class RewardHTTPClient(_IdentityPinMixin):
         )
         if status in (400, 411, 413):
             raise RewardRequestError(f"Reward request rejected (HTTP {status}): {msg}")
+        if status == 410 or (status == 404 and str(err_kind).startswith("session_")):
+            sid = data.get("session_id") if isinstance(data, Mapping) else None
+            raise RewardSessionError(
+                f"RewardServer session error (HTTP {status}): {msg}",
+                http_status=status,
+                kind=str(err_kind),
+                session_id=sid if isinstance(sid, str) else None,
+            )
         if status in (401, 403):
             raise RewardSourceError(f"RewardServer authentication failed (HTTP {status}): {msg}")
         if status == 503 or err_kind == "measurement":
@@ -268,6 +281,7 @@ class RewardHTTPClient(_IdentityPinMixin):
         task_id: str | None = None,
         step: int | None = None,
         policy_version: int | None = None,
+        session_id: str | None = None,
     ) -> RewardBatchResult:
         payload: dict[str, Any] = {"candidates": list(items)}
         if request_id is not None:
@@ -280,7 +294,54 @@ class RewardHTTPClient(_IdentityPinMixin):
             payload["step"] = step
         if policy_version is not None:
             payload["policy_version"] = policy_version
+        if session_id is not None:
+            payload["session_id"] = session_id
         return self.score_request(payload)
+
+    def open_session(
+        self,
+        *,
+        session_id: str | None = None,
+        task_id: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        ttl_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        if session_id is not None:
+            payload["session_id"] = session_id
+        if task_id is not None:
+            payload["task_id"] = task_id
+        if metadata is not None:
+            payload["metadata"] = dict(metadata)
+        if ttl_seconds is not None:
+            payload["ttl_seconds"] = ttl_seconds
+        req = normalize_open_session_request(payload)
+        return self._call("POST", "/open_session", req)
+
+    def close_session(self, session_id: str) -> dict[str, Any]:
+        req = normalize_close_session_request({"session_id": session_id})
+        return self._call("POST", "/close_session", req)
+
+    def execute_tool(
+        self,
+        *,
+        tool_name: str,
+        args: Mapping[str, Any] | None = None,
+        task_id: str,
+        turn: int = 0,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "tool_name": tool_name,
+            "args": dict(args or {}),
+            "task_id": task_id,
+            "turn": turn,
+        }
+        if session_id is not None:
+            payload["session_id"] = session_id
+        req = normalize_tool_request(payload)
+        raw = self._call("POST", "/execute_tool", req)
+        return normalize_tool_response(raw)
 
     def close(self) -> None:
         return
@@ -290,6 +351,9 @@ class RewardHTTPClient(_IdentityPinMixin):
 
     def __exit__(self, *_exc: object) -> None:
         self.close()
+
+
+RewardClient = RewardHTTPClient
 
 
 class SpoolRewardBackend(_IdentityPinMixin):
@@ -529,6 +593,7 @@ class InProcessRewardBackend(_IdentityPinMixin):
         task_id: str | None = None,
         step: int | None = None,
         policy_version: int | None = None,
+        session_id: str | None = None,
     ) -> RewardBatchResult:
         payload: dict[str, Any] = {"candidates": list(items)}
         if request_id is not None:
@@ -541,7 +606,50 @@ class InProcessRewardBackend(_IdentityPinMixin):
             payload["step"] = step
         if policy_version is not None:
             payload["policy_version"] = policy_version
+        if session_id is not None:
+            payload["session_id"] = session_id
         return self.score_request(payload)
+
+    def open_session(
+        self,
+        *,
+        session_id: str | None = None,
+        task_id: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        ttl_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        if session_id is not None:
+            payload["session_id"] = session_id
+        if task_id is not None:
+            payload["task_id"] = task_id
+        if metadata is not None:
+            payload["metadata"] = dict(metadata)
+        if ttl_seconds is not None:
+            payload["ttl_seconds"] = ttl_seconds
+        return self._server.open_session(payload)
+
+    def close_session(self, session_id: str) -> dict[str, Any]:
+        return self._server.close_session({"session_id": session_id})
+
+    def execute_tool(
+        self,
+        *,
+        tool_name: str,
+        args: Mapping[str, Any] | None = None,
+        task_id: str,
+        turn: int = 0,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "tool_name": tool_name,
+            "args": dict(args or {}),
+            "task_id": task_id,
+            "turn": turn,
+        }
+        if session_id is not None:
+            payload["session_id"] = session_id
+        return self._server.execute_tool(payload)
 
     def close(self) -> None:
         if self._owns_server:

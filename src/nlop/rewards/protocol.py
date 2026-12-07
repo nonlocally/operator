@@ -69,6 +69,23 @@ class RewardSourceError(RewardError):
     """Fatal evaluator identity drift, missing provenance, or auth failure (HTTP 500 / 401)."""
 
 
+class RewardSessionError(RewardError):
+    """Session lifecycle error (unknown -> HTTP 404, closed/expired -> HTTP 410)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        http_status: int = 404,
+        kind: str = "session_not_found",
+        session_id: str | None = None,
+    ) -> None:
+        self.http_status = int(http_status)
+        self.kind = str(kind)
+        self.session_id = session_id
+        super().__init__(message)
+
+
 def is_sha256_hex(value: Any) -> bool:
     """Return ``True`` when ``value`` is a lowercase 64-hex SHA-256 digest."""
     return isinstance(value, str) and bool(_SHA256_HEX_RE.fullmatch(value))
@@ -612,6 +629,12 @@ def normalize_score_request(payload: Any, *, require_digest: bool = False) -> di
             raise RewardRequestError("schema_version must be a non-empty string")
         normalized["schema_version"] = sv
 
+    if "session_id" in payload and payload["session_id"] is not None:
+        sid = payload["session_id"]
+        if not isinstance(sid, str) or not sid.strip() or not is_safe_id(sid):
+            raise RewardRequestError("session_id must be a non-empty safe string when provided")
+        normalized["session_id"] = sid
+
     candidates = payload.get("candidates")
     if (
         not isinstance(candidates, Sequence)
@@ -816,6 +839,64 @@ def validate_response(request: Mapping[str, Any], response: Any) -> RewardBatchR
     )
 
 
+def normalize_open_session_request(payload: Any) -> dict[str, Any]:
+    """Validate and normalize a ``POST /open_session`` JSON request."""
+    if payload is None:
+        payload_map: Mapping[str, Any] = {}
+    elif isinstance(payload, Mapping):
+        payload_map = payload
+    else:
+        raise RewardRequestError("open_session request must be a JSON object")
+
+    raw_sid = payload_map.get("session_id")
+    if raw_sid is None:
+        session_id = uuid.uuid4().hex
+    elif isinstance(raw_sid, str) and raw_sid.strip() and is_safe_id(raw_sid):
+        session_id = raw_sid
+    else:
+        raise RewardRequestError("session_id must be a non-empty safe string when provided")
+
+    normalized: dict[str, Any] = {"session_id": session_id}
+
+    task_id = payload_map.get("task_id")
+    if task_id is not None:
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise RewardRequestError("task_id must be a non-empty string when provided")
+        normalized["task_id"] = task_id
+
+    raw_meta = payload_map.get("metadata")
+    if raw_meta is not None:
+        if not isinstance(raw_meta, Mapping):
+            raise RewardRequestError("metadata must be a mapping when provided")
+        try:
+            norm_meta = normalize_json_value(dict(raw_meta))
+            canonical_json(norm_meta)
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise RewardRequestError(
+                f"metadata contains non-finite or invalid JSON data: {exc}"
+            ) from exc
+        normalized["metadata"] = norm_meta
+
+    raw_ttl = payload_map.get("ttl_seconds")
+    if raw_ttl is not None:
+        ttl = _validate_finite_float(raw_ttl, "ttl_seconds", RewardRequestError)
+        if ttl <= 0:
+            raise RewardRequestError("ttl_seconds must be positive when provided")
+        normalized["ttl_seconds"] = ttl
+
+    return normalized
+
+
+def normalize_close_session_request(payload: Any) -> dict[str, Any]:
+    """Validate and normalize a ``POST /close_session`` JSON request."""
+    if not isinstance(payload, Mapping):
+        raise RewardRequestError("close_session request must be a JSON object")
+    raw_sid = payload.get("session_id")
+    if not isinstance(raw_sid, str) or not raw_sid.strip() or not is_safe_id(raw_sid):
+        raise RewardRequestError("session_id must be a non-empty safe string")
+    return {"session_id": raw_sid}
+
+
 def normalize_tool_request(payload: Any) -> dict[str, Any]:
     """Validate and normalize a ``POST /execute_tool`` JSON request."""
     if not isinstance(payload, Mapping):
@@ -837,12 +918,18 @@ def normalize_tool_request(payload: Any) -> dict[str, Any]:
         canonical_json(norm_args)
     except (ValueError, TypeError, RecursionError) as exc:
         raise RewardRequestError(f"args contains non-finite or invalid JSON data: {exc}") from exc
-    return {
+    normalized: dict[str, Any] = {
         "tool_name": tool_name.strip(),
         "args": norm_args,
         "task_id": task_id,
         "turn": int(turn),
     }
+    raw_sid = payload.get("session_id")
+    if raw_sid is not None:
+        if not isinstance(raw_sid, str) or not raw_sid.strip() or not is_safe_id(raw_sid):
+            raise RewardRequestError("session_id must be a non-empty safe string when provided")
+        normalized["session_id"] = raw_sid
+    return normalized
 
 
 def normalize_tool_response(payload: Any) -> dict[str, Any]:
