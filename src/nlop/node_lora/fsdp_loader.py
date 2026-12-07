@@ -4184,10 +4184,27 @@ def _lazy_patch_qwen4_moe_qsa(
     model: Any | None = None,
     *,
     q_tile_size: int = 512,
+    block_chunks: int = 32,
 ) -> bool:
-    from nlop.node_lora.qwen4_patches import patch_qwen4_moe_qsa
+    from nlop.node_lora.qwen4_patches import (
+        patch_qwen4_moe_qsa,
+        patch_qwen_chunk_gated_delta_rule,
+    )
 
-    return patch_qwen4_moe_qsa(model=model, q_tile_size=q_tile_size)
+    qsa_patched = patch_qwen4_moe_qsa(model=model, q_tile_size=q_tile_size)
+    gdr_patched = patch_qwen_chunk_gated_delta_rule(block_chunks=block_chunks)
+    return qsa_patched or gdr_patched
+
+
+def _lazy_patch_qwen35_chunk_gdr(
+    model: Any | None = None,
+    *,
+    block_chunks: int = 32,
+) -> bool:
+    del model
+    from nlop.node_lora.qwen4_patches import patch_qwen_chunk_gated_delta_rule
+
+    return patch_qwen_chunk_gated_delta_rule(block_chunks=block_chunks)
 
 
 QWEN4_MOE_NODE_LOADER = NodeModelLoaderSpec(
@@ -4211,7 +4228,7 @@ QWEN35_NODE_LOADER = NodeModelLoaderSpec(
     default_attn_implementation="sdpa",
     default_vision_attn_implementation="sdpa",
     select_lora_targets=select_qwen35_lora_targets,
-    pre_build_patch=None,
+    pre_build_patch=_lazy_patch_qwen35_chunk_gdr,
     load_weights_into_fsdp2=load_fp8_checkpoint_into_fsdp2,
     export_vllm_adapter=export_qwen35_vllm_adapter,
     verify_vllm_adapter=verify_qwen35_vllm_adapter,

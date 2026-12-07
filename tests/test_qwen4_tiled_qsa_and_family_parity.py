@@ -1385,3 +1385,211 @@ def test_wave2_fsdp_grpo_reward_server_sessions_and_multicall_parity(
         assert all(sid is not None for _name, sid in seen_tool_calls)
         assert srv.active_session_count == 0
         assert set(opened_sids) == set(closed_sids)
+
+
+@pytest.mark.parametrize("use_initial_state,output_final_state", [(False, False), (True, True)])
+def test_chunk_gated_delta_rule_block_checkpointed_forward_backward_parity(
+    use_initial_state: bool,
+    output_final_state: bool,
+):
+    torch = pytest.importorskip("torch")
+    qwen35_mod = pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+    from nlop.node_lora.qwen4_patches import chunk_gated_delta_rule_block_checkpointed
+
+    orig_fn = qwen35_mod.torch_chunk_gated_delta_rule
+    orig_fn = getattr(orig_fn, "_nlop_orig_fn", orig_fn)
+
+    torch.manual_seed(42)
+    batch_size, seqlen, num_heads, k_dim, v_dim = 2, 250, 4, 8, 12
+    q0 = torch.randn(batch_size, seqlen, num_heads, k_dim, dtype=torch.float32)
+    k0 = torch.randn(batch_size, seqlen, num_heads, k_dim, dtype=torch.float32)
+    v0 = torch.randn(batch_size, seqlen, num_heads, v_dim, dtype=torch.float32)
+    g0 = -torch.rand(batch_size, seqlen, num_heads, dtype=torch.float32) * 0.5
+    b0 = torch.sigmoid(torch.randn(batch_size, seqlen, num_heads, dtype=torch.float32))
+    s0 = (
+        torch.randn(batch_size, num_heads, k_dim, v_dim, dtype=torch.float32)
+        if use_initial_state
+        else None
+    )
+
+    q_ref = q0.clone().requires_grad_(True)
+    k_ref = k0.clone().requires_grad_(True)
+    v_ref = v0.clone().requires_grad_(True)
+    g_ref = g0.clone().requires_grad_(True)
+    b_ref = b0.clone().requires_grad_(True)
+    s_ref = s0.clone().requires_grad_(True) if s0 is not None else None
+
+    out_ref, state_ref = orig_fn(
+        q_ref,
+        k_ref,
+        v_ref,
+        g=g_ref,
+        beta=b_ref,
+        chunk_size=64,
+        initial_state=s_ref,
+        output_final_state=output_final_state,
+        use_qk_l2norm_in_kernel=True,
+    )
+    loss_ref = (out_ref**2).mean()
+    if state_ref is not None:
+        loss_ref = loss_ref + 0.1 * (state_ref**2).mean()
+    loss_ref.backward()
+
+    q_blk = q0.clone().requires_grad_(True)
+    k_blk = k0.clone().requires_grad_(True)
+    v_blk = v0.clone().requires_grad_(True)
+    g_blk = g0.clone().requires_grad_(True)
+    b_blk = b0.clone().requires_grad_(True)
+    s_blk = s0.clone().requires_grad_(True) if s0 is not None else None
+
+    out_blk, state_blk = chunk_gated_delta_rule_block_checkpointed(
+        orig_fn,
+        q_blk,
+        k_blk,
+        v_blk,
+        g=g_blk,
+        beta=b_blk,
+        chunk_size=64,
+        initial_state=s_blk,
+        output_final_state=output_final_state,
+        use_qk_l2norm_in_kernel=True,
+        block_chunks=2,
+    )
+    loss_blk = (out_blk**2).mean()
+    if state_blk is not None:
+        loss_blk = loss_blk + 0.1 * (state_blk**2).mean()
+    loss_blk.backward()
+
+    assert torch.allclose(out_blk, out_ref, atol=1e-5, rtol=1e-5)
+    if output_final_state:
+        assert state_blk is not None and state_ref is not None
+        assert torch.allclose(state_blk, state_ref, atol=1e-5, rtol=1e-5)
+    else:
+        assert state_blk is None and state_ref is None
+
+    for name, blk_t, ref_t in (
+        ("q", q_blk, q_ref),
+        ("k", k_blk, k_ref),
+        ("v", v_blk, v_ref),
+        ("g", g_blk, g_ref),
+        ("beta", b_blk, b_ref),
+    ):
+        assert blk_t.grad is not None and ref_t.grad is not None, f"missing grad for {name}"
+        assert torch.allclose(blk_t.grad, ref_t.grad, atol=1e-5, rtol=1e-5), f"grad mismatch {name}"
+    if s0 is not None:
+        assert s_blk is not None and s_ref is not None
+        assert s_blk.grad is not None and s_ref.grad is not None
+        assert torch.allclose(s_blk.grad, s_ref.grad, atol=1e-5, rtol=1e-5)
+
+
+def test_patch_qwen_chunk_gated_delta_rule_idempotency_and_fla_guard(monkeypatch):
+    import importlib.util
+
+    torch = pytest.importorskip("torch")
+    qwen35_mod = pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+    from nlop.node_lora.qwen4_patches import patch_qwen_chunk_gated_delta_rule
+
+    orig_fn = getattr(
+        qwen35_mod.torch_chunk_gated_delta_rule,
+        "_nlop_orig_fn",
+        qwen35_mod.torch_chunk_gated_delta_rule,
+    )
+
+    _orig_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, package=None: None if name == "fla" else _orig_find_spec(name, package),
+    )
+
+    fake_mod = types.ModuleType("transformers.models.qwen3_5.modeling_qwen3_5_fake")
+    fake_mod.torch_chunk_gated_delta_rule = orig_fn  # type: ignore[attr-defined]
+
+    assert patch_qwen_chunk_gated_delta_rule(block_chunks=2, target_modules=[fake_mod]) is True
+    wrapped = fake_mod.torch_chunk_gated_delta_rule
+    assert getattr(wrapped, "_nlop_chunk_gdr_patched", False) is True
+    assert getattr(wrapped, "_nlop_orig_fn", None) is orig_fn
+    assert getattr(wrapped, "_nlop_chunk_gdr_block_chunks", None) == 2
+
+    # Idempotent re-patch keeps identical wrapper
+    assert patch_qwen_chunk_gated_delta_rule(block_chunks=2, target_modules=[fake_mod]) is True
+    assert fake_mod.torch_chunk_gated_delta_rule is wrapped
+
+    torch.manual_seed(7)
+    q = torch.randn(1, 160, 2, 8, requires_grad=True)
+    k = torch.randn(1, 160, 2, 8, requires_grad=True)
+    v = torch.randn(1, 160, 2, 8, requires_grad=True)
+    g = -torch.rand(1, 160, 2, requires_grad=True) * 0.25
+    beta = torch.sigmoid(torch.randn(1, 160, 2, requires_grad=True))
+
+    out_wrapped, _ = wrapped(q, k, v, g=g, beta=beta, chunk_size=64, use_qk_l2norm_in_kernel=True)
+    with torch.no_grad():
+        out_ref, _ = orig_fn(q, k, v, g=g, beta=beta, chunk_size=64, use_qk_l2norm_in_kernel=True)
+    assert torch.allclose(out_wrapped, out_ref, atol=1e-5, rtol=1e-5)
+
+    # Simulate an active hub kernel closure (is_new_implementation=True): skipped unless force=True
+    def _make_hub_fn(is_new_implementation: bool):
+        def _hub_fn(*args, **kwargs):
+            return (
+                orig_fn(*args, **kwargs) if not is_new_implementation else orig_fn(*args, **kwargs)
+            )
+
+        return _hub_fn
+
+    hub_mod = types.ModuleType("transformers.models.qwen4_moe.modeling_qwen4_fake_hub")
+    hub_fn = _make_hub_fn(True)
+    hub_mod.torch_chunk_gated_delta_rule = hub_fn  # type: ignore[attr-defined]
+    assert patch_qwen_chunk_gated_delta_rule(block_chunks=2, target_modules=[hub_mod]) is False
+    assert hub_mod.torch_chunk_gated_delta_rule is hub_fn
+    assert (
+        patch_qwen_chunk_gated_delta_rule(block_chunks=2, target_modules=[hub_mod], force=True)
+        is True
+    )
+    assert getattr(hub_mod.torch_chunk_gated_delta_rule, "_nlop_chunk_gdr_patched", False) is True
+
+
+def test_wave2_qwen35_and_qwen4_chunk_gdr_pre_build_patch_wiring(monkeypatch):
+    import importlib.util
+
+    from nlop.node_lora import fsdp_loader
+
+    torch = pytest.importorskip("torch")
+    qwen35_mod = pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+    _orig_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, package=None: None if name == "fla" else _orig_find_spec(name, package),
+    )
+
+    orig_fn = getattr(
+        qwen35_mod.torch_chunk_gated_delta_rule,
+        "_nlop_orig_fn",
+        qwen35_mod.torch_chunk_gated_delta_rule,
+    )
+
+    def _fresh_gdr(*args, **kwargs):
+        return orig_fn(*args, **kwargs)
+
+    fake_q35 = types.ModuleType("transformers.models.qwen3_5.modeling_qwen3_5")
+    fake_q35.torch_chunk_gated_delta_rule = _fresh_gdr  # type: ignore[attr-defined]
+    fake_q4 = types.ModuleType("transformers.models.qwen4_moe.modeling_qwen4_moe")
+    fake_q4.Qwen4MoeTextAttention = _build_eager_qwen4_qsa_attention_class()  # type: ignore[attr-defined]
+    fake_q4.torch_chunk_gated_delta_rule = _fresh_gdr  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "transformers.models.qwen3_5.modeling_qwen3_5", fake_q35)
+    monkeypatch.setitem(sys.modules, "transformers.models.qwen4_moe.modeling_qwen4_moe", fake_q4)
+
+    spec_q35 = fsdp_loader.get_node_loader_spec("qwen3_5")
+    spec_q35_text = fsdp_loader.get_node_loader_spec("qwen3_5_text")
+    spec_q4 = fsdp_loader.get_node_loader_spec("qwen4_moe")
+    assert spec_q35.pre_build_patch is not None
+    assert spec_q35_text.pre_build_patch is spec_q35.pre_build_patch
+    assert spec_q4.pre_build_patch is not None
+
+    assert spec_q35.pre_build_patch() is True
+    assert spec_q35.pre_build_patch(model=torch.nn.Linear(4, 4)) is True
+    assert spec_q4.pre_build_patch() is True
+
+    assert getattr(fake_q35.torch_chunk_gated_delta_rule, "_nlop_chunk_gdr_patched", False) is True
+    assert getattr(fake_q4.torch_chunk_gated_delta_rule, "_nlop_chunk_gdr_patched", False) is True

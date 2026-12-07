@@ -13,13 +13,16 @@ Importing this module uses ONLY the Python standard library; ``torch`` and
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import inspect
 import math
 import sys
 import types
+from collections.abc import Sequence
 from typing import Any
 
 QWEN4_DEFAULT_Q_TILE_SIZE = 512
+QWEN_GDR_DEFAULT_BLOCK_CHUNKS = 32
 
 
 def _rotate_half(x: Any) -> Any:
@@ -749,3 +752,270 @@ def patch_qwen4_moe_qsa(
 
     indexer_patched = patch_qwen4_moe_qsa_indexer(model=model, q_tile_size=q_tile_size)
     return patched or indexer_patched
+
+
+_DEFAULT_CHUNK_GDR_MODULE_NAMES = (
+    "transformers.models.qwen4_moe.modeling_qwen4_moe",
+    "transformers.models.qwen3_5.modeling_qwen3_5",
+    "transformers.models.qwen3_5_moe.modeling_qwen3_5_moe",
+)
+
+
+def _is_fla_active(fn: Any) -> bool:
+    """Return True if ``fla`` is installed or the wrapped kernel hub dispatch is active."""
+    if importlib.util.find_spec("fla") is not None:
+        return True
+    try:
+        closure_vars = inspect.getclosurevars(fn)
+    except (TypeError, ValueError):
+        return False
+    return bool(closure_vars.nonlocals.get("is_new_implementation", False))
+
+
+def chunk_gated_delta_rule_block_checkpointed(
+    orig_fn: Any,
+    query: Any,
+    key: Any,
+    value: Any,
+    g: Any,
+    beta: Any,
+    chunk_size: int = 64,
+    initial_state: Any | None = None,
+    output_final_state: bool = False,
+    use_qk_l2norm_in_kernel: bool = False,
+    *,
+    block_chunks: int = QWEN_GDR_DEFAULT_BLOCK_CHUNKS,
+    **kwargs: Any,
+) -> tuple[Any, Any | None]:
+    """Run ``torch_chunk_gated_delta_rule`` in checkpointed ``block_chunks * chunk_size`` blocks.
+
+    Materializing all ``ceil(seqlen / chunk_size)`` intra-chunk FP32 intermediates across a
+    long sequence allocates ``>100 GiB`` on a single layer during autograd when ``fla`` is
+    absent. Splitting along the sequence dimension at exact ``chunk_size`` multiples and
+    threading the recurrent ``state`` across ``torch.utils.checkpoint.checkpoint`` bounds
+    live intermediates to ``block_chunks`` chunks while remaining mathematically identical.
+    """
+    if block_chunks < 1:
+        raise ValueError(f"block_chunks must be >= 1, got {block_chunks}")
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+
+    import torch
+
+    seqlen = int(query.shape[1])
+    block_len = int(block_chunks) * int(chunk_size)
+    cu_seqlens = kwargs.get("cu_seqlens")
+    seq_idx = kwargs.get("seq_idx")
+
+    if (
+        not torch.is_grad_enabled()
+        or seqlen <= block_len
+        or cu_seqlens is not None
+        or seq_idx is not None
+        or not any(
+            isinstance(t, torch.Tensor) and t.requires_grad
+            for t in (query, key, value, g, beta, initial_state)
+        )
+    ):
+        return orig_fn(
+            query,
+            key,
+            value,
+            g=g,
+            beta=beta,
+            chunk_size=chunk_size,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            **kwargs,
+        )
+
+    out_blocks: list[Any] = []
+    state = initial_state
+    for q0 in range(0, seqlen, block_len):
+        q1 = min(q0 + block_len, seqlen)
+        q_blk = query[:, q0:q1]
+        k_blk = key[:, q0:q1]
+        v_blk = value[:, q0:q1]
+        g_blk = g[:, q0:q1]
+        b_blk = beta[:, q0:q1]
+        want_state = bool(output_final_state or q1 < seqlen)
+
+        if state is None:
+
+            def _run_first(
+                qb: Any,
+                kb: Any,
+                vb: Any,
+                gb: Any,
+                bb: Any,
+                *,
+                _want: bool = want_state,
+            ) -> tuple[Any, Any | None]:
+                return orig_fn(
+                    qb,
+                    kb,
+                    vb,
+                    g=gb,
+                    beta=bb,
+                    chunk_size=chunk_size,
+                    initial_state=None,
+                    output_final_state=_want,
+                    use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                    **kwargs,
+                )
+
+            out_blk, state = torch.utils.checkpoint.checkpoint(
+                _run_first,
+                q_blk,
+                k_blk,
+                v_blk,
+                g_blk,
+                b_blk,
+                use_reentrant=False,
+            )
+        else:
+
+            def _run_step(
+                qb: Any,
+                kb: Any,
+                vb: Any,
+                gb: Any,
+                bb: Any,
+                sb: Any,
+                *,
+                _want: bool = want_state,
+            ) -> tuple[Any, Any | None]:
+                return orig_fn(
+                    qb,
+                    kb,
+                    vb,
+                    g=gb,
+                    beta=bb,
+                    chunk_size=chunk_size,
+                    initial_state=sb,
+                    output_final_state=_want,
+                    use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                    **kwargs,
+                )
+
+            out_blk, state = torch.utils.checkpoint.checkpoint(
+                _run_step,
+                q_blk,
+                k_blk,
+                v_blk,
+                g_blk,
+                b_blk,
+                state,
+                use_reentrant=False,
+            )
+        out_blocks.append(out_blk)
+
+    return torch.cat(out_blocks, dim=1), (state if output_final_state else None)
+
+
+def _iter_chunk_gdr_modules(target_modules: Sequence[Any] | None) -> list[Any]:
+    if target_modules is not None:
+        modules: list[Any] = []
+        for entry in target_modules:
+            if isinstance(entry, str):
+                mod = sys.modules.get(entry)
+                if mod is None:
+                    try:
+                        mod = importlib.import_module(entry)
+                    except ImportError:
+                        mod = None
+            else:
+                mod = entry
+            if mod is not None and mod not in modules:
+                modules.append(mod)
+        return modules
+
+    modules = []
+    for name in _DEFAULT_CHUNK_GDR_MODULE_NAMES:
+        mod = sys.modules.get(name)
+        if mod is None:
+            try:
+                mod = importlib.import_module(name)
+            except ImportError:
+                mod = None
+        if mod is not None and mod not in modules:
+            modules.append(mod)
+
+    for mod_name, mod in list(sys.modules.items()):
+        if mod is None or mod in modules:
+            continue
+        if (
+            mod_name.startswith("transformers.models.qwen4_")
+            or mod_name.startswith("transformers.models.qwen3_5")
+        ) and hasattr(mod, "torch_chunk_gated_delta_rule"):
+            modules.append(mod)
+    return modules
+
+
+def patch_qwen_chunk_gated_delta_rule(
+    block_chunks: int = QWEN_GDR_DEFAULT_BLOCK_CHUNKS,
+    target_modules: Sequence[Any] | None = None,
+    *,
+    force: bool = False,
+) -> bool:
+    """Idempotently wrap ``torch_chunk_gated_delta_rule`` with block-wise checkpointing.
+
+    Skips patching when an active ``fla`` kernel is detected unless ``force=True``.
+    Returns ``True`` if at least one target module carries the patched function.
+    """
+    if block_chunks < 1:
+        raise ValueError(f"block_chunks must be >= 1, got {block_chunks}")
+
+    any_patched = False
+    for mod in _iter_chunk_gdr_modules(target_modules):
+        cur_fn = getattr(mod, "torch_chunk_gated_delta_rule", None)
+        if cur_fn is None:
+            continue
+
+        if getattr(cur_fn, "_nlop_chunk_gdr_patched", False):
+            any_patched = True
+            continue
+
+        if not force and _is_fla_active(cur_fn):
+            continue
+
+        orig_fn = cur_fn
+
+        def _make_wrapper(wrapped_orig: Any) -> Any:
+            def _patched_torch_chunk_gated_delta_rule(
+                query: Any,
+                key: Any,
+                value: Any,
+                g: Any,
+                beta: Any,
+                chunk_size: int = 64,
+                initial_state: Any | None = None,
+                output_final_state: bool = False,
+                use_qk_l2norm_in_kernel: bool = False,
+                **kwargs: Any,
+            ) -> tuple[Any, Any | None]:
+                return chunk_gated_delta_rule_block_checkpointed(
+                    wrapped_orig,
+                    query,
+                    key,
+                    value,
+                    g,
+                    beta,
+                    chunk_size=chunk_size,
+                    initial_state=initial_state,
+                    output_final_state=output_final_state,
+                    use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                    block_chunks=block_chunks,
+                    **kwargs,
+                )
+
+            _patched_torch_chunk_gated_delta_rule._nlop_chunk_gdr_patched = True  # type: ignore[attr-defined]
+            _patched_torch_chunk_gated_delta_rule._nlop_orig_fn = wrapped_orig  # type: ignore[attr-defined]
+            _patched_torch_chunk_gated_delta_rule._nlop_chunk_gdr_block_chunks = block_chunks  # type: ignore[attr-defined]
+            return _patched_torch_chunk_gated_delta_rule
+
+        mod.torch_chunk_gated_delta_rule = _make_wrapper(orig_fn)
+        any_patched = True
+
+    return any_patched
