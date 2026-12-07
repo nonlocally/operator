@@ -2021,6 +2021,164 @@ def test_node_fsdp_grpo_step5_text_then_visual_noncanonical_bpe_retires_cleanly(
     assert "TEXT_ONLY_ANSWER" in c_noncanon_text["final_text"]
 
 
+def test_collect_valid_step_items_drops_noncanonical_without_bias_and_tracks_rates():
+    """Dropped non-canonical rollouts must not enter /score, group advantages, or PG/KL."""
+    from nlop.rewards import RewardBatchResult, RewardCandidateResult
+    from nlop.rl_lora import vllm_train
+
+    eval_id = "c" * 64
+    scored_calls: list[tuple[str, list[str]]] = []
+
+    class _MockRewardBackend:
+        def score_batch(self, items, **kwargs):
+            tid = str(kwargs.get("task_id"))
+            cand_list = list(items)
+            scored_calls.append((tid, [c.candidate_id for c in cand_list]))
+            return RewardBatchResult(
+                request_id=f"req-{tid}",
+                request_sha256="d" * 64,
+                results=tuple(
+                    RewardCandidateResult(
+                        candidate_id=c.candidate_id,
+                        reward=1.0 if tid == "task_two_surviving" else 0.5,
+                        passed=(tid == "task_two_surviving"),
+                        status="ok",
+                        metrics={"score": 1.0 if tid == "task_two_surviving" else 0.5},
+                    )
+                    for c in cand_list
+                ),
+                controls_passed=True,
+                evaluator_identity=eval_id,
+                provenance={"evaluator_identity": eval_id},
+            )
+
+    def _cand(
+        cid: str,
+        *,
+        stop_reason: str = "final_answer",
+        called_render: bool = False,
+        has_tool_image: bool = False,
+    ) -> dict[str, Any]:
+        turns = []
+        if called_render:
+            turns.append(
+                {"turn": 0, "tool_call": {"name": "render_layout", "args": {"program": "x"}}}
+            )
+        else:
+            turns.append({"turn": 0, "tool_call": None})
+        return {
+            "candidate_id": cid,
+            "final_text": "def build(): pass",
+            "completion": "def build(): pass",
+            "finish_reason": "stop",
+            "truncated": False,
+            "token_count": 10,
+            "stop_reason": stop_reason,
+            "turns": turns,
+            "tool_image_paths": ["/tmp/img.png"] if has_tool_image else [],
+        }
+
+    step_prompts = [
+        {"id": "task_two_surviving", "prompt_text": "p0"},
+        {"id": "task_one_surviving", "prompt_text": "p1"},
+        {"id": "task_all_dropped", "prompt_text": "p2"},
+    ]
+    vllm_tasks = [
+        {
+            "task_id": "task_two_surviving",
+            "candidates": [
+                _cand("a0", called_render=True, has_tool_image=True),
+                _cand("a1"),
+                _cand("a2", stop_reason="multimodal_toolcall_noncanonical", called_render=True),
+                _cand("a3", stop_reason="multimodal_toolcall_noncanonical", has_tool_image=True),
+            ],
+        },
+        {
+            "task_id": "task_one_surviving",
+            "candidates": [
+                _cand("b0"),
+                _cand("b1", stop_reason="multimodal_toolcall_noncanonical", called_render=True),
+            ],
+        },
+        {
+            "task_id": "task_all_dropped",
+            "candidates": [
+                _cand("c0", stop_reason="multimodal_toolcall_noncanonical", called_render=True),
+                _cand("c1", stop_reason="multimodal_toolcall_noncanonical", called_render=True),
+            ],
+        },
+    ]
+
+    pack = vllm_train._collect_valid_step_items(
+        step_prompts=step_prompts,
+        vllm_tasks=vllm_tasks,
+        reward_backend=_MockRewardBackend(),
+        global_step=1,
+        policy_version=0,
+        advantage_norm="dr_grpo",
+        on_control_fault="abort",
+        max_consecutive_control_faults=2,
+        identity_box={"evaluator_identity": eval_id},
+        consecutive_control_faults=0,
+    )
+
+    # Dropped candidates MUST NOT reach score_task_candidates; task_all_dropped is skipped completely.
+    assert scored_calls == [
+        ("task_two_surviving", ["a0", "a1"]),
+        ("task_one_surviving", ["b0"]),
+    ]
+
+    # Only surviving candidates enter valid_items, and surviving equal-reward pair has adv=0.0 (no bias!)
+    assert [(p["id"], vc["candidate_id"], adv) for p, vc, adv in pack["valid_items"]] == [
+        ("task_two_surviving", "a0", 0.0),
+        ("task_two_surviving", "a1", 0.0),
+        ("task_one_surviving", "b0", 0.0),
+    ]
+    assert pack["valid_groups"] == 2
+    assert pack["nonzero_var_groups"] == 0
+    assert pack["total_cands"] == 3
+    assert pack["total_raw_cands"] == 8
+    assert pack["noncanonical_drop_count"] == 5
+    assert pack["noncanonical_drop_rate"] == pytest.approx(5 / 8, abs=1e-4)
+    assert pack["render_layout_call_count"] == 6
+    assert pack["render_layout_call_rate"] == pytest.approx(6 / 8, abs=1e-4)
+    assert pack["mean_reward"] == pytest.approx(2.5 / 3.0, abs=1e-4)
+    assert pack["task_summaries"][0]["dropped_noncanonical"] == 2
+    assert pack["task_summaries"][0]["has_signal"] is False
+    assert pack["task_summaries"][1]["dropped_noncanonical"] == 1
+    assert pack["task_summaries"][1]["has_signal"] is False
+    assert pack["task_summaries"][2]["rewards"] == []
+    assert pack["task_summaries"][2]["dropped_noncanonical"] == 2
+    assert pack["task_summaries"][2]["has_signal"] is False
+
+    # Edge case: ALL candidates in ALL tasks dropped -> clean zero-division-free empty pack
+    scored_calls.clear()
+    all_drop_pack = vllm_train._collect_valid_step_items(
+        step_prompts=[step_prompts[2]],
+        vllm_tasks=[vllm_tasks[2]],
+        reward_backend=_MockRewardBackend(),
+        global_step=2,
+        policy_version=0,
+        advantage_norm="dr_grpo",
+        on_control_fault="abort",
+        max_consecutive_control_faults=2,
+        identity_box={"evaluator_identity": eval_id},
+        consecutive_control_faults=0,
+    )
+    assert scored_calls == []
+    assert all_drop_pack["valid_items"] == []
+    assert all_drop_pack["valid_groups"] == 0
+    assert all_drop_pack["nonzero_var_groups"] == 0
+    assert all_drop_pack["total_cands"] == 0
+    assert all_drop_pack["total_raw_cands"] == 2
+    assert all_drop_pack["noncanonical_drop_count"] == 2
+    assert all_drop_pack["noncanonical_drop_rate"] == 1.0
+    assert all_drop_pack["render_layout_call_count"] == 2
+    assert all_drop_pack["render_layout_call_rate"] == 1.0
+    assert all_drop_pack["mean_reward"] == 0.0
+    assert all_drop_pack["pass_rate"] == 0.0
+
+
 def test_multi_image_load_rows_and_collate_vlm_microbatch_gt1(tmp_path: Path):
     torch = pytest.importorskip("torch")
 

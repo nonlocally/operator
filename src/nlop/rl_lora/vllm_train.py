@@ -3052,6 +3052,9 @@ def _collect_valid_step_items(
     valid_ok_count = 0
     trunc_count = 0
     total_cands = 0
+    total_raw_cands = 0
+    noncanonical_drop_count = 0
+    render_layout_call_count = 0
     valid_groups = 0
     nonzero_var_groups = 0
     consec_ctrl = consecutive_control_faults
@@ -3074,13 +3077,49 @@ def _collect_valid_step_items(
             )
             for c in v_task["candidates"]
         ]
+        total_raw_cands += len(raw_v_cands)
+        dropped_here = sum(
+            1 for vc in raw_v_cands if vc.get("stop_reason") == "multimodal_toolcall_noncanonical"
+        )
+        noncanonical_drop_count += dropped_here
+        render_layout_call_count += sum(
+            1
+            for vc in raw_v_cands
+            if bool(vc.get("tool_image_paths"))
+            or any(
+                isinstance(turn, Mapping)
+                and isinstance(turn.get("tool_call"), Mapping)
+                and turn["tool_call"].get("name") == "render_layout"
+                for turn in (vc.get("turns") or ())
+            )
+        )
+        kept_cands = [
+            vc for vc in raw_v_cands if vc.get("stop_reason") != "multimodal_toolcall_noncanonical"
+        ]
+        if not kept_cands:
+            task_summaries.append(
+                {
+                    "task_id": prompt["id"],
+                    "level": prompt.get("level"),
+                    "rewards": [],
+                    "passed": [],
+                    "statuses": [],
+                    "dropped_noncanonical": dropped_here,
+                    "mean_metrics": {},
+                    "std": 0.0,
+                    "has_signal": False,
+                    "tokens": [int(vc.get("token_count", 0)) for vc in raw_v_cands],
+                }
+            )
+            continue
+
         try:
             scored = score_task_candidates(
                 reward_backend,
                 task_id=prompt["id"],
                 step=global_step,
                 policy_version=policy_version,
-                candidates=raw_v_cands,
+                candidates=kept_cands,
                 identity_box=identity_box,
                 family=family,
                 enable_thinking=enable_thinking,
@@ -3140,10 +3179,13 @@ def _collect_valid_step_items(
         valid_ok_count += sum(1 for st in statuses if st == "ok")
         trunc_count += sum(1 for st in statuses if st == "truncated")
 
-        advs, has_signal, r_std = compute_group_advantages(rewards, mode=advantage_norm)
+        if len(rewards) == 1:
+            advs, has_signal, r_std = [0.0], False, 0.0
+        else:
+            advs, has_signal, r_std = compute_group_advantages(rewards, mode=advantage_norm)
         if has_signal:
             nonzero_var_groups += 1
-        for vc, adv in zip(raw_v_cands, advs, strict=True):
+        for vc, adv in zip(kept_cands, advs, strict=True):
             valid_items.append((prompt, vc, adv))
 
         task_summaries.append(
@@ -3153,6 +3195,7 @@ def _collect_valid_step_items(
                 "rewards": [round(r, 4) for r in rewards],
                 "passed": passed_flags,
                 "statuses": statuses,
+                "dropped_noncanonical": dropped_here,
                 "mean_metrics": {
                     k: round(task_metric_sums[k] / task_metric_counts[k], 5)
                     for k in sorted(task_metric_sums)
@@ -3160,7 +3203,7 @@ def _collect_valid_step_items(
                 },
                 "std": round(r_std, 5),
                 "has_signal": has_signal,
-                "tokens": [int(vc.get("token_count", 0)) for vc in raw_v_cands],
+                "tokens": [int(vc.get("token_count", 0)) for vc in kept_cands],
             }
         )
 
@@ -3184,6 +3227,11 @@ def _collect_valid_step_items(
         "valid_ok_count": valid_ok_count,
         "trunc_count": trunc_count,
         "total_cands": total_cands,
+        "total_raw_cands": total_raw_cands,
+        "noncanonical_drop_count": noncanonical_drop_count,
+        "noncanonical_drop_rate": round(noncanonical_drop_count / max(total_raw_cands, 1), 4),
+        "render_layout_call_count": render_layout_call_count,
+        "render_layout_call_rate": round(render_layout_call_count / max(total_raw_cands, 1), 4),
         "valid_groups": valid_groups,
         "nonzero_var_groups": nonzero_var_groups,
         "consecutive_control_faults": consec_ctrl,
