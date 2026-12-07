@@ -3054,7 +3054,11 @@ def run_async_per_rollout_step(
             entry["tool_declarations"] = tool_declarations
         if is_continuation and img_paths and messages is not None:
             entry["messages"] = [dict(m) for m in messages]
-        elif is_continuation and not img_paths and prompt_ids is not None:
+        elif (
+            not img_paths
+            and prompt_ids is not None
+            and (is_continuation or adapter.name in ("qwen3_5", "qwen3_5_moe", "qwen4_moe"))
+        ):
             entry["prompt_token_ids"] = list(prompt_ids)
         return {
             "step": int(global_step),

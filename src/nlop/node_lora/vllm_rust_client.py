@@ -396,6 +396,8 @@ def build_vllm_serve_command(
     allow_vision_lora: bool = False,
     engram_config: Mapping[str, Any] | str | None = None,
     limit_mm_images: int | None = None,
+    enable_auto_tool_choice: bool = False,
+    tool_call_parser: str | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Build the ``vllm-rs`` serve command and required env vars for RL.
 
@@ -480,6 +482,11 @@ def build_vllm_serve_command(
         raise ValueError("max_lora_rank and max_loras must be >= 1")
     if limit_mm_images is not None and int(limit_mm_images) < 1:
         raise ValueError("limit_mm_images must be >= 1")
+    eff_tool_call_parser: str | None = None
+    if tool_call_parser is not None:
+        eff_tool_call_parser = str(tool_call_parser).strip()
+        if not eff_tool_call_parser:
+            raise ValueError("tool_call_parser must be a non-empty string when provided")
     targets = [str(t).strip() for t in eff_lora_targets if str(t).strip()]
     if not targets:
         raise ValueError("lora_target_modules cannot be empty")
@@ -540,6 +547,10 @@ def build_vllm_serve_command(
     )
     if enable_return_routed_experts and family.is_moe:
         cmd.append("--enable-return-routed-experts")
+    if enable_auto_tool_choice:
+        cmd.append("--enable-auto-tool-choice")
+    if eff_tool_call_parser is not None:
+        cmd.extend(["--tool-call-parser", eff_tool_call_parser])
 
     env = {
         "VLLM_USE_RUST_FRONTEND": "1",

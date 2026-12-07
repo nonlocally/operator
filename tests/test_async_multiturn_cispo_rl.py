@@ -727,7 +727,7 @@ def test_async_per_rollout_overlap_session_cleanup_vllm_urls_and_straggler_cutof
             url_hits[ep_url] = url_hits.get(ep_url, 0) + 1
         entry = req_payload["tasks"][0]
         tid = entry["task_id"]
-        is_cont = "prompt_token_ids" in entry or "messages" in entry
+        is_cont = "::s0t0" not in tid
         time.sleep(0.01)
         if not is_cont and "t4" in tid:
             raw = '<tool_call>{"name": "slow_tool", "arguments": {"sleep_s": 0.45}}</tool_call>'
@@ -1493,3 +1493,241 @@ def test_vllm_url_normalization_strips_trailing_v1_and_hits_root_health():
         "http://127.0.0.1:8100/v1",
         ["http://127.0.0.1:8100/v1/", "http://127.0.0.1:8101/v1"],
     ) == ["http://127.0.0.1:8100", "http://127.0.0.1:8101"]
+
+
+def test_turn0_qwen35_and_qwen4_text_use_completions_with_tool_call_parsing(tmp_path: Path):
+    import json
+
+    from nlop.node_lora.vllm_rust_client import (
+        VLLMRustClient,
+        VLLMRustClientConfig,
+        build_vllm_serve_command,
+    )
+    from nlop.rl_lora.vllm_backend import MoERoutingLayout
+
+    bash_tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "description": "Run a shell command.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"cmd": {"type": "string"}},
+                    "required": ["cmd"],
+                },
+            },
+        }
+    ]
+    tok = _DummyTokenizer()
+
+    # 1) qwen3_5 & qwen4_moe text-only Turn 0 with tool_declarations MUST emit prompt_token_ids,
+    #    hit /v1/completions with exact HF tokens, and parse <tool_call> from raw completion text.
+    for fam_name, stop_ids in (("qwen3_5", [151645]), ("qwen4_moe", [248046])):
+        seen_http: list[tuple[str, dict[str, Any]]] = []
+        executed_tools: list[tuple[str, dict[str, Any], int]] = []
+
+        def _transport(
+            method: str,
+            url: str,
+            _headers: dict[str, str],
+            body: bytes | None,
+            _timeout: float,
+            _stop: list[int] = stop_ids,
+        ) -> tuple[int, bytes]:
+            del method
+            payload = json.loads(body.decode("utf-8")) if body else {}
+            seen_http.append((url, payload))
+            assert url.endswith("/v1/completions"), f"Expected /v1/completions, got {url}"
+            p_ids = list(payload["prompt"])
+            if len(seen_http) == 1:
+                raw_txt = (
+                    "plan</think>\n"
+                    "<tool_call>\n"
+                    "<function=bash>\n<parameter=cmd>\nlean --version\n</parameter>\n</function>\n"
+                    "</tool_call>"
+                )
+            else:
+                raw_txt = "verified</think>\nDone."
+            toks = [30, 31, _stop[0]]
+            return 200, json.dumps(
+                {
+                    "prompt_token_ids": p_ids,
+                    "choices": [
+                        {
+                            "text": raw_txt,
+                            "finish_reason": "stop",
+                            "token_ids": toks,
+                            "logprobs": {"token_logprobs": [-0.2, -0.3, -0.1]},
+                        }
+                    ],
+                }
+            ).encode("utf-8")
+
+        def _exec_tool(
+            tool_name: str,
+            args: dict[str, Any],
+            task_id: str,
+            turn: int,
+            _exec_log: list[tuple[str, dict[str, Any], int]] = executed_tools,
+        ) -> dict[str, Any]:
+            del task_id
+            _exec_log.append((tool_name, dict(args), turn))
+            return {"ok": True, "output": "Lean 4.34.0", "done": False}
+
+        client = VLLMRustClient(
+            VLLMRustClientConfig(
+                base_url="http://127.0.0.1:8000",
+                base_model="test-model",
+                model_family=fam_name,
+                layout=MoERoutingLayout(
+                    num_hidden_layers=1, num_passes=1, num_experts=4, num_experts_per_tok=1
+                ),
+            ),
+            transport=_transport,
+        )
+        step_prompts = [
+            {
+                "id": f"task_{fam_name}",
+                "prompt_text": "Check Lean version using bash.",
+                "vllm_prompt": "<|im_start|>user\nCheck Lean version using bash.<|im_end|>\n<|im_start|>assistant\n<think>\n",
+                "prompt_ids": [1, 2, 3, 4],
+                "prefilled_open": True,
+                "prefilled_text": False,
+                "tool_declarations": bash_tools,
+                "image_path": None,
+                "image_paths": [],
+            }
+        ]
+        resp = fsdp_grpo.run_node_multiturn_rollout_step(
+            vllm_client=client,
+            tool_executor=_exec_tool,
+            tokenize_fn=lambda s: tok(s)["input_ids"],
+            step_prompts=step_prompts,
+            adapter_name=None,
+            group_size=1,
+            policy_version=0,
+            global_step=1,
+            max_tokens=32,
+            max_length=512,
+            temperature=1.0,
+            top_p=1.0,
+            top_k=-1,
+            reasoning_effort="low",
+            stop_token_ids=stop_ids,
+            return_routed_experts=False,
+            step_ipc_dir=tmp_path / f"ipc_{fam_name}",
+            max_concurrency=2,
+            seed=11,
+            max_turns=3,
+            family=fam_name,
+            processor=tok,
+            per_rollout_async=True,
+        )
+        assert len(seen_http) == 2
+        assert seen_http[0][1]["prompt"] == [1, 2, 3, 4]
+        assert len(seen_http[1][1]["prompt"]) > 4
+        assert executed_tools == [("bash", {"cmd": "lean --version"}, 0)]
+        cand = resp["tasks"][0]["candidates"][0]
+        assert cand["num_turns"] == 2
+        assert cand["tool_calls_executed"] == 1
+
+    # 2) Vision qwen3_5 Turn 0 + glm5_next/inkling2 Turn 0 keep /v1/chat/completions (no prompt_token_ids)
+    img_file = tmp_path / "tiny.png"
+    img_file.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    for fam_name, img_p in (
+        ("qwen3_5", str(img_file)),
+        ("glm5_next", None),
+        ("inkling2", None),
+    ):
+        observed_entries: list[dict[str, Any]] = []
+
+        def _inspect_turn_fn(
+            req_payload: dict[str, Any],
+            _ep_idx: int,
+            _ep: Any,
+            _obs: list[dict[str, Any]] = observed_entries,
+        ) -> dict[str, Any]:
+            entry = req_payload["tasks"][0]
+            _obs.append(dict(entry))
+            return {
+                "prompt_token_ids": [1, 2, 3, 4],
+                "candidate": {
+                    "candidate_id": f"{entry['task_id']}-c0",
+                    "token_ids": [20, 21],
+                    "old_logprobs": [-0.1, -0.2],
+                    "raw_text": "done",
+                    "finish_reason": "stop",
+                    "truncated": False,
+                },
+                "elapsed_seconds": 0.01,
+                "output_tokens": 2,
+            }
+
+        vllm_train.run_async_per_rollout_step(
+            rollout_turn_fn=_inspect_turn_fn,
+            tool_executor=lambda **_kw: {"ok": True, "output": "ok", "done": True},
+            tokenize_fn=lambda s: tok(s)["input_ids"],
+            global_step=1,
+            policy_version=0,
+            active_vllm_dir=None,
+            step_prompts=[
+                {
+                    "id": f"t_{fam_name}",
+                    "prompt_text": "hi",
+                    "vllm_prompt": "hi",
+                    "prompt_ids": [1, 2, 3, 4],
+                    "prefilled_open": False,
+                    "prefilled_text": False,
+                    "tool_declarations": bash_tools,
+                    "image_path": img_p,
+                    "image_paths": [img_p] if img_p else [],
+                }
+            ],
+            reasoning_effort="low",
+            group_size=1,
+            seed=3,
+            r3_mode="off",
+            step_ipc_dir=tmp_path / f"ipc_keep_{fam_name}_{bool(img_p)}",
+            temperature=1.0,
+            top_p=1.0,
+            top_k=-1,
+            max_tokens=16,
+            max_length=128,
+            max_turns=2,
+            rollout_concurrency=1,
+            family=fam_name,
+            processor=tok,
+        )
+        assert len(observed_entries) == 1
+        assert "prompt_token_ids" not in observed_entries[0]
+
+    # 3) build_vllm_serve_command optional --enable-auto-tool-choice / --tool-call-parser flags
+    cmd_default, _ = build_vllm_serve_command(
+        weights_path="/tmp/w",
+        allowed_lora_path_prefixes="/tmp/lora",
+        model_family="qwen3_5",
+    )
+    assert "--enable-auto-tool-choice" not in cmd_default
+    assert "--tool-call-parser" not in cmd_default
+    assert "--reasoning-parser" not in cmd_default
+
+    cmd_tools, _ = build_vllm_serve_command(
+        weights_path="/tmp/w",
+        allowed_lora_path_prefixes="/tmp/lora",
+        model_family="qwen3_5",
+        enable_auto_tool_choice=True,
+        tool_call_parser="qwen3_coder",
+    )
+    assert "--enable-auto-tool-choice" in cmd_tools
+    assert "--tool-call-parser" in cmd_tools
+    assert cmd_tools[cmd_tools.index("--tool-call-parser") + 1] == "qwen3_coder"
+    assert "--reasoning-parser" not in cmd_tools
+
+    with pytest.raises(ValueError, match="tool_call_parser"):
+        build_vllm_serve_command(
+            weights_path="/tmp/w",
+            allowed_lora_path_prefixes="/tmp/lora",
+            model_family="qwen3_5",
+            tool_call_parser="   ",
+        )
