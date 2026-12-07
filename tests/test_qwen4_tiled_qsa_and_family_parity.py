@@ -391,6 +391,290 @@ def test_qwen4_tiled_qsa_matches_real_transformers_qwen4_exp_attention():
     assert torch.allclose(x_pat.grad, x_ref.grad, atol=1e-4, rtol=1e-4)
 
 
+def _build_untiled_qwen4_indexer_class():
+    import math
+
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    class Qwen4MoeTextQSAIndexer(nn.Module):
+        def __init__(
+            self,
+            hidden_size: int = 32,
+            index_n_heads: int = 4,
+            index_kv_heads: int = 1,
+            index_head_dim: int = 8,
+            token_budget: int = 8,
+            compress_ratio: int = 4,
+            layer_idx: int = 0,
+        ) -> None:
+            super().__init__()
+            self.layer_idx = layer_idx
+            self.index_n_heads = index_n_heads
+            self.index_kv_heads = index_kv_heads
+            self.index_head_dim = index_head_dim
+            self.token_budget = token_budget
+            self.compress_ratio = compress_ratio
+            self.index_qk_proj = nn.Linear(
+                hidden_size, (index_n_heads + index_kv_heads) * index_head_dim, bias=False
+            )
+            self.q_layernorm = nn.LayerNorm(index_head_dim)
+            self.k_layernorm = nn.LayerNorm(index_head_dim)
+
+        def forward(
+            self,
+            hidden_states: torch.Tensor,
+            position_embeddings: tuple[torch.Tensor, torch.Tensor],
+            attention_mask: torch.Tensor | None = None,
+            cache: Any | None = None,
+        ) -> torch.Tensor:
+            bsz, q_len, _ = hidden_states.shape
+            full_cos, full_sin = position_embeddings
+            cur_cos = full_cos[:, -q_len:, :]
+            cur_sin = full_sin[:, -q_len:, :]
+            qk = self.index_qk_proj(hidden_states)
+            q, raw_k = torch.split(
+                qk,
+                [
+                    self.index_n_heads * self.index_head_dim,
+                    self.index_kv_heads * self.index_head_dim,
+                ],
+                dim=-1,
+            )
+            q = self.q_layernorm(q.reshape(bsz, q_len, self.index_n_heads, self.index_head_dim))
+            q = qwen4_patches._apply_rotary_pos_emb_single(q, cur_cos, cur_sin, unsqueeze_dim=2)
+            raw_k = raw_k.reshape(bsz, q_len, self.index_kv_heads, self.index_head_dim).squeeze(2)
+            g_sz = self.compress_ratio
+            n_local = q_len // g_sz
+            if n_local > 0:
+                k_pooled = raw_k[:, : n_local * g_sz].view(bsz, n_local, g_sz, self.index_head_dim)
+                k_pooled = self.k_layernorm(k_pooled.float().mean(dim=2).to(raw_k.dtype))
+                k_groups = qwen4_patches._apply_rotary_pos_emb_single(
+                    k_pooled, cur_cos[:, ::g_sz][:, :n_local], cur_sin[:, ::g_sz][:, :n_local]
+                )
+            else:
+                k_groups = raw_k[:, :0]
+            if cache is not None:
+                k_groups = cache.update_compressed_states(k_groups, self.layer_idx)
+
+            n_groups = k_groups.shape[1]
+            # Untiled full [B, L_q, H, N_groups] -> [B, L_q, N_groups] score materialization
+            scores = torch.matmul(
+                q.float(), k_groups.transpose(-1, -2).float().unsqueeze(1)
+            ).relu().sum(dim=-2) / math.sqrt(self.index_head_dim)
+            kv_len = (
+                int(attention_mask.shape[-1])
+                if attention_mask is not None
+                else (cache.get_seq_length(self.layer_idx) + q_len if cache is not None else q_len)
+            )
+            q_abs = (kv_len - q_len) + torch.arange(q_len, device=hidden_states.device)
+            if attention_mask is None:
+                increments = torch.ones(
+                    (bsz, kv_len), dtype=torch.long, device=hidden_states.device
+                )
+                counts = F.pad(increments.cumsum(dim=-1), (1, 0))
+                qc = (q_abs + 1).unsqueeze(0).expand(bsz, -1)
+                seq_s = torch.zeros((bsz, q_len), dtype=torch.long, device=hidden_states.device)
+            elif attention_mask.ndim == 2:
+                increments = (attention_mask[:, :kv_len] != 0).long()
+                counts = F.pad(increments.cumsum(dim=-1), (1, 0))
+                qc = counts[:, q_abs + 1] * increments[:, q_abs]
+                seq_s = torch.searchsorted(counts, counts[:, q_abs + 1] - qc, side="right") - 1
+                seq_s = torch.where(qc > 0, seq_s.clamp(min=0), q_abs.unsqueeze(0) + 1)
+            else:
+                m4 = attention_mask[:, 0]
+                vis = m4 if m4.dtype == torch.bool else (m4 > (torch.finfo(m4.dtype).min * 0.5))
+                qc = vis.sum(dim=-1)
+                fv = vis.to(torch.int8).argmax(dim=-1)
+                increments = (
+                    vis.diagonal(dim1=-2, dim2=-1).long()
+                    if vis.shape[1] == kv_len
+                    else vis.any(dim=1).long()
+                )
+                counts = F.pad(increments.cumsum(dim=-1), (1, 0))
+                seq_s = torch.where(qc > 0, fv, q_abs.unsqueeze(0) + 1)
+
+            first_g = (seq_s + g_sz - 1) // g_sz
+            comp_g = torch.clamp((q_abs.unsqueeze(0) + 1) // g_sz, max=n_groups)
+            g_counts = (
+                counts[:, g_sz : n_groups * g_sz + 1 : g_sz] - counts[:, : n_groups * g_sz : g_sz]
+                if n_groups > 0
+                else torch.empty((bsz, 0), dtype=torch.long, device=hidden_states.device)
+            )
+            g_valid = g_counts == g_sz
+            parts = []
+            k_sel = min(self.token_budget // g_sz, n_groups)
+            if k_sel > 0:
+                g_ids = torch.arange(n_groups, device=hidden_states.device)[None, None, :]
+                cands = (
+                    (g_ids >= first_g.unsqueeze(-1))
+                    & (g_ids < comp_g.unsqueeze(-1))
+                    & g_valid.unsqueeze(1)
+                )
+                vals, grp = torch.topk(scores.masked_fill(~cands, float("-inf")), k=k_sel, dim=-1)
+                offs = torch.arange(g_sz, device=hidden_states.device, dtype=torch.int32)
+                gtoks = grp.to(torch.int32).unsqueeze(-1) * g_sz + offs
+                parts.append(
+                    torch.where(torch.isfinite(vals).unsqueeze(-1), gtoks, -1).reshape(
+                        bsz, q_len, -1
+                    )
+                )
+            hoff = torch.arange(g_sz - 1, device=hidden_states.device, dtype=torch.int32)
+            hend = torch.minimum(first_g * g_sz, q_abs.unsqueeze(0) + 1).to(torch.int32)
+            hidx = seq_s.to(torch.int32).unsqueeze(-1) + hoff
+            parts.append(
+                torch.where((qc > 0).unsqueeze(-1) & (hidx < hend.unsqueeze(-1)), hidx, -1)
+            )
+            tstart = torch.maximum(comp_g * g_sz, seq_s).to(torch.int32)
+            tidx = tstart.unsqueeze(-1) + hoff
+            parts.append(
+                torch.where(
+                    (qc > 0).unsqueeze(-1)
+                    & (tidx <= q_abs.to(torch.int32).unsqueeze(0).unsqueeze(-1))
+                    & (tidx >= hend.unsqueeze(-1)),
+                    tidx,
+                    -1,
+                )
+            )
+            out = torch.cat(parts, dim=-1)
+            safe = out.clamp(min=0, max=kv_len - 1).long()
+            valid = (out >= 0) & (
+                increments.unsqueeze(1).expand(-1, q_len, -1).gather(-1, safe) > 0
+            )
+            return torch.where(valid, out, -1)
+
+    return Qwen4MoeTextQSAIndexer
+
+
+class _FakeCompressedCache:
+    def __init__(self, past_groups: Any, past_len: int) -> None:
+        self.past_groups = past_groups
+        self.past_len = past_len
+
+    def get_seq_length(self, layer_idx: int = 0) -> int:
+        return self.past_len
+
+    def update_compressed_states(self, new_groups: Any, layer_idx: int = 0) -> Any:
+        import torch
+
+        return torch.cat([self.past_groups, new_groups], dim=1)
+
+
+def test_qwen4_tiled_qsa_indexer_exact_int32_parity_packed_padding_and_cache(monkeypatch):
+    torch = pytest.importorskip("torch")
+    torch.manual_seed(123)
+
+    idx_cls = _build_untiled_qwen4_indexer_class()
+    attn_cls = _build_eager_qwen4_qsa_attention_class()
+
+    # Zero-arg patch_qwen4_moe_qsa automatically patches both Attention and QSAIndexer classes!
+    fake_mod = types.ModuleType("transformers.models.qwen4_moe.modeling_qwen4_moe")
+    fake_mod.Qwen4MoeTextAttention = attn_cls  # type: ignore[attr-defined]
+    fake_mod.Qwen4MoeTextQSAIndexer = idx_cls  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "transformers.models.qwen4_moe.modeling_qwen4_moe", fake_mod)
+
+    # Construct untiled reference instance BEFORE patching the class
+    ref = idx_cls(
+        hidden_size=32, index_n_heads=4, index_head_dim=8, token_budget=8, compress_ratio=4
+    )
+    ref_orig_fwd = idx_cls.forward
+
+    assert qwen4_patches.patch_qwen4_moe_qsa(q_tile_size=5) is True
+    assert getattr(idx_cls.forward, "_is_qwen4_tiled_indexer_forward", False) is True
+
+    # Rebind ref to its unpatched forward and create patched instance
+    ref.forward = types.MethodType(ref_orig_fwd, ref)
+    patched = idx_cls(
+        hidden_size=32, index_n_heads=4, index_head_dim=8, token_budget=8, compress_ratio=4
+    )
+    patched.load_state_dict(ref.state_dict())
+    assert qwen4_patches.patch_qwen4_moe_qsa_indexer(model=patched, q_tile_size=5) is True
+
+    # 1. Packed sequences with unaligned doc jumps [0..6], [7..15], [16..20] + right padding [21..22]
+    bsz, q_len = 2, 23
+    x = torch.randn(bsz, q_len, 32)
+    angles = torch.linspace(0.0, 2.0, q_len * 8).reshape(1, q_len, 8).expand(bsz, -1, -1)
+    pos_emb = (torch.cos(angles), torch.sin(angles))
+
+    mask_4d_bool = torch.zeros((bsz, 1, q_len, q_len), dtype=torch.bool)
+    # Batch 0: 3 packed docs (0..6, 7..15, 16..20) + 2 right-pad tokens (21..22)
+    for d_start, d_end in ((0, 7), (7, 16), (16, 21)):
+        for qi in range(d_start, d_end):
+            mask_4d_bool[0, 0, qi, d_start : qi + 1] = True
+    # Batch 1: 2 left-pad tokens (0..1) + 2 packed docs (2..10, 11..22)
+    for d_start, d_end in ((2, 11), (11, 23)):
+        for qi in range(d_start, d_end):
+            mask_4d_bool[1, 0, qi, d_start : qi + 1] = True
+
+    mask_4d_float = torch.where(mask_4d_bool, 0.0, torch.finfo(torch.float32).min)
+    mask_2d_pad = torch.ones((bsz, q_len), dtype=torch.long)
+    mask_2d_pad[0, 21:] = 0
+    mask_2d_pad[1, :2] = 0
+
+    for amask in (None, mask_2d_pad, mask_4d_bool, mask_4d_float):
+        ref_out = ref(x, pos_emb, attention_mask=amask)
+        pat_out = patched(x, pos_emb, attention_mask=amask)
+        assert pat_out.dtype == torch.int32 and not pat_out.requires_grad
+        assert torch.equal(pat_out, ref_out), f"Mismatch for mask={type(amask)}"
+
+    # 2. Short sequence (< compress_ratio)
+    x_short = torch.randn(bsz, 3, 32)
+    pos_short = (pos_emb[0][:, :3], pos_emb[1][:, :3])
+    assert torch.equal(patched(x_short, pos_short, None), ref(x_short, pos_short, None))
+
+    # 3. Cache with kv_len != q_len and q_len > q_tile_size (q_tile_size=3, q_len=7, kv_len=19)
+    assert qwen4_patches.patch_qwen4_moe_qsa_indexer(model=patched, q_tile_size=3) is True
+    past_groups = torch.randn(bsz, 3, 8)  # 12 past tokens = 3 groups
+    past_len = 12
+    q_cur = 7
+    kv_tot = past_len + q_cur
+    x_cur = torch.randn(bsz, q_cur, 32)
+    angles_kv = torch.linspace(0.0, 2.0, kv_tot * 8).reshape(1, kv_tot, 8).expand(bsz, -1, -1)
+    pos_kv = (torch.cos(angles_kv), torch.sin(angles_kv))
+    mask_kv = torch.zeros((bsz, 1, q_cur, kv_tot), dtype=torch.bool)
+    for qi in range(q_cur):
+        mask_kv[0, 0, qi, : past_len + qi + 1] = True
+        mask_kv[1, 0, qi, 2 : past_len + qi + 1] = True  # 2 left-pad tokens in cache
+
+    ref_cache_out = ref(
+        x_cur,
+        pos_kv,
+        attention_mask=mask_kv,
+        cache=_FakeCompressedCache(past_groups.clone(), past_len),
+    )
+    pat_cache_out = patched(
+        x_cur,
+        pos_kv,
+        attention_mask=mask_kv,
+        cache=_FakeCompressedCache(past_groups.clone(), past_len),
+    )
+    assert torch.equal(pat_cache_out, ref_cache_out)
+
+    # 4. End-to-end Attention + QSAIndexer forward & backward parity (with no_grad inside indexer)
+    x_e2e_ref = x.detach().clone().requires_grad_(True)
+    x_e2e_pat = x.detach().clone().requires_grad_(True)
+    attn_ref8 = attn_cls(hidden_size=32, num_heads=4, num_kv_heads=2, head_dim=8)
+    attn_ref8.indexer = ref
+    attn_pat8 = attn_cls(hidden_size=32, num_heads=4, num_kv_heads=2, head_dim=8)
+    attn_pat8.indexer = patched
+    attn_pat8.load_state_dict(attn_ref8.state_dict())
+    assert qwen4_patches.patch_qwen4_moe_qsa(model=attn_pat8, q_tile_size=5) is True
+
+    attn_ref8.train()
+    attn_pat8.train()
+    out_r, _ = attn_ref8(x_e2e_ref, pos_emb, attention_mask=mask_4d_float)
+    out_p, _ = attn_pat8(x_e2e_pat, pos_emb, attention_mask=mask_4d_float)
+    assert torch.isfinite(out_p).all()
+    assert torch.allclose(out_p, out_r, atol=1e-4, rtol=1e-4)
+
+    grad_e2e = torch.randn_like(out_r)
+    out_r.backward(grad_e2e)
+    out_p.backward(grad_e2e)
+    assert x_e2e_pat.grad is not None and torch.isfinite(x_e2e_pat.grad).all()
+    assert torch.allclose(x_e2e_pat.grad, x_e2e_ref.grad, atol=1e-4, rtol=1e-4)
+
+
 # ---------------------------------------------------------------------------
 # 3. GLM-5.3-Flash Tool Parity (glm5_patches.py + model_families.py)
 # ---------------------------------------------------------------------------

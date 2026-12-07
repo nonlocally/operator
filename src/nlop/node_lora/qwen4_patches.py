@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import math
 import sys
 import types
 from typing import Any
@@ -41,6 +42,19 @@ def _apply_rotary_pos_emb(
     q_rot = (q_rope * cos_u) + (_rotate_half(q_rope) * sin_u)
     k_rot = (k_rope * cos_u) + (_rotate_half(k_rope) * sin_u)
     return torch.cat((q_rot, q_nope), dim=-1), torch.cat((k_rot, k_nope), dim=-1)
+
+
+def _apply_rotary_pos_emb_single(
+    x: Any, cos: Any, sin: Any, unsqueeze_dim: int | None = None
+) -> Any:
+    import torch
+
+    cos_u = cos.unsqueeze(unsqueeze_dim) if unsqueeze_dim is not None else cos
+    sin_u = sin.unsqueeze(unsqueeze_dim) if unsqueeze_dim is not None else sin
+    rotary_dim = cos_u.shape[-1]
+    x_rope, x_nope = x[..., :rotary_dim], x[..., rotary_dim:]
+    x_rot = (x_rope * cos_u) + (_rotate_half(x_rope) * sin_u)
+    return torch.cat((x_rot, x_nope), dim=-1)
 
 
 def _repeat_kv(hidden_states: Any, n_rep: int) -> Any:
@@ -319,6 +333,366 @@ def _make_qwen4_tiled_qsa_forward(q_tile_size: int) -> Any:
     return _qwen4_tiled_qsa_forward
 
 
+def _precompute_indexer_mask_stats(
+    attention_mask: Any | None,
+    *,
+    bsz: int,
+    q_len: int,
+    kv_len: int,
+    group_size: int,
+    num_groups: int,
+    q_tile_size: int,
+    device: Any,
+) -> tuple[Any, Any, Any, Any, Any, Any, Any]:
+    import torch
+    import torch.nn.functional as F
+
+    q_abs = (kv_len - q_len) + torch.arange(q_len, device=device, dtype=torch.long)
+
+    if attention_mask is None:
+        increments = torch.ones((bsz, kv_len), dtype=torch.long, device=device)
+        counts = F.pad(increments.cumsum(dim=-1), (1, 0))
+        query_counts = (q_abs + 1).unsqueeze(0).expand(bsz, -1)
+        seq_start_phys = torch.zeros((bsz, q_len), dtype=torch.long, device=device)
+    elif attention_mask.ndim == 2:
+        m_k = min(int(attention_mask.shape[1]), kv_len)
+        pad_raw = attention_mask[:, :m_k]
+        pad_bool = pad_raw if pad_raw.dtype == torch.bool else (pad_raw != 0)
+        if m_k < kv_len:
+            pad_full = torch.ones((bsz, kv_len), dtype=torch.long, device=device)
+            pad_full[:, :m_k] = pad_bool.to(torch.long)
+            increments = pad_full
+        else:
+            increments = pad_bool.to(torch.long)
+        counts = F.pad(increments.cumsum(dim=-1), (1, 0))
+        q_is_valid = increments[:, q_abs]
+        query_counts = counts[:, q_abs + 1] * q_is_valid
+        seq_start_valid = counts[:, q_abs + 1] - query_counts
+        seq_start_phys = torch.searchsorted(counts, seq_start_valid, side="right") - 1
+        seq_start_phys = torch.where(
+            query_counts > 0, seq_start_phys.clamp(min=0), q_abs.unsqueeze(0) + 1
+        )
+    else:
+        mask_4d = attention_mask.unsqueeze(1) if attention_mask.ndim == 3 else attention_mask
+        m_q = int(mask_4d.shape[2])
+        m_k = min(int(mask_4d.shape[3]), kv_len)
+        qc_chunks: list[Any] = []
+        fs_chunks: list[Any] = []
+        any_vis_k = torch.zeros((bsz, kv_len), dtype=torch.bool, device=device)
+        need_any_vis = m_q != kv_len
+        for q0 in range(0, q_len, q_tile_size):
+            q1 = min(q0 + q_tile_size, q_len)
+            if m_q == 1:
+                m_sl = mask_4d[:, 0, :, :m_k].expand(-1, q1 - q0, -1)
+            elif m_q == q_len:
+                m_sl = mask_4d[:, 0, q0:q1, :m_k]
+            else:
+                q_abs0 = kv_len - q_len + q0
+                m_sl = mask_4d[:, 0, q_abs0 : q_abs0 + (q1 - q0), :m_k]
+            vis = m_sl if m_sl.dtype == torch.bool else (m_sl > (torch.finfo(m_sl.dtype).min * 0.5))
+            qc_chunks.append(vis.sum(dim=-1))
+            fs_chunks.append(vis.to(torch.int8).argmax(dim=-1))
+            if need_any_vis:
+                any_vis_k[:, :m_k] |= vis.any(dim=1)
+        query_counts = torch.cat(qc_chunks, dim=1)
+        first_vis_phys = torch.cat(fs_chunks, dim=1)
+
+        if not need_any_vis:
+            diag = mask_4d[:, 0, :kv_len, :m_k].diagonal(dim1=-2, dim2=-1)
+            diag_bool = (
+                diag if diag.dtype == torch.bool else (diag > (torch.finfo(diag.dtype).min * 0.5))
+            )
+            increments = diag_bool.to(torch.long)
+        else:
+            increments = any_vis_k.to(torch.long)
+        counts = F.pad(increments.cumsum(dim=-1), (1, 0))
+        seq_start_phys = torch.where(query_counts > 0, first_vis_phys, q_abs.unsqueeze(0) + 1)
+
+    first_group = (seq_start_phys + group_size - 1) // group_size
+    complete_groups = torch.clamp((q_abs.unsqueeze(0) + 1) // group_size, max=num_groups)
+    if num_groups > 0:
+        end_pos = num_groups * group_size
+        g_counts = counts[:, group_size : end_pos + 1 : group_size] - counts[:, :end_pos:group_size]
+        group_valid = g_counts == group_size
+    else:
+        group_valid = torch.empty((bsz, 0), dtype=torch.bool, device=device)
+    return (
+        increments,
+        counts,
+        query_counts,
+        seq_start_phys,
+        first_group,
+        complete_groups,
+        group_valid,
+    )
+
+
+def _select_compression_indices_tile(
+    scores_tile: Any,
+    *,
+    q0: int,
+    q1: int,
+    kv_len: int,
+    q_len: int,
+    group_size: int,
+    token_budget: int,
+    increments: Any,
+    query_counts: Any,
+    seq_start_phys: Any,
+    first_group: Any,
+    complete_groups: Any,
+    group_valid: Any,
+) -> Any:
+    import torch
+
+    bsz, tile_q, num_groups = scores_tile.shape
+    device = scores_tile.device
+    q_abs_tile = (
+        (kv_len - q_len) + torch.arange(q0, q1, device=device, dtype=torch.long)
+    ).unsqueeze(0)
+    first_g = first_group[:, q0:q1]
+    comp_g = complete_groups[:, q0:q1]
+    seq_s = seq_start_phys[:, q0:q1]
+    qc_tile = query_counts[:, q0:q1]
+
+    parts: list[Any] = []
+    block_topk = token_budget // group_size
+    k_sel = min(block_topk, num_groups)
+    if k_sel > 0:
+        group_ids = torch.arange(num_groups, device=device, dtype=torch.long)[None, None, :]
+        candidates = (
+            (group_ids >= first_g.unsqueeze(-1))
+            & (group_ids < comp_g.unsqueeze(-1))
+            & group_valid.unsqueeze(1)
+        )
+        masked_scores = scores_tile.masked_fill(~candidates, float("-inf"))
+        topk_vals, topk_grp = torch.topk(masked_scores, k=k_sel, dim=-1)
+        grp_ok = torch.isfinite(topk_vals)
+        offsets = torch.arange(group_size, device=device, dtype=torch.int32)
+        grp_toks = topk_grp.to(torch.int32).unsqueeze(-1) * group_size + offsets
+        grp_toks = torch.where(grp_ok.unsqueeze(-1), grp_toks, -1).reshape(
+            bsz, tile_q, k_sel * group_size
+        )
+        parts.append(grp_toks)
+
+    if group_size > 1:
+        h_off = torch.arange(group_size - 1, device=device, dtype=torch.int32)
+        head_end = torch.minimum(first_g * group_size, q_abs_tile + 1).to(torch.int32)
+        head_idx = seq_s.to(torch.int32).unsqueeze(-1) + h_off
+        head_valid = (qc_tile > 0).unsqueeze(-1) & (head_idx < head_end.unsqueeze(-1))
+        parts.append(torch.where(head_valid, head_idx, -1))
+
+        tail_start = torch.maximum(comp_g * group_size, seq_s).to(torch.int32)
+        tail_idx = tail_start.unsqueeze(-1) + h_off
+        tail_valid = (
+            (qc_tile > 0).unsqueeze(-1)
+            & (tail_idx <= q_abs_tile.to(torch.int32).unsqueeze(-1))
+            & (tail_idx >= head_end.unsqueeze(-1))
+        )
+        parts.append(torch.where(tail_valid, tail_idx, -1))
+
+    if not parts:
+        return torch.empty((bsz, tile_q, 0), dtype=torch.int32, device=device)
+    out_tile = torch.cat(parts, dim=-1) if len(parts) > 1 else parts[0]
+    safe_idx = out_tile.clamp(min=0, max=max(0, kv_len - 1)).long()
+    is_valid_tok = (out_tile >= 0) & (
+        increments.unsqueeze(1).expand(-1, tile_q, -1).gather(-1, safe_idx) > 0
+    )
+    return torch.where(is_valid_tok, out_tile, -1)
+
+
+def _make_qwen4_tiled_indexer_forward(q_tile_size: int) -> Any:
+    def _qwen4_tiled_indexer_forward(
+        self: Any,
+        hidden_states: Any,
+        position_embeddings: tuple[Any, Any],
+        attention_mask: Any | None = None,
+        cache: Any | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        import torch
+
+        if cache is None and "past_key_values" in kwargs:
+            cache = kwargs.pop("past_key_values")
+
+        eff_tile = int(getattr(self, "_qwen4_indexer_q_tile_size", q_tile_size))
+        bsz, q_len, _ = hidden_states.shape
+
+        # Preserve exact cache partial-group buffering on short/decode steps (<= eff_tile).
+        if cache is not None and q_len <= eff_tile:
+            orig = getattr(self, "_orig_qwen4_indexer_forward", None) or getattr(
+                type(self), "_orig_qwen4_indexer_forward", None
+            )
+            if orig is not None:
+                return orig(
+                    self, hidden_states, position_embeddings, attention_mask, cache, **kwargs
+                )
+
+        group_size = int(getattr(self, "compress_ratio", getattr(self, "group_size", 4)))
+        n_heads = int(self.index_n_heads)
+        n_kv_heads = int(getattr(self, "index_kv_heads", 1))
+        head_dim = int(self.index_head_dim)
+        token_budget = int(self.token_budget)
+
+        with torch.no_grad():
+            full_cos, full_sin = position_embeddings
+            current_cos = full_cos[:, -q_len:, :]
+            current_sin = full_sin[:, -q_len:, :]
+
+            qk = self.index_qk_proj(hidden_states)
+            q, raw_k = torch.split(qk, [n_heads * head_dim, n_kv_heads * head_dim], dim=-1)
+            q = q.reshape(bsz, q_len, n_heads, head_dim)
+            q_norm = getattr(self, "q_layernorm", None) or getattr(self, "q_norm", None)
+            if q_norm is not None:
+                q = q_norm(q)
+            q = _apply_rotary_pos_emb_single(q, current_cos, current_sin, unsqueeze_dim=2)
+
+            raw_k = raw_k.reshape(bsz, q_len, n_kv_heads, head_dim)
+            if n_kv_heads == 1:
+                raw_k = raw_k.squeeze(2)
+            num_local_groups = q_len // group_size
+            if num_local_groups > 0:
+                k_blocks = raw_k[:, : num_local_groups * group_size].view(
+                    bsz, num_local_groups, group_size, head_dim
+                )
+                k_pooled = k_blocks.float().mean(dim=2).to(raw_k.dtype)
+                k_norm = getattr(self, "k_layernorm", None) or getattr(self, "k_norm", None)
+                if k_norm is not None:
+                    k_pooled = k_norm(k_pooled)
+                group_cos = current_cos[:, ::group_size][:, :num_local_groups]
+                group_sin = current_sin[:, ::group_size][:, :num_local_groups]
+                k_groups = _apply_rotary_pos_emb_single(k_pooled, group_cos, group_sin)
+            else:
+                k_groups = raw_k[:, :0]
+
+            if cache is not None:
+                if hasattr(cache, "update_compressed_states"):
+                    k_groups = cache.update_compressed_states(k_groups, self.layer_idx)
+                elif hasattr(cache, "update_indexer"):
+                    k_groups = cache.update_indexer(k_groups, self.layer_idx)
+
+            num_groups = int(k_groups.shape[1])
+            if attention_mask is not None and attention_mask.ndim >= 3:
+                kv_len = int(attention_mask.shape[-1])
+            elif attention_mask is not None and attention_mask.ndim == 2:
+                kv_len = max(int(attention_mask.shape[-1]), q_len)
+            elif cache is not None and hasattr(cache, "get_seq_length"):
+                kv_len = max(
+                    int(cache.get_seq_length(self.layer_idx)) + q_len, num_groups * group_size
+                )
+            else:
+                kv_len = q_len
+
+            (
+                increments,
+                _counts,
+                query_counts,
+                seq_start_phys,
+                first_group,
+                complete_groups,
+                group_valid,
+            ) = _precompute_indexer_mask_stats(
+                attention_mask,
+                bsz=bsz,
+                q_len=q_len,
+                kv_len=kv_len,
+                group_size=group_size,
+                num_groups=num_groups,
+                q_tile_size=eff_tile,
+                device=hidden_states.device,
+            )
+
+            k_t = k_groups.transpose(-1, -2).float().unsqueeze(1)  # [B, 1, D, N_groups]
+            inv_sqrt_d = 1.0 / math.sqrt(head_dim)
+            seq_first_q = int(q.shape[1]) == q_len
+            tile_outputs: list[Any] = []
+            for q0 in range(0, q_len, eff_tile):
+                q1 = min(q0 + eff_tile, q_len)
+                if seq_first_q:
+                    scores_tile = (
+                        torch.matmul(q[:, q0:q1].float(), k_t).relu().sum(dim=-2) * inv_sqrt_d
+                    )
+                else:
+                    scores_tile = (
+                        torch.matmul(q[:, :, q0:q1].float(), k_t).relu().sum(dim=1) * inv_sqrt_d
+                    )
+                tile_idx = _select_compression_indices_tile(
+                    scores_tile,
+                    q0=q0,
+                    q1=q1,
+                    kv_len=kv_len,
+                    q_len=q_len,
+                    group_size=group_size,
+                    token_budget=token_budget,
+                    increments=increments,
+                    query_counts=query_counts,
+                    seq_start_phys=seq_start_phys,
+                    first_group=first_group,
+                    complete_groups=complete_groups,
+                    group_valid=group_valid,
+                )
+                tile_outputs.append(tile_idx)
+            return torch.cat(tile_outputs, dim=1) if len(tile_outputs) > 1 else tile_outputs[0]
+
+    _qwen4_tiled_indexer_forward._is_qwen4_tiled_indexer_forward = True  # type: ignore[attr-defined]
+    return _qwen4_tiled_indexer_forward
+
+
+def patch_qwen4_moe_qsa_indexer(
+    model: Any | None = None,
+    *,
+    q_tile_size: int = QWEN4_DEFAULT_Q_TILE_SIZE,
+) -> bool:
+    """Install Q-tiled QSA indexer on ``Qwen4MoeTextQSAIndexer`` classes and/or ``model``.
+
+    Avoids materializing the full ``[B, index_n_heads, L_q, L_kv / compress_ratio]``
+    score tensor by computing compressed key scores and top-k selection in ``q_tile_size``
+    query blocks inside ``torch.no_grad()``. Returns ``True`` if patched.
+    """
+    if not isinstance(q_tile_size, int) or isinstance(q_tile_size, bool) or q_tile_size < 1:
+        raise ValueError(f"q_tile_size must be a positive integer, got {q_tile_size!r}")
+
+    patched_fwd = _make_qwen4_tiled_indexer_forward(q_tile_size)
+    patched = False
+
+    candidate_modules: list[Any] = []
+    try:
+        candidate_modules.append(
+            importlib.import_module("transformers.models.qwen4_moe.modeling_qwen4_moe")
+        )
+    except ImportError:
+        pass
+    for mod_name, mod_obj in list(sys.modules.items()):
+        if mod_obj is not None and ("qwen4_moe" in mod_name or "modeling_qwen4" in mod_name):
+            if mod_obj not in candidate_modules:
+                candidate_modules.append(mod_obj)
+
+    for mod in candidate_modules:
+        cls = getattr(mod, "Qwen4MoeTextQSAIndexer", None)
+        if isinstance(cls, type):
+            cur = getattr(cls, "forward", None)
+            if not getattr(cur, "_is_qwen4_tiled_indexer_forward", False):
+                if cur is not None and not hasattr(cls, "_orig_qwen4_indexer_forward"):
+                    cls._orig_qwen4_indexer_forward = cur
+            cls._qwen4_indexer_q_tile_size = q_tile_size
+            cls.forward = patched_fwd
+            patched = True
+
+    if model is not None and hasattr(model, "modules"):
+        for sub in model.modules():
+            if type(sub).__name__ == "Qwen4MoeTextQSAIndexer":
+                cls_fwd = type(sub).forward
+                if not hasattr(sub, "_orig_qwen4_indexer_forward") and not getattr(
+                    cls_fwd, "_is_qwen4_tiled_indexer_forward", False
+                ):
+                    sub._orig_qwen4_indexer_forward = cls_fwd
+                sub._qwen4_indexer_q_tile_size = q_tile_size
+                sub.forward = types.MethodType(patched_fwd, sub)
+                patched = True
+
+    return patched
+
+
 def patch_qwen4_moe_qsa(
     model: Any | None = None,
     *,
@@ -373,4 +747,5 @@ def patch_qwen4_moe_qsa(
                 sub.forward = types.MethodType(patched_fwd, sub)
                 patched = True
 
-    return patched
+    indexer_patched = patch_qwen4_moe_qsa_indexer(model=model, q_tile_size=q_tile_size)
+    return patched or indexer_patched
