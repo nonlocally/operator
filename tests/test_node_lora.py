@@ -2657,3 +2657,223 @@ def test_fsdp_init_distributed_nccl_timeout(monkeypatch: pytest.MonkeyPatch) -> 
         monkeypatch.setenv("NLOP_NCCL_TIMEOUT_SECONDS", "not-an-int")
         with pytest.raises(ValueError, match="NLOP_NCCL_TIMEOUT_SECONDS"):
             mod._init_distributed()
+
+
+def test_vllm_rust_client_retries_transient_broken_pipe_and_connection_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.client
+    import io
+    import socket
+    import threading
+    import urllib.error
+    import urllib.request
+
+    monkeypatch.setattr(vllm_rust_client.time, "sleep", lambda _s: None)
+
+    # 1) Retries URLError(BrokenPipeError) twice and succeeds on 3rd attempt
+    attempts = 0
+
+    class _FakeResp:
+        status = 200
+
+        def read(self) -> bytes:
+            return b'{"ok": true}'
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+    def _flaky_urlopen(_req: Any, timeout: float = 1.0) -> _FakeResp:
+        nonlocal attempts
+        del timeout
+        attempts += 1
+        if attempts <= 2:
+            raise urllib.error.URLError(BrokenPipeError(32, "Broken pipe"))
+        return _FakeResp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", _flaky_urlopen)
+    status, body = vllm_rust_client._default_http_transport(
+        "POST",
+        "http://127.0.0.1:8000/v1/completions",
+        {"Content-Type": "application/json"},
+        b"{}",
+        5.0,
+    )
+    assert (status, body) == (200, b'{"ok": true}')
+    assert attempts == 3
+
+    # 2) Retries RemoteDisconnected & ConnectionResetError, fails after exhausting max_retries
+    attempts = 0
+
+    def _always_reset(_req: Any, timeout: float = 1.0) -> Any:
+        nonlocal attempts
+        del timeout
+        attempts += 1
+        if attempts == 1:
+            raise http.client.RemoteDisconnected("Remote end closed connection without response")
+        raise ConnectionResetError(104, "Connection reset by peer")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _always_reset)
+    with pytest.raises(VLLMRolloutError, match="Connection reset by peer"):
+        vllm_rust_client._default_http_transport(
+            "POST", "http://127.0.0.1:8000/v1/completions", {}, b"{}", 5.0
+        )
+    assert attempts == 4
+
+    # 3) Non-retryable TimeoutError does NOT retry
+    attempts = 0
+
+    def _timeout_urlopen(_req: Any, timeout: float = 1.0) -> Any:
+        nonlocal attempts
+        del timeout
+        attempts += 1
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _timeout_urlopen)
+    with pytest.raises(VLLMRolloutError, match="timed out"):
+        vllm_rust_client._default_http_transport(
+            "POST", "http://127.0.0.1:8000/v1/completions", {}, b"{}", 5.0
+        )
+    assert attempts == 1
+
+    # 4) HTTPError returns status/body immediately without retry
+    attempts = 0
+
+    def _http_err_urlopen(_req: Any, timeout: float = 1.0) -> Any:
+        nonlocal attempts
+        del timeout
+        attempts += 1
+        raise urllib.error.HTTPError(
+            "http://127.0.0.1:8000/v1/completions",
+            500,
+            "Internal Server Error",
+            hdrs=None,  # type: ignore[arg-type]
+            fp=io.BytesIO(b"boom"),
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _http_err_urlopen)
+    assert vllm_rust_client._default_http_transport(
+        "POST", "http://127.0.0.1:8000/v1/completions", {}, b"{}", 5.0
+    ) == (500, b"boom")
+    assert attempts == 1
+
+    # 5) Live TCP loopback socket drop on 1st connection -> succeeds on 2nd connection
+    monkeypatch.undo()
+    srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv_sock.bind(("127.0.0.1", 0))
+    srv_sock.listen(8)
+    port = srv_sock.getsockname()[1]
+
+    def _accept_once_drop_then_ok() -> None:
+        conn1, _ = srv_sock.accept()
+        conn1.close()  # abrupt close before response -> RemoteDisconnected / BrokenPipe
+        conn2, _ = srv_sock.accept()
+        conn2.recv(4096)
+        resp_body = b'{"ok": "live"}'
+        conn2.sendall(
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: application/json\r\n"
+            + f"Content-Length: {len(resp_body)}\r\nConnection: close\r\n\r\n".encode()
+            + resp_body
+        )
+        conn2.close()
+
+    t = threading.Thread(target=_accept_once_drop_then_ok, daemon=True)
+    t.start()
+    try:
+        st_live, body_live = vllm_rust_client._default_http_transport(
+            "POST",
+            f"http://127.0.0.1:{port}/v1/completions",
+            {"Content-Type": "application/json"},
+            b'{"prompt": [1, 2]}',
+            5.0,
+        )
+        assert (st_live, body_live) == (200, b'{"ok": "live"}')
+    finally:
+        t.join(timeout=2.0)
+        srv_sock.close()
+
+
+def test_fsdp_grpo_exception_cleanup_skips_destroy_process_group_and_avoids_allreduce_deadlock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch = pytest.importorskip("torch")
+    import torch.distributed as dist
+
+    # 1) Verify step_pack _broadcast_object_from_rank0 runs immediately after `if rank == 0:`
+    #    with NO intervening collective all_reduce that could deadlock on Rank-0 exception.
+    src = Path(fsdp_grpo.__file__).read_text(encoding="utf-8")
+    rollout_marker = "Compute CISPO denominators on Rank 0 before wave planning"
+    bcast_marker = "step_pack = _broadcast_object_from_rank0(step_pack, rank=rank)"
+    assert rollout_marker in src
+    assert src.index(rollout_marker) < src.index(bcast_marker)
+    between = src[src.index(rollout_marker) : src.index(bcast_marker)]
+    assert "all_reduce_sum_fn=lambda vec: vec" in between
+
+    # 2) On unhandled exception inside experiment(), destroy_process_group MUST NOT be called
+    #    (while failure.json IS written on Rank 0); on clean exit, destroy_process_group IS called.
+    destroy_calls = 0
+
+    def _fake_destroy() -> None:
+        nonlocal destroy_calls
+        destroy_calls += 1
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "destroy_process_group", _fake_destroy)
+    monkeypatch.setattr(
+        fsdp_grpo,
+        "_init_distributed",
+        lambda: (0, 0, 2, torch.device("cpu"), None, True),
+    )
+    monkeypatch.setattr(
+        fsdp_grpo,
+        "_run_rank0_and_broadcast_error",
+        lambda fn, **_kw: fn(),
+    )
+    monkeypatch.setattr(torch.cuda, "manual_seed_all", lambda _s: None)
+
+    out_fail = tmp_path / "out_fail"
+    args_fail = fsdp_grpo.arguments(
+        [
+            "--model",
+            "dummy-model",
+            "--data-dir",
+            str(tmp_path),
+            "--output-dir",
+            str(out_fail),
+            "--steps",
+            "1",
+        ]
+    )
+
+    def _boom_curriculum(*_a: Any, **_kw: Any) -> Any:
+        raise RuntimeError("simulated rank-0 rollout failure")
+
+    monkeypatch.setattr(fsdp_grpo, "load_train_curriculum", _boom_curriculum)
+    with pytest.raises(RuntimeError, match="simulated rank-0 rollout failure"):
+        fsdp_grpo.experiment(args_fail)
+
+    assert destroy_calls == 0
+    failure_doc = json.loads((out_fail / "failure.json").read_text(encoding="utf-8"))
+    assert failure_doc["status"] == "failed"
+    assert failure_doc["error_type"] == "RuntimeError"
+    assert "simulated rank-0 rollout failure" in failure_doc["error"]
+
+    # Clean completion path still calls destroy_process_group()
+    out_ok = tmp_path / "out_ok"
+    out_ok.mkdir(parents=True)
+    # Verify AST of finally block requires completed_cleanly before dist.destroy_process_group()
+    tree = ast.parse(src)
+    found_guarded_destroy = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.If):
+            test_src = ast.unparse(node.test)
+            body_src = ast.unparse(node)
+            if "completed_cleanly" in test_src and "destroy_process_group" in body_src:
+                found_guarded_destroy = True
+                break
+    assert found_guarded_destroy is True

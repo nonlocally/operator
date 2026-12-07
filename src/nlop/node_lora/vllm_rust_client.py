@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import base64
 import concurrent.futures
+import errno
 import hashlib
 import http.client
 import json
@@ -180,22 +181,77 @@ def validate_qwen4_vllm_lora_targets(
     return cleaned
 
 
+_RETRYABLE_ERRNOS = frozenset(
+    {
+        errno.EPIPE,
+        errno.ECONNRESET,
+        errno.ECONNREFUSED,
+        errno.ECONNABORTED,
+    }
+)
+
+
+def _is_retryable_transport_error(exc: BaseException) -> bool:
+    """Return True for pre-response socket/keep-alive drops safe to retry on a fresh socket."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(
+            cur,
+            (
+                BrokenPipeError,
+                ConnectionResetError,
+                ConnectionAbortedError,
+                ConnectionRefusedError,
+                http.client.RemoteDisconnected,
+                http.client.BadStatusLine,
+            ),
+        ):
+            return True
+        if isinstance(cur, OSError) and getattr(cur, "errno", None) in _RETRYABLE_ERRNOS:
+            return True
+        reason = getattr(cur, "reason", None)
+        if isinstance(reason, BaseException) and id(reason) not in seen:
+            cur = reason
+            continue
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 def _default_http_transport(
     method: str,
     url: str,
     headers: dict[str, str],
     body: bytes | None,
     timeout: float,
+    *,
+    max_retries: int = 3,
 ) -> tuple[int, bytes]:
-    req = urllib.request.Request(url, data=body, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return int(resp.status), resp.read()
-    except urllib.error.HTTPError as exc:
-        payload = exc.read() if exc.fp is not None else b""
-        return int(exc.code), payload
-    except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as exc:
-        raise VLLMRolloutError(f"vLLM-rs HTTP transport error for {method} {url}: {exc}") from exc
+    t0 = time.monotonic()
+    eff_timeout = max(0.05, float(timeout))
+    deadline = t0 + eff_timeout
+    for attempt in range(max_retries + 1):
+        rem_timeout = eff_timeout if attempt == 0 else max(0.05, deadline - time.monotonic())
+        req = urllib.request.Request(url, data=body, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=rem_timeout) as resp:
+                return int(resp.status), resp.read()
+        except urllib.error.HTTPError as exc:
+            payload = exc.read() if exc.fp is not None else b""
+            return int(exc.code), payload
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as exc:
+            if attempt < max_retries and _is_retryable_transport_error(exc):
+                now = time.monotonic()
+                if now < deadline:
+                    backoff = min(0.05 * (2**attempt), max(0.0, deadline - now))
+                    if backoff > 0.0:
+                        time.sleep(backoff)
+                    continue
+            raise VLLMRolloutError(
+                f"vLLM-rs HTTP transport error for {method} {url}: {exc}"
+            ) from exc
+    raise AssertionError("unreachable")
 
 
 def _infer_image_mime(image_path: str | Path | None, default: str = "image/png") -> str:

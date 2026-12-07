@@ -2087,7 +2087,10 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
     rank, _local_rank, world_size, device, mesh, created_pg = _init_distributed()
     wb = OptionalWandbLogger(run=None)
     reward_backend: Any = None
+    vllm_client: Any = None
+    prefetcher: Any = None
     r3: CheckpointSafeR3 | None = None
+    completed_cleanly = False
     prev_sigterm = signal.getsignal(signal.SIGTERM)
     stop_requested = False
 
@@ -2972,6 +2975,36 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                         else bool(valid_items_r0)
                         and not (nonzero_var_r0 == 0 and args.kl_coef == 0.0)
                     )
+                    # Compute CISPO denominators on Rank 0 before wave planning so all other ranks
+                    # wait at the single _broadcast_object_from_rank0 barrier (never deadlocking on
+                    # an asymmetric all_reduce if Rank 0 raises during rollout/scoring).
+                    z_pos, z_neg, global_active_tokens = compute_global_cispo_denominators(
+                        valid_items_r0 if should_run_bwd_r0 else [],
+                        all_reduce_sum_fn=lambda vec: vec,
+                    )
+                    if loss_mode == "cispo" and (z_pos + z_neg) <= 0.0 and args.kl_coef == 0.0:
+                        should_run_bwd_r0 = False
+                    waves_r0 = (
+                        plan_grpo_waves(
+                            valid_items_r0,
+                            world_size,
+                            z_pos=z_pos,
+                            z_neg=z_neg,
+                            global_active_tokens=global_active_tokens,
+                        )
+                        if should_run_bwd_r0
+                        else []
+                    )
+                    step_pack = {
+                        "status": "ok",
+                        "waves": waves_r0,
+                        "nonzero_var_groups": nonzero_var_r0,
+                        "should_run_bwd": should_run_bwd_r0,
+                        "rollout_pv": rollout_pv_r0,
+                        "z_pos": z_pos,
+                        "z_neg": z_neg,
+                        "global_active_tokens": global_active_tokens,
+                    }
                 except BaseException as exc:
                     step_pack = {
                         "status": "error",
@@ -2980,34 +3013,6 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                     }
                     _broadcast_object_from_rank0(step_pack, rank=rank)
                     raise
-
-            # Compute exact global Z_+ / Z_- / active_tokens across all FSDP ranks BEFORE plan_grpo_waves!
-            z_pos, z_neg, global_active_tokens = compute_global_cispo_denominators(
-                valid_items_r0 if (rank == 0 and should_run_bwd_r0) else [],
-                device=device,
-            )
-
-            if rank == 0:
-                if loss_mode == "cispo" and (z_pos + z_neg) <= 0.0 and args.kl_coef == 0.0:
-                    should_run_bwd_r0 = False
-                waves_r0 = (
-                    plan_grpo_waves(
-                        valid_items_r0,
-                        world_size,
-                        z_pos=z_pos,
-                        z_neg=z_neg,
-                        global_active_tokens=global_active_tokens,
-                    )
-                    if should_run_bwd_r0
-                    else []
-                )
-                step_pack = {
-                    "status": "ok",
-                    "waves": waves_r0,
-                    "nonzero_var_groups": nonzero_var_r0,
-                    "should_run_bwd": should_run_bwd_r0,
-                    "rollout_pv": rollout_pv_r0,
-                }
 
             step_pack = _broadcast_object_from_rank0(step_pack, rank=rank)
             if step_pack["status"] != "ok":
@@ -3020,6 +3025,9 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             nonzero_var_groups = int(step_pack["nonzero_var_groups"])
             should_run_bwd = bool(step_pack["should_run_bwd"])
             rollout_pv = int(step_pack["rollout_pv"])
+            z_pos = float(step_pack.get("z_pos", 0.0))
+            z_neg = float(step_pack.get("z_neg", 0.0))
+            global_active_tokens = float(step_pack.get("global_active_tokens", 0.0))
             train_pv = int(cursor_state["policy_version"])
 
             # 2. All FSDP ranks execute heterogeneous waves in lockstep!
@@ -3676,6 +3684,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
         )
         if rank == 0 and isinstance(final_doc, dict):
             summary = final_doc
+        completed_cleanly = True
         return summary
     except BaseException as exc:
         if rank == 0:
@@ -3706,7 +3715,10 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                     reward_backend.signal_exit()
                 reward_backend.close()
             wb.finish()
-        if created_pg and dist.is_initialized():
+        # Only destroy the process group on clean completion; on an unhandled exception,
+        # sibling ranks may still be waiting on a collective and destroy_process_group()
+        # would deadlock for the full NCCL watchdog timeout (e.g. 480s).
+        if created_pg and dist.is_initialized() and completed_cleanly:
             dist.destroy_process_group()
 
 
