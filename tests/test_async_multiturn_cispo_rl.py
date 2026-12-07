@@ -1731,3 +1731,400 @@ def test_turn0_qwen35_and_qwen4_text_use_completions_with_tool_call_parsing(tmp_
             model_family="qwen3_5",
             tool_call_parser="   ",
         )
+
+
+def test_penalize_truncated_failures_and_soft_overlong_buffer_shaping():
+    # Default behavior remains strictly backward compatible (rollout_mask=0.0 on truncated failure)
+    adv_def, mu_def, eff_def, sig_def, _ = loss_mod.compute_dapo_group_advantages(
+        [1.0, 0.0],
+        [False, True],
+        advantage_norm="dr_grpo",
+    )
+    assert sig_def is True
+    assert eff_def == [1.0, 0.0]
+    assert mu_def == [1.0, 0.0]
+    assert adv_def == [0.5, -0.5]
+
+    # Case 1: Mixed [1.0, 0.0(trunc)] with penalize_truncated_failures=True & overlong_penalty_coef=0.5
+    adv_mix, mu_mix, eff_mix, sig_mix, _ = loss_mod.compute_dapo_group_advantages(
+        [1.0, 0.0],
+        [False, True],
+        advantage_norm="dr_grpo",
+        penalize_truncated_failures=True,
+        overlong_penalty_coef=0.5,
+        overlong_buffer_tokens=4096,
+        response_lengths=[2000, 32768],
+        max_response_tokens=32768,
+    )
+    assert sig_mix is True
+    assert mu_mix == [1.0, 1.0]
+    assert eff_mix == [1.0, -0.5]
+    assert math.isclose(adv_mix[0], 0.75, rel_tol=1e-9)
+    assert math.isclose(adv_mix[1], -0.75, rel_tol=1e-9)
+
+    # Case 2: Both raw rewards 0.0 -> [0.0(short), 0.0(trunc)] yields non-zero signal & rollout_mask=1.0
+    adv_zero, mu_zero, eff_zero, sig_zero, _ = loss_mod.compute_dapo_group_advantages(
+        [0.0, 0.0],
+        [False, True],
+        advantage_norm="dr_grpo",
+        penalize_truncated_failures=True,
+        overlong_penalty_coef=0.5,
+        overlong_buffer_tokens=4096,
+        response_lengths=[1500, 32768],
+        max_response_tokens=32768,
+    )
+    assert sig_zero is True
+    assert mu_zero == [1.0, 1.0]
+    assert eff_zero == [0.0, -0.5]
+    assert math.isclose(adv_zero[0], 0.25, rel_tol=1e-9)
+    assert math.isclose(adv_zero[1], -0.25, rel_tol=1e-9)
+
+    # Case 3: Smooth linear buffer penalty on non-truncated long completion in buffer [28672..32768]
+    adv_buf, mu_buf, eff_buf, sig_buf, _ = loss_mod.compute_dapo_group_advantages(
+        [1.0, 1.0],
+        [False, False],
+        advantage_norm="dr_grpo",
+        penalize_truncated_failures=True,
+        overlong_penalty_coef=0.5,
+        overlong_buffer_tokens=4096,
+        response_lengths=[4000, 30720],
+        max_response_tokens=32768,
+    )
+    assert sig_buf is True
+    assert mu_buf == [1.0, 1.0]
+    assert math.isclose(eff_buf[0], 1.0, rel_tol=1e-9)
+    assert math.isclose(eff_buf[1], 0.75, rel_tol=1e-9)
+    assert math.isclose(adv_buf[0], 0.125, rel_tol=1e-9)
+    assert math.isclose(adv_buf[1], -0.125, rel_tol=1e-9)
+
+
+def test_score_and_group_vllm_rollouts_excludes_infra_build_faults():
+    long_err = "lake build failed: " + ("x" * 400)
+
+    class _InfraFaultReward:
+        def score_batch(self, candidates, **_kwargs):
+            results = []
+            for c in candidates:
+                if c.task_id == "t_infra":
+                    results.append(
+                        RewardCandidateResult(
+                            candidate_id=c.candidate_id,
+                            reward=0.0,
+                            passed=False,
+                            status="challenge_build_failed",
+                            error=long_err,
+                        )
+                    )
+                else:
+                    ok = c.candidate_id.endswith("-0")
+                    results.append(
+                        RewardCandidateResult(
+                            candidate_id=c.candidate_id,
+                            reward=1.0 if ok else 0.0,
+                            passed=ok,
+                            status="ok" if ok else "wrong",
+                        )
+                    )
+            return RewardBatchResult(
+                request_id="req-infra",
+                request_sha256="sha-infra",
+                results=results,
+                evaluator_identity="c" * 64,
+                controls_passed=True,
+                provenance={"env": "stub"},
+            )
+
+    prompts = [
+        {"id": "t_infra", "prompt_text": "p0", "prompt_ids": [1, 2], "metadata": None},
+    ]
+    vllm_tasks = [
+        {
+            "task_id": "t_infra",
+            "candidates": [
+                {
+                    "candidate_id": "t_infra-0",
+                    "truncated": False,
+                    "token_ids": [10, 11],
+                    "old_logprobs": [-0.2, -0.3],
+                    "assistant_mask": [1, 1],
+                },
+                {
+                    "candidate_id": "t_infra-1",
+                    "truncated": False,
+                    "token_ids": [12, 13],
+                    "old_logprobs": [-0.2, -0.3],
+                    "assistant_mask": [1, 1],
+                },
+            ],
+        }
+    ]
+    packed_only_infra = vllm_train.score_and_group_vllm_rollouts(
+        step_prompts=prompts,
+        vllm_tasks=vllm_tasks,
+        reward_backend=_InfraFaultReward(),
+        global_step=1,
+        policy_version=0,
+        advantage_norm="dr_grpo",
+        on_control_fault="abort",
+        max_consecutive_control_faults=2,
+        identity_box={"evaluator_identity": "c" * 64},
+        consecutive_control_faults=1,
+        loss_mode="cispo",
+    )
+    assert packed_only_infra["valid_items"] == []
+    assert packed_only_infra["all_rewards"] == []
+    assert packed_only_infra["valid_groups"] == 0
+    assert packed_only_infra["infra_excluded_count"] == 1
+    # Infra fault must NOT increment consecutive_control_faults
+    assert packed_only_infra["consecutive_control_faults"] == 1
+    assert len(packed_only_infra["excluded_fault_tasks"]) == 1
+    fault_entry = packed_only_infra["excluded_fault_tasks"][0]
+    assert fault_entry["task_id"] == "t_infra"
+    assert fault_entry["kind"] == "challenge_build_failed"
+    assert fault_entry["error"] == long_err[:300]
+
+    # Mixed batch: infra-faulted task is excluded while valid mixed task still trains cleanly
+    prompts_mixed = [
+        {"id": "t_infra", "prompt_text": "p0", "prompt_ids": [1, 2], "metadata": None},
+        {"id": "t_ok", "prompt_text": "p1", "prompt_ids": [3, 4], "metadata": None},
+    ]
+    vllm_tasks_mixed = [
+        vllm_tasks[0],
+        {
+            "task_id": "t_ok",
+            "candidates": [
+                {
+                    "candidate_id": "t_ok-0",
+                    "truncated": False,
+                    "token_ids": [20, 21],
+                    "old_logprobs": [-0.2, -0.3],
+                    "assistant_mask": [1, 1],
+                },
+                {
+                    "candidate_id": "t_ok-1",
+                    "truncated": False,
+                    "token_ids": [22, 23],
+                    "old_logprobs": [-0.4, -0.5],
+                    "assistant_mask": [1, 1],
+                },
+            ],
+        },
+    ]
+    packed_mixed = vllm_train.score_and_group_vllm_rollouts(
+        step_prompts=prompts_mixed,
+        vllm_tasks=vllm_tasks_mixed,
+        reward_backend=_InfraFaultReward(),
+        global_step=2,
+        policy_version=0,
+        advantage_norm="dr_grpo",
+        on_control_fault="abort",
+        max_consecutive_control_faults=2,
+        identity_box={"evaluator_identity": "c" * 64},
+        consecutive_control_faults=1,
+        loss_mode="cispo",
+    )
+    assert packed_mixed["infra_excluded_count"] == 1
+    assert packed_mixed["valid_groups"] == 1
+    assert packed_mixed["nonzero_var_groups"] == 1
+    assert packed_mixed["mean_reward"] == 0.5
+    assert packed_mixed["pass_rate"] == 0.5
+    assert [p["id"] for p, _, _ in packed_mixed["valid_items"]] == ["t_ok", "t_ok"]
+
+
+def test_dynamic_sampling_accumulates_mixed_groups_and_cli_identity_compat():
+    def _make_pack(task_id: str, mixed: bool) -> dict[str, Any]:
+        prompt = {"id": task_id, "prompt_text": task_id, "prompt_ids": [1, 2], "metadata": None}
+        if not mixed:
+            return {
+                "valid_items": [],
+                "excluded_fault_tasks": [],
+                "straggler_excluded_tasks": [],
+                "task_summaries": [{"task_id": task_id, "has_signal": False}],
+                "all_rewards": [0.0, 0.0],
+                "all_passed": [False, False],
+                "mean_reward": 0.0,
+                "pass_rate": 0.0,
+                "mean_metrics": {"tok": 100.0},
+                "valid_ok_count": 0,
+                "trunc_count": 2,
+                "total_cands": 2,
+                "valid_groups": 1,
+                "nonzero_var_groups": 0,
+                "dropped_zero_var_groups": 1,
+                "infra_excluded_count": 0,
+                "z_pos": 0.0,
+                "z_neg": 0.0,
+                "global_active_tokens": 0.0,
+                "consecutive_control_faults": 0,
+            }
+        items = [
+            (
+                prompt,
+                {
+                    "candidate_id": f"{task_id}-0",
+                    "token_ids": [10, 11],
+                    "old_logprobs": [-0.2, -0.3],
+                    "assistant_mask": [1, 1],
+                    "rollout_mask": 1.0,
+                },
+                0.5,
+            ),
+            (
+                prompt,
+                {
+                    "candidate_id": f"{task_id}-1",
+                    "token_ids": [12, 13, 14],
+                    "old_logprobs": [-0.2, -0.3, -0.4],
+                    "assistant_mask": [1, 1, 1],
+                    "rollout_mask": 1.0,
+                },
+                -0.5,
+            ),
+        ]
+        return {
+            "valid_items": items,
+            "excluded_fault_tasks": [],
+            "straggler_excluded_tasks": [],
+            "task_summaries": [{"task_id": task_id, "has_signal": True}],
+            "all_rewards": [1.0, 0.0],
+            "all_passed": [True, False],
+            "mean_reward": 0.5,
+            "pass_rate": 0.5,
+            "mean_metrics": {"tok": 50.0},
+            "valid_ok_count": 1,
+            "trunc_count": 0,
+            "total_cands": 2,
+            "valid_groups": 1,
+            "nonzero_var_groups": 1,
+            "dropped_zero_var_groups": 0,
+            "infra_excluded_count": 0,
+            "z_pos": 1.0,
+            "z_neg": 1.5,
+            "global_active_tokens": 5.0,
+            "consecutive_control_faults": 0,
+        }
+
+    # Round 0 finds 1 mixed group, Round 1 finds 0, Round 2 finds 1 -> accumulates BOTH Round 0 + Round 2!
+    r0 = _make_pack("r0", mixed=True)
+    rounds = {
+        1: _make_pack("r1", mixed=False),
+        2: _make_pack("r2", mixed=True),
+        3: _make_pack("r3", mixed=True),
+    }
+    seen_rounds: list[int] = []
+
+    def _resample_fn(r_idx: int) -> dict[str, Any]:
+        seen_rounds.append(r_idx)
+        return rounds[r_idx]
+
+    acc, used = vllm_train.accumulate_cispo_resample_step(
+        r0,
+        loss_mode="cispo",
+        min_mixed_groups=2,
+        max_resample_rounds=3,
+        stop_requested=False,
+        resample_once_fn=_resample_fn,
+    )
+    # Stopped as soon as 2 mixed groups were accumulated (did not run round 3!)
+    assert seen_rounds == [1, 2]
+    assert used == 2
+    assert acc["nonzero_var_groups"] == 2
+    assert acc["valid_groups"] == 3
+    assert acc["dropped_zero_var_groups"] == 1
+    assert len(acc["valid_items"]) == 4
+    assert [p["id"] for p, _, _ in acc["valid_items"]] == ["r0", "r0", "r2", "r2"]
+    assert math.isclose(acc["z_pos"], 2.0, rel_tol=1e-9)
+    assert math.isclose(acc["z_neg"], 3.0, rel_tol=1e-9)
+    assert math.isclose(acc["global_active_tokens"], 10.0, rel_tol=1e-9)
+
+    # CLI flags & identity.json backwards compatibility
+    base_argv = [
+        "--model",
+        "dummy-model",
+        "--curriculum-jsonl",
+        "dummy.jsonl",
+        "--data-dir",
+        "/tmp",
+        "--output-dir",
+        "/tmp/wp3-out",
+        "--reward-url",
+        "http://127.0.0.1:9001",
+    ]
+    v_def = vllm_train.arguments(base_argv)
+    f_def = fsdp_grpo.arguments(base_argv)
+    assert v_def.penalize_truncated_failures is False and f_def.penalize_truncated_failures is False
+    assert v_def.overlong_penalty_coef == 0.0 and f_def.overlong_penalty_coef == 0.0
+    assert v_def.overlong_buffer_tokens == 0 and f_def.overlong_buffer_tokens == 0
+    assert v_def.min_mixed_groups == 1 and f_def.min_mixed_groups == 1
+
+    v_id_def = vllm_train.build_training_identity(
+        v_def,
+        curriculum_sha256="abc",
+        ref_mode="disable_adapter",
+        init_adapter_sha256=None,
+        lora_rank=16,
+        lora_alpha=32,
+        target_modules=["q_proj"],
+        model_family="qwen4_moe",
+        effective_r3_mode="off",
+    )
+    f_id_def = fsdp_grpo.build_node_grpo_identity(
+        f_def,
+        curriculum_sha256="abc",
+        ref_mode="disable_adapter",
+        init_adapter_sha256=None,
+        lora_rank=16,
+        lora_alpha=32,
+        target_modules=["q_proj"],
+        model_family="qwen4_moe",
+        effective_r3_mode="off",
+        world_size=2,
+    )
+    for k in (
+        "penalize_truncated_failures",
+        "overlong_penalty_coef",
+        "overlong_buffer_tokens",
+        "min_mixed_groups",
+    ):
+        assert k not in v_id_def
+        assert k not in f_id_def
+
+    audit_argv = base_argv + [
+        "--penalize-truncated-failures",
+        "--overlong-penalty-coef",
+        "0.5",
+        "--overlong-buffer-tokens",
+        "4096",
+        "--min-mixed-groups",
+        "2",
+    ]
+    v_aud = vllm_train.arguments(audit_argv)
+    f_aud = fsdp_grpo.arguments(audit_argv)
+    v_id_aud = vllm_train.build_training_identity(
+        v_aud,
+        curriculum_sha256="abc",
+        ref_mode="disable_adapter",
+        init_adapter_sha256=None,
+        lora_rank=16,
+        lora_alpha=32,
+        target_modules=["q_proj"],
+        model_family="qwen4_moe",
+        effective_r3_mode="off",
+    )
+    f_id_aud = fsdp_grpo.build_node_grpo_identity(
+        f_aud,
+        curriculum_sha256="abc",
+        ref_mode="disable_adapter",
+        init_adapter_sha256=None,
+        lora_rank=16,
+        lora_alpha=32,
+        target_modules=["q_proj"],
+        model_family="qwen4_moe",
+        effective_r3_mode="off",
+        world_size=2,
+    )
+    for ident in (v_id_aud, f_id_aud):
+        assert ident["penalize_truncated_failures"] is True
+        assert ident["overlong_penalty_coef"] == 0.5
+        assert ident["overlong_buffer_tokens"] == 4096
+        assert ident["min_mixed_groups"] == 2

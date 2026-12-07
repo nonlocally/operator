@@ -92,6 +92,7 @@ from nlop.inkling import (
     INKLING_ATTENTION_SUFFIXES,
     LORA_TARGET_PRESETS,
     VISION_LORA_SCOPES,
+    ParsedToolCall,
     format_inkling_tool_result,  # noqa: F401
     parse_inkling_tool_call,  # noqa: F401
     resolve_attn_implementation,
@@ -167,6 +168,7 @@ TIS_MODES = ("clipped", "off")
 REWARD_BACKENDS = ("http", "spool", "in_process")
 PARITY_GATE_MODES = ("fail", "warn")
 CONTROL_FAULT_MODES = ("abort", "exclude")
+INFRA_FAULT_STATUSES = frozenset({"challenge_build_failed", "runtime_error", "sandbox_error"})
 DEFAULT_STAGING_KEEP_LAST = 3
 
 _LOGGER = logging.getLogger(__name__)
@@ -433,6 +435,30 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--clip-eps-low", type=float, default=0.20)
     parser.add_argument("--clip-eps-high", type=float, default=0.30)
     parser.add_argument("--max-resample-rounds", type=int, default=0)
+    parser.add_argument(
+        "--min-mixed-groups",
+        type=int,
+        default=1,
+        help="Minimum mixed-signal (std > 0) groups to accumulate across resample rounds.",
+    )
+    parser.add_argument(
+        "--penalize-truncated-failures",
+        action="store_true",
+        default=False,
+        help="Keep rollout_mask=1.0 on truncated failed rollouts instead of masking them out.",
+    )
+    parser.add_argument(
+        "--overlong-penalty-coef",
+        type=float,
+        default=0.0,
+        help="DAPO soft overlong penalty coefficient applied to truncated/overlong rollouts.",
+    )
+    parser.add_argument(
+        "--overlong-buffer-tokens",
+        type=int,
+        default=0,
+        help="DAPO soft overlong buffer width in tokens before max response length.",
+    )
     parser.add_argument("--tis-cap", type=float, default=2.0)
     parser.add_argument("--max-grad-norm", type=float, default=1.0)
     parser.add_argument(
@@ -683,6 +709,8 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ("compaction_window_tokens", 128, 262144),
         ("max_segments", 1, 32),
         ("max_resample_rounds", 0, 16),
+        ("min_mixed_groups", 1, 128),
+        ("overlong_buffer_tokens", 0, 262144),
         ("rollout_concurrency", 1, 512),
         ("lora_rank", 1, 512),
         ("save_every", 1, 100_000),
@@ -722,6 +750,7 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ("clip_epsilon", 0.0, 0.99, False),
         ("clip_eps_low", 0.0, 0.99, True),
         ("clip_eps_high", 0.0, 10.0, True),
+        ("overlong_penalty_coef", 0.0, 100.0, True),
         ("straggler_cutoff", 0.0, 1.0, False),
         ("straggler_grace_seconds", 0.0, 3600.0, True),
         ("max_grad_norm", 0.0, 100.0, False),
@@ -2668,6 +2697,40 @@ def _restore_missing_stop_token_text(
     return raw_text
 
 
+def _validate_inkling_tool_call_envelope(
+    call: ParsedToolCall, adapter: ModelFamilyAdapter
+) -> ParsedToolCall:
+    if not adapter.is_inkling or not call.complete or not call.valid_json:
+        return call
+    if call.args == {"text": call.raw_args}:
+        return call
+    try:
+        decoded = json.loads(call.raw_args)
+    except (ValueError, TypeError, RecursionError):
+        return call
+    if not isinstance(decoded, dict):
+        return call
+    keys = list(decoded.keys())
+    if "args" in decoded and set(keys) <= {"name", "args"}:
+        name_val = decoded.get("name")
+        if (
+            "name" not in decoded
+            or not keys
+            or keys[0] != "name"
+            or not isinstance(name_val, str)
+            or name_val.strip() != call.name
+        ):
+            return ParsedToolCall(
+                name=call.name,
+                args={},
+                raw_args=call.raw_args,
+                valid_json=False,
+                complete=call.complete,
+                parse_error="Inkling tool JSON envelope must start with '\"name\"' before '\"args\"'",
+            )
+    return call
+
+
 def _callable_accepts_kwarg(fn: Any, kwarg: str) -> bool:
     try:
         sig = inspect.signature(fn)
@@ -3466,10 +3529,13 @@ def run_async_per_rollout_step(
                     overall_truncated = False
                     break
 
-                calls = adapter.parse_tool_calls(
-                    raw_t,
-                    prefilled_open_think=prefilled_open_flag,
-                )
+                calls = [
+                    _validate_inkling_tool_call_envelope(c, adapter)
+                    for c in adapter.parse_tool_calls(
+                        raw_t,
+                        prefilled_open_think=prefilled_open_flag,
+                    )
+                ]
                 if not calls:
                     stop_reason = "final_answer"
                     overall_truncated = False
@@ -4339,6 +4405,8 @@ def run_multiturn_rollout_step(
                     last_raw,
                     prefilled_open_think=bool(traj.get("prefilled_open", False)),
                 )
+                if call is not None:
+                    call = _validate_inkling_tool_call_envelope(call, adapter)
                 if call is None:
                     traj["active"] = False
                     traj["stop_reason"] = "final_answer"
@@ -4830,6 +4898,17 @@ def build_training_identity(
     resample_val = int(getattr(args, "max_resample_rounds", 0))
     if resample_val > 0:
         identity["max_resample_rounds"] = resample_val
+    min_mixed_val = int(getattr(args, "min_mixed_groups", 1))
+    if min_mixed_val != 1:
+        identity["min_mixed_groups"] = min_mixed_val
+    if bool(getattr(args, "penalize_truncated_failures", False)):
+        identity["penalize_truncated_failures"] = True
+    overlong_coef_val = float(getattr(args, "overlong_penalty_coef", 0.0))
+    if overlong_coef_val > 0.0:
+        identity["overlong_penalty_coef"] = overlong_coef_val
+    overlong_buf_val = int(getattr(args, "overlong_buffer_tokens", 0))
+    if overlong_buf_val > 0:
+        identity["overlong_buffer_tokens"] = overlong_buf_val
     return identity
 
 
@@ -4897,15 +4976,21 @@ def _collect_valid_step_items(
     enable_thinking: bool | None = None,
     loss_mode: str = "dr_grpo",
     straggler_cutoff: float = 1.0,
+    penalize_truncated_failures: bool = False,
+    overlong_penalty_coef: float = 0.0,
+    overlong_buffer_tokens: int = 0,
+    max_response_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Score all tasks in a step, preserve abort-never-zero, and compute group advantages.
 
     - In ``dr_grpo`` mode: keeps all candidates from valid non-faulted groups (including
       zero-variance groups with ``adv=0.0``) so ``kl_ref`` applies across all valid groups.
-    - In ``cispo`` mode (CISPO-DAPO): applies truncated-failure masking (``r_i = 0.0``
-      included in group mean and ``mu_i = 0.0`` across all segments), drops zero-variance
+    - In ``cispo`` mode (CISPO-DAPO): applies truncated-failure masking (or penalization when
+      ``penalize_truncated_failures=True``) + optional soft overlong penalty, drops zero-variance
       (``std == 0.0``) groups BEFORE wave planning/backward even when ``kl_coef == 0.0``,
       and computes batch-level sign-balanced denominators ``(z_pos, z_neg)``.
+    - Excludes infra/build fault tasks (``INFRA_FAULT_STATUSES`` or ``infra_fault=True``)
+      from gradients and metrics without incrementing ``consecutive_control_faults``.
     """
     if loss_mode not in LOSS_MODES:
         raise ValueError(f"Unsupported loss_mode: {loss_mode!r}")
@@ -4924,6 +5009,7 @@ def _collect_valid_step_items(
     valid_groups = 0
     nonzero_var_groups = 0
     dropped_zero_var_groups = 0
+    infra_excluded_count = 0
     consec_ctrl = consecutive_control_faults
 
     for prompt, v_task in zip(step_prompts, vllm_tasks, strict=True):
@@ -4986,11 +5072,32 @@ def _collect_valid_step_items(
         except RewardSourceError:
             raise
 
+        infra_errors = [
+            (str(sc.get("status") or ""), str(sc.get("error") or ""))
+            for sc in scored
+            if str(sc.get("status") or "") in INFRA_FAULT_STATUSES or bool(sc.get("infra_fault"))
+        ]
+        if infra_errors:
+            err_status, err_msg = infra_errors[0]
+            infra_excluded_count += 1
+            excluded_fault_tasks.append(
+                {
+                    "task_id": prompt["id"],
+                    "level": prompt.get("level"),
+                    "kind": err_status or "infra_fault",
+                    "error": err_msg[:300],
+                }
+            )
+            continue
+
         consec_ctrl = 0
         valid_groups += 1
         rewards = [float(sc["reward"]) for sc in scored]
         passed_flags = [bool(sc.get("passed", False)) for sc in scored]
         statuses = [str(sc["status"]) for sc in scored]
+        response_lengths = [
+            int(vc.get("token_count", len(vc.get("token_ids") or ()))) for vc in raw_v_cands
+        ]
         trunc_flags = [
             bool(
                 st == "truncated"
@@ -5021,7 +5128,14 @@ def _collect_valid_step_items(
 
         if loss_mode == "cispo":
             advs, rollout_masks, eff_rewards, has_signal, r_std = compute_dapo_group_advantages(
-                rewards, trunc_flags, advantage_norm=advantage_norm
+                rewards,
+                trunc_flags,
+                advantage_norm=advantage_norm,
+                penalize_truncated_failures=penalize_truncated_failures,
+                overlong_penalty_coef=overlong_penalty_coef,
+                overlong_buffer_tokens=overlong_buffer_tokens,
+                response_lengths=response_lengths,
+                max_response_tokens=max_response_tokens,
             )
         else:
             advs, has_signal, r_std = compute_group_advantages(rewards, mode=advantage_norm)
@@ -5126,11 +5240,107 @@ def _collect_valid_step_items(
         "valid_groups": valid_groups,
         "nonzero_var_groups": nonzero_var_groups,
         "dropped_zero_var_groups": dropped_zero_var_groups,
+        "infra_excluded_count": infra_excluded_count,
         "z_pos": z_pos,
         "z_neg": z_neg,
         "global_active_tokens": global_active_tokens,
         "consecutive_control_faults": consec_ctrl,
     }
+
+
+score_and_group_vllm_rollouts = _collect_valid_step_items
+
+
+def merge_scored_step_packs(acc: Mapping[str, Any], nxt: Mapping[str, Any]) -> dict[str, Any]:
+    """Merge two scored step packs across dynamic-sampling resample rounds."""
+    valid_items = list(acc["valid_items"]) + list(nxt["valid_items"])
+    if valid_items:
+        item_advs = [float(adv) for _, _, adv in valid_items]
+        item_mus = [float(vc.get("rollout_mask", 1.0)) for _, vc, _ in valid_items]
+        item_masks = [
+            vc.get("assistant_mask")
+            if vc.get("assistant_mask") is not None
+            else (
+                vc.get("completion_mask")
+                if vc.get("completion_mask") is not None
+                else [1] * len(vc.get("token_ids") or ([1] * max(0, int(vc.get("token_count", 0)))))
+            )
+            for _, vc, _ in valid_items
+        ]
+        z_pos, z_neg, global_active_tokens = compute_sign_balanced_denominators(
+            item_advs, item_mus, item_masks
+        )
+    else:
+        z_pos, z_neg, global_active_tokens = 0.0, 0.0, 0.0
+
+    all_rewards = list(acc["all_rewards"]) + list(nxt["all_rewards"])
+    all_passed = list(acc["all_passed"]) + list(nxt["all_passed"])
+    acc_cands = max(int(acc.get("total_cands", 0)), 0)
+    nxt_cands = max(int(nxt.get("total_cands", 0)), 0)
+    merged_metrics: dict[str, float] = {}
+    all_metric_keys = set(acc.get("mean_metrics") or {}) | set(nxt.get("mean_metrics") or {})
+    for k in sorted(all_metric_keys):
+        w_sum = 0.0
+        w_tot = 0
+        if k in (acc.get("mean_metrics") or {}) and acc_cands > 0:
+            w_sum += float(acc["mean_metrics"][k]) * acc_cands
+            w_tot += acc_cands
+        if k in (nxt.get("mean_metrics") or {}) and nxt_cands > 0:
+            w_sum += float(nxt["mean_metrics"][k]) * nxt_cands
+            w_tot += nxt_cands
+        if w_tot > 0:
+            merged_metrics[k] = round(w_sum / w_tot, 5)
+
+    return {
+        "valid_items": valid_items,
+        "excluded_fault_tasks": list(acc["excluded_fault_tasks"])
+        + list(nxt["excluded_fault_tasks"]),
+        "straggler_excluded_tasks": list(acc["straggler_excluded_tasks"])
+        + list(nxt["straggler_excluded_tasks"]),
+        "task_summaries": list(acc["task_summaries"]) + list(nxt["task_summaries"]),
+        "all_rewards": all_rewards,
+        "all_passed": all_passed,
+        "mean_reward": round(sum(all_rewards) / max(len(all_rewards), 1), 5),
+        "pass_rate": round(sum(1 for p in all_passed if p) / max(len(all_passed), 1), 4),
+        "mean_metrics": merged_metrics,
+        "valid_ok_count": int(acc["valid_ok_count"]) + int(nxt["valid_ok_count"]),
+        "trunc_count": int(acc["trunc_count"]) + int(nxt["trunc_count"]),
+        "total_cands": acc_cands + nxt_cands,
+        "valid_groups": int(acc["valid_groups"]) + int(nxt["valid_groups"]),
+        "nonzero_var_groups": int(acc["nonzero_var_groups"]) + int(nxt["nonzero_var_groups"]),
+        "dropped_zero_var_groups": int(acc["dropped_zero_var_groups"])
+        + int(nxt["dropped_zero_var_groups"]),
+        "infra_excluded_count": int(acc.get("infra_excluded_count", 0))
+        + int(nxt.get("infra_excluded_count", 0)),
+        "z_pos": z_pos,
+        "z_neg": z_neg,
+        "global_active_tokens": global_active_tokens,
+        "consecutive_control_faults": int(nxt["consecutive_control_faults"]),
+    }
+
+
+def accumulate_cispo_resample_step(
+    initial_pack: dict[str, Any],
+    *,
+    loss_mode: str,
+    min_mixed_groups: int,
+    max_resample_rounds: int,
+    stop_requested: bool,
+    resample_once_fn: Callable[[int], dict[str, Any]],
+) -> tuple[dict[str, Any], int]:
+    """Accumulate valid CISPO groups across resample rounds until ``min_mixed_groups`` is met."""
+    scored_pack = initial_pack
+    resample_round = 0
+    while (
+        loss_mode == "cispo"
+        and int(scored_pack["nonzero_var_groups"]) < int(min_mixed_groups)
+        and resample_round < int(max_resample_rounds)
+        and not stop_requested
+    ):
+        resample_round += 1
+        res_scored = resample_once_fn(resample_round)
+        scored_pack = merge_scored_step_packs(scored_pack, res_scored)
+    return scored_pack, resample_round
 
 
 def _resolve_dynamic_segment_prompt(
@@ -6134,6 +6344,15 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
     max_segments = int(getattr(args, "max_segments", 1))
     async_prefetch = bool(getattr(args, "async_prefetch", False))
     max_resample_rounds = int(getattr(args, "max_resample_rounds", 0))
+    min_mixed_groups = int(getattr(args, "min_mixed_groups", 1))
+    penalize_truncated_failures = bool(getattr(args, "penalize_truncated_failures", False))
+    overlong_penalty_coef = float(getattr(args, "overlong_penalty_coef", 0.0))
+    overlong_buffer_tokens = int(getattr(args, "overlong_buffer_tokens", 0))
+    eff_max_response_tokens = (
+        min(int(args.max_length), compaction_window_tokens)
+        if max_segments > 1
+        else int(args.max_tokens)
+    )
     use_per_rollout_async = should_use_per_rollout_async(args)
 
     def _tokenize_tool_text(text: str) -> list[int]:
@@ -6360,18 +6579,16 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 enable_thinking=args.enable_thinking,
                 loss_mode=loss_mode,
                 straggler_cutoff=straggler_cutoff,
+                penalize_truncated_failures=penalize_truncated_failures,
+                overlong_penalty_coef=overlong_penalty_coef,
+                overlong_buffer_tokens=overlong_buffer_tokens,
+                max_response_tokens=eff_max_response_tokens,
             )
             consecutive_control_faults = scored_pack["consecutive_control_faults"]
 
-            # DAPO dynamic sampling resample rounds if all groups had std == 0.0
-            resample_round = 0
-            while (
-                loss_mode == "cispo"
-                and scored_pack["nonzero_var_groups"] == 0
-                and resample_round < max_resample_rounds
-                and not stop_requested
-            ):
-                resample_round += 1
+            # DAPO dynamic sampling: accumulate mixed-signal groups across resample rounds
+            def _resample_once(round_idx: int) -> dict[str, Any]:
+                nonlocal consecutive_control_faults, step_prompts, vllm_resp, rollout_pv, t_roll
                 res_rows = (
                     prefetcher.select_resample_rows()
                     if prefetcher is not None
@@ -6379,22 +6596,24 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                         curriculum_rows,
                         cursor_state=cursor_state,
                         batch_tasks=args.batch_tasks,
-                        seed=args.seed + resample_round * 10007,
+                        seed=args.seed + round_idx * 10007,
                     )
                 )
+                res_pv = int(cursor_state["policy_version"])
                 res_pack = _run_rollout_for_step(
                     global_step,
-                    int(cursor_state["policy_version"]),
+                    res_pv,
                     active_vllm_dir,
-                    f"policy-v{int(cursor_state['policy_version']):06d}",
+                    f"policy-v{res_pv:06d}",
                     res_rows,
                 )
+                t_roll += float(res_pack["vllm_resp"]["elapsed_seconds"])
                 res_scored = _collect_valid_step_items(
                     step_prompts=res_pack["step_prompts"],
                     vllm_tasks=res_pack["vllm_resp"]["tasks"],
                     reward_backend=reward_backend,
                     global_step=global_step,
-                    policy_version=int(cursor_state["policy_version"]),
+                    policy_version=res_pv,
                     advantage_norm=args.advantage_norm,
                     on_control_fault=args.on_control_fault,
                     max_consecutive_control_faults=args.max_consecutive_control_faults,
@@ -6404,14 +6623,26 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                     enable_thinking=args.enable_thinking,
                     loss_mode=loss_mode,
                     straggler_cutoff=straggler_cutoff,
+                    penalize_truncated_failures=penalize_truncated_failures,
+                    overlong_penalty_coef=overlong_penalty_coef,
+                    overlong_buffer_tokens=overlong_buffer_tokens,
+                    max_response_tokens=eff_max_response_tokens,
                 )
                 consecutive_control_faults = res_scored["consecutive_control_faults"]
                 if res_scored["nonzero_var_groups"] > 0:
-                    scored_pack = res_scored
                     step_prompts = res_pack["step_prompts"]
                     vllm_resp = res_pack["vllm_resp"]
-                    rollout_pv = int(cursor_state["policy_version"])
-                    break
+                    rollout_pv = res_pv
+                return res_scored
+
+            scored_pack, resample_rounds_used = accumulate_cispo_resample_step(
+                scored_pack,
+                loss_mode=loss_mode,
+                min_mixed_groups=min_mixed_groups,
+                max_resample_rounds=max_resample_rounds,
+                stop_requested=stop_requested,
+                resample_once_fn=_resample_once,
+            )
             t_score = time.perf_counter() - t_sc0
 
             # 3. Trainer HF BF16 backward + optimizer + scheduler step
@@ -6565,6 +6796,8 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 "z_pos": round(float(bwd_res.get("z_pos", 0.0)), 4),
                 "z_neg": round(float(bwd_res.get("z_neg", 0.0)), 4),
                 "excluded_faults": scored_pack["excluded_fault_tasks"],
+                "infra_excluded_count": int(scored_pack.get("infra_excluded_count", 0)),
+                "resample_rounds_used": resample_rounds_used,
                 "batch_denom": fixed_batch_denom,
                 "pg_loss": round(bwd_res["pg_loss"], 6),
                 "kl_ref_k3": round(bwd_res["kl_ref_k3"], 6),

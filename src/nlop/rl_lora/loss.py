@@ -161,12 +161,30 @@ def _validate_cispo_eps(eps_low: float, eps_high: float) -> tuple[float, float]:
 def apply_truncated_failure_masking(
     raw_rewards: Sequence[float],
     is_truncated: Sequence[bool],
+    *,
+    penalize_truncated_failures: bool = False,
+    overlong_penalty_coef: float = 0.0,
+    overlong_buffer_tokens: int = 0,
+    response_lengths: Sequence[int] | None = None,
+    max_response_tokens: int | None = None,
 ) -> tuple[list[float], list[float]]:
-    """Mask truncated failed rollouts (``mu_i = 0``) while keeping ``r_i = 0.0`` in group mean.
+    """Apply truncated-failure masking and optional DAPO soft overlong penalty.
 
-    If rollout ``i`` hit context/token truncation (``is_truncated[i]`` is truthy) AND
+    By default (``penalize_truncated_failures=False, overlong_penalty_coef=0.0``),
+    if rollout ``i`` hit context/token truncation (``is_truncated[i]`` is truthy) AND
     failed (``raw_rewards[i] <= 0.0``), sets ``r_i = 0.0`` and ``mu_i = 0.0``.
-    All other rollouts retain ``r_i = float(raw_rewards[i])`` and ``mu_i = 1.0``.
+
+    When ``penalize_truncated_failures=True``, truncated failed rollouts keep
+    ``mu_i = 1.0`` so negative gradients actively discourage overlong failures.
+
+    When ``overlong_penalty_coef > 0.0``:
+      - Truncated failures (``is_truncated[i]`` and ``raw_rewards[i] <= 0.0``)
+        receive shaped reward ``-overlong_penalty_coef``.
+      - Non-truncated rollouts (or ``raw_rewards[i] > 0.0``) exceeding
+        ``max_response_tokens - overlong_buffer_tokens`` (when ``response_lengths``,
+        ``max_response_tokens``, and ``overlong_buffer_tokens > 0`` are provided)
+        receive a smooth linear penalty
+        ``-overlong_penalty_coef * min(1.0, (len_i - (max_response_tokens - overlong_buffer_tokens)) / overlong_buffer_tokens)``.
     """
     if isinstance(raw_rewards, (str, bytes)) or isinstance(is_truncated, (str, bytes)):
         raise TypeError("raw_rewards and is_truncated must be sequences")
@@ -177,14 +195,58 @@ def apply_truncated_failure_masking(
     if any(not math.isfinite(r) for r in rewards_list):
         raise ValueError("raw_rewards must all be finite")
 
+    if isinstance(overlong_penalty_coef, bool):
+        raise ValueError("overlong_penalty_coef must be a finite float >= 0")
+    overlong_coef = float(overlong_penalty_coef)
+    if not math.isfinite(overlong_coef) or overlong_coef < 0.0:
+        raise ValueError(
+            f"overlong_penalty_coef must be finite and >= 0, got {overlong_penalty_coef!r}"
+        )
+    if isinstance(overlong_buffer_tokens, bool) or not isinstance(overlong_buffer_tokens, int):
+        raise ValueError("overlong_buffer_tokens must be a non-negative integer")
+    if overlong_buffer_tokens < 0:
+        raise ValueError(f"overlong_buffer_tokens must be >= 0, got {overlong_buffer_tokens!r}")
+    if max_response_tokens is not None:
+        if (
+            isinstance(max_response_tokens, bool)
+            or not isinstance(max_response_tokens, int)
+            or max_response_tokens < 1
+        ):
+            raise ValueError("max_response_tokens must be a positive integer when provided")
+
+    lengths_list: list[int] | None = None
+    if response_lengths is not None:
+        if isinstance(response_lengths, (str, bytes)):
+            raise TypeError("response_lengths must be a sequence")
+        lengths_list = []
+        for val in response_lengths:
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ValueError("response_lengths must contain non-negative integers")
+            lengths_list.append(int(val))
+        if len(lengths_list) != len(rewards_list):
+            raise ValueError("response_lengths must match raw_rewards length")
+
     masked_rewards: list[float] = []
     rollout_masks: list[float] = []
-    for r_val, trunc in zip(rewards_list, trunc_list, strict=True):
+    for idx, (r_val, trunc) in enumerate(zip(rewards_list, trunc_list, strict=True)):
         if trunc and r_val <= 0.0:
-            masked_rewards.append(0.0)
-            rollout_masks.append(0.0)
+            shaped_r = -overlong_coef if overlong_coef > 0.0 else 0.0
+            masked_rewards.append(shaped_r)
+            rollout_masks.append(1.0 if penalize_truncated_failures else 0.0)
         else:
-            masked_rewards.append(r_val)
+            shaped_r = r_val
+            if (
+                overlong_coef > 0.0
+                and overlong_buffer_tokens > 0
+                and lengths_list is not None
+                and max_response_tokens is not None
+            ):
+                buffer_start = max_response_tokens - overlong_buffer_tokens
+                len_i = lengths_list[idx]
+                if len_i > buffer_start:
+                    frac = min(1.0, float(len_i - buffer_start) / float(overlong_buffer_tokens))
+                    shaped_r = shaped_r - overlong_coef * frac
+            masked_rewards.append(shaped_r)
             rollout_masks.append(1.0)
     return masked_rewards, rollout_masks
 
@@ -197,16 +259,27 @@ def compute_dapo_group_advantages(
     skip_std_tol: float = 1e-12,
     std_floor: float = 0.01,
     adv_clip: float | None = 3.0,
+    penalize_truncated_failures: bool = False,
+    overlong_penalty_coef: float = 0.0,
+    overlong_buffer_tokens: int = 0,
+    response_lengths: Sequence[int] | None = None,
+    max_response_tokens: int | None = None,
 ) -> tuple[list[float], list[float], list[float], bool, float]:
-    """Compute DAPO masked group advantages with truncated-failure masking.
+    """Compute DAPO masked group advantages with truncated-failure & soft overlong shaping.
 
     Returns ``(advantages, rollout_masks, masked_rewards, has_signal, population_std)``.
-    Truncated failed rollouts have ``r_i = 0.0`` (participating in ``mean(r)`` and ``std(r)``)
-    and ``mu_i = 0.0``. Groups with ``std <= skip_std_tol`` return ``has_signal=False``.
     """
     if advantage_norm not in ("dr_grpo", "group_std"):
         raise ValueError(f"Unsupported advantage_norm: {advantage_norm!r}")
-    masked_rewards, rollout_masks = apply_truncated_failure_masking(raw_rewards, is_truncated)
+    masked_rewards, rollout_masks = apply_truncated_failure_masking(
+        raw_rewards,
+        is_truncated,
+        penalize_truncated_failures=penalize_truncated_failures,
+        overlong_penalty_coef=overlong_penalty_coef,
+        overlong_buffer_tokens=overlong_buffer_tokens,
+        response_lengths=response_lengths,
+        max_response_tokens=max_response_tokens,
+    )
     n = len(masked_rewards)
     if n < 2:
         raise ValueError("DAPO group advantages require at least two rewards")

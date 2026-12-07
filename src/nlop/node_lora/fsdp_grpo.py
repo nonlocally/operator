@@ -132,6 +132,7 @@ from nlop.rl_lora.vllm_train import (
     _invoke_tool_callback,
     _json_bytes,
     _resolve_dynamic_segment_prompt,
+    accumulate_cispo_resample_step,
     assert_safe_lora_hot_reload,
     commit_prefetch_cursor,
     completion_logprobs_fast,
@@ -270,6 +271,30 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--clip-eps-low", type=float, default=0.20)
     parser.add_argument("--clip-eps-high", type=float, default=0.30)
     parser.add_argument("--max-resample-rounds", type=int, default=0)
+    parser.add_argument(
+        "--min-mixed-groups",
+        type=int,
+        default=1,
+        help="Minimum mixed-signal (std > 0) groups to accumulate across resample rounds.",
+    )
+    parser.add_argument(
+        "--penalize-truncated-failures",
+        action="store_true",
+        default=False,
+        help="Keep rollout_mask=1.0 on truncated failed rollouts instead of masking them out.",
+    )
+    parser.add_argument(
+        "--overlong-penalty-coef",
+        type=float,
+        default=0.0,
+        help="DAPO soft overlong penalty coefficient applied to truncated/overlong rollouts.",
+    )
+    parser.add_argument(
+        "--overlong-buffer-tokens",
+        type=int,
+        default=0,
+        help="DAPO soft overlong buffer width in tokens before max response length.",
+    )
     parser.add_argument("--tis-cap", type=float, default=2.0)
     parser.add_argument("--max-grad-norm", type=float, default=1.0)
     parser.add_argument("--advantage-norm", choices=ADVANTAGE_NORM_MODES, default="dr_grpo")
@@ -453,6 +478,8 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ("compaction_window_tokens", 128, 262144),
         ("max_segments", 1, 32),
         ("max_resample_rounds", 0, 16),
+        ("min_mixed_groups", 1, 128),
+        ("overlong_buffer_tokens", 0, 262144),
         ("seed", 0, 2**63 - 1),
     ):
         val = getattr(args, name)
@@ -483,6 +510,7 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ("clip_epsilon", 0.0, 0.99, False),
         ("clip_eps_low", 0.0, 0.99, True),
         ("clip_eps_high", 0.0, 10.0, True),
+        ("overlong_penalty_coef", 0.0, 100.0, True),
         ("max_grad_norm", 0.0, 100.0, False),
         ("reward_timeout", 0.0, 7200.0, False),
         ("tool_timeout", 0.0, 3600.0, False),
@@ -885,6 +913,17 @@ def build_node_grpo_identity(
     max_resample_val = int(getattr(args, "max_resample_rounds", 0))
     if max_resample_val > 0:
         identity["max_resample_rounds"] = max_resample_val
+    min_mixed_val = int(getattr(args, "min_mixed_groups", 1))
+    if min_mixed_val != 1:
+        identity["min_mixed_groups"] = min_mixed_val
+    if bool(getattr(args, "penalize_truncated_failures", False)):
+        identity["penalize_truncated_failures"] = True
+    overlong_coef_val = float(getattr(args, "overlong_penalty_coef", 0.0))
+    if overlong_coef_val > 0.0:
+        identity["overlong_penalty_coef"] = overlong_coef_val
+    overlong_buf_val = int(getattr(args, "overlong_buffer_tokens", 0))
+    if overlong_buf_val > 0:
+        identity["overlong_buffer_tokens"] = overlong_buf_val
     return identity
 
 
@@ -2393,6 +2432,15 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
         compact_at_tokens = getattr(args, "compact_at_tokens", None)
         max_segments = int(getattr(args, "max_segments", 1))
         max_resample_rounds = int(getattr(args, "max_resample_rounds", 0))
+        min_mixed_groups = int(getattr(args, "min_mixed_groups", 1))
+        penalize_truncated_failures = bool(getattr(args, "penalize_truncated_failures", False))
+        overlong_penalty_coef = float(getattr(args, "overlong_penalty_coef", 0.0))
+        overlong_buffer_tokens = int(getattr(args, "overlong_buffer_tokens", 0))
+        eff_max_response_tokens = (
+            min(int(args.max_length), compaction_window_tokens)
+            if max_segments > 1
+            else int(args.max_tokens)
+        )
         is_multiturn = int(getattr(args, "max_turns", 1)) > 1 or max_segments > 1
         pinned_unload_adapters: set[str] = set()
 
@@ -2773,6 +2821,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             step_prompts_r0: list[dict[str, Any]] = []
             valid_items_r0: list[tuple[dict[str, Any], dict[str, Any], float]] = []
             nonzero_var_r0 = 0
+            resample_rounds_used = 0
             should_run_bwd_r0 = False
             rollout_pv_r0 = int(cursor_state["policy_version"])
             t_roll = 0.0
@@ -2849,17 +2898,16 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                         enable_thinking=args.enable_thinking,
                         loss_mode=loss_mode,
                         straggler_cutoff=straggler_cutoff,
+                        penalize_truncated_failures=penalize_truncated_failures,
+                        overlong_penalty_coef=overlong_penalty_coef,
+                        overlong_buffer_tokens=overlong_buffer_tokens,
+                        max_response_tokens=eff_max_response_tokens,
                     )
                     consecutive_control_faults = scored_pack["consecutive_control_faults"]
 
-                    resample_round = 0
-                    while (
-                        loss_mode == "cispo"
-                        and scored_pack["nonzero_var_groups"] == 0
-                        and resample_round < max_resample_rounds
-                        and not stop_requested
-                    ):
-                        resample_round += 1
+                    def _resample_once_r0(round_idx: int) -> dict[str, Any]:
+                        nonlocal consecutive_control_faults, step_prompts_r0, vllm_resp
+                        nonlocal rollout_pv_r0, t_roll
                         res_rows = (
                             prefetcher.select_resample_rows()
                             if prefetcher is not None
@@ -2867,22 +2915,24 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                                 curriculum_rows,
                                 cursor_state=cursor_state,
                                 batch_tasks=args.batch_tasks,
-                                seed=args.seed + resample_round * 10007,
+                                seed=args.seed + round_idx * 10007,
                             )
                         )
+                        res_pv = int(cursor_state["policy_version"])
                         res_pack = _run_rollout_for_step(
                             global_step,
-                            int(cursor_state["policy_version"]),
+                            res_pv,
                             active_vllm_dir,
                             active_adapter_name,
                             res_rows,
                         )
+                        t_roll += float(res_pack["vllm_resp"]["elapsed_seconds"])
                         res_scored = _collect_valid_step_items(
                             step_prompts=res_pack["step_prompts"],
                             vllm_tasks=res_pack["vllm_resp"]["tasks"],
                             reward_backend=reward_backend,
                             global_step=global_step,
-                            policy_version=int(cursor_state["policy_version"]),
+                            policy_version=res_pv,
                             advantage_norm=args.advantage_norm,
                             on_control_fault=args.on_control_fault,
                             max_consecutive_control_faults=args.max_consecutive_control_faults,
@@ -2892,14 +2942,26 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                             enable_thinking=args.enable_thinking,
                             loss_mode=loss_mode,
                             straggler_cutoff=straggler_cutoff,
+                            penalize_truncated_failures=penalize_truncated_failures,
+                            overlong_penalty_coef=overlong_penalty_coef,
+                            overlong_buffer_tokens=overlong_buffer_tokens,
+                            max_response_tokens=eff_max_response_tokens,
                         )
                         consecutive_control_faults = res_scored["consecutive_control_faults"]
                         if res_scored["nonzero_var_groups"] > 0:
-                            scored_pack = res_scored
                             step_prompts_r0 = res_pack["step_prompts"]
                             vllm_resp = res_pack["vllm_resp"]
-                            rollout_pv_r0 = int(cursor_state["policy_version"])
-                            break
+                            rollout_pv_r0 = res_pv
+                        return res_scored
+
+                    scored_pack, resample_rounds_used = accumulate_cispo_resample_step(
+                        scored_pack,
+                        loss_mode=loss_mode,
+                        min_mixed_groups=min_mixed_groups,
+                        max_resample_rounds=max_resample_rounds,
+                        stop_requested=stop_requested,
+                        resample_once_fn=_resample_once_r0,
+                    )
                     t_score = time.perf_counter() - t_sc0
 
                     valid_items_r0 = scored_pack["valid_items"]
@@ -3469,6 +3531,8 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                     "valid_groups": scored_pack["valid_groups"],
                     "nonzero_var_group_frac": round(scored_pack["nonzero_var_groups"] / val_g, 4),
                     "excluded_faults": scored_pack["excluded_fault_tasks"],
+                    "infra_excluded_count": int(scored_pack.get("infra_excluded_count", 0)),
+                    "resample_rounds_used": resample_rounds_used,
                     "batch_denom": fixed_batch_denom,
                     "world_size": world_size,
                     "pg_loss": round(float(sum_vec[0].item()), 6),
