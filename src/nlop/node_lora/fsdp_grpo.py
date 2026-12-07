@@ -944,6 +944,57 @@ def _render_node_grpo_prompt_and_flags(
     return hf_prompt, prefilled_open, prefilled_text
 
 
+def _normalize_qwen4_messages_for_hf(
+    messages: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Convert OpenAI ``image_url`` message parts into HF ``{"type": "image"}`` parts."""
+    normalized: list[dict[str, Any]] = []
+    for msg in messages:
+        msg_copy = dict(msg)
+        content = msg_copy.get("content")
+        if isinstance(content, list):
+            new_parts: list[Any] = []
+            for part in content:
+                if isinstance(part, Mapping) and part.get("type") == "image_url":
+                    new_parts.append({"type": "image"})
+                else:
+                    new_parts.append(part)
+            msg_copy["content"] = new_parts
+        normalized.append(msg_copy)
+    return normalized
+
+
+def _encode_qwen4_prompt_ids_for_check(
+    processor: Any,
+    messages: Sequence[Mapping[str, Any]],
+    image_paths: Sequence[str],
+    *,
+    reasoning_effort: str | float | int | None,
+    enable_thinking: bool | None,
+    tools: Sequence[Mapping[str, Any]] | None,
+) -> list[int]:
+    """Re-encode Qwen4 chat messages (and expand images) to match vLLM ``/v1/chat/completions``."""
+    hf_messages = _normalize_qwen4_messages_for_hf(messages)
+    unexpanded = encode_qwen4_chat_tokens(
+        processor,
+        hf_messages,
+        reasoning_effort=reasoning_effort,
+        enable_thinking=enable_thinking,
+        tools=tools,
+        add_generation_prompt=True,
+    )
+    if not image_paths:
+        return [int(t) for t in unexpanded]
+    from PIL import Image
+
+    pil_images: list[Any] = []
+    for img_p in image_paths:
+        with Image.open(Path(img_p)) as im:
+            pil_images.append(im.convert("RGB"))
+    batch = dict(processor(input_ids=[unexpanded], images=pil_images, return_tensors="pt"))
+    return [int(t) for t in batch["input_ids"][0].tolist()]
+
+
 def run_node_multiturn_rollout_step(
     *,
     vllm_client: Any,
@@ -1073,6 +1124,11 @@ def run_node_multiturn_rollout_step(
             f"Turn 0 task count mismatch: expected {len(step_prompts)}, got {len(v_tasks0)}"
         )
 
+    think_enabled = adapter.resolve_enable_thinking(
+        enable_thinking=enable_thinking,
+        reasoning_effort=reasoning_effort,
+    )
+
     trajs: list[list[dict[str, Any]]] = []
     for t_idx, (prompt_info, v_task) in enumerate(zip(step_prompts, v_tasks0, strict=True)):
         init_prompt_ids = v_task.get("prompt_token_ids") or prompt_info.get("prompt_ids")
@@ -1105,6 +1161,25 @@ def run_node_multiturn_rollout_step(
         else:
             user_content = str(prompt_info["prompt_text"])
         base_messages.append({"role": "user", "content": user_content})
+
+        hf_chat_aligned = False
+        if (
+            adapter.name == "qwen4_moe"
+            and processor is not None
+            and is_native_qwen4_processor(processor)
+        ):
+            try:
+                expected_init_ids = _encode_qwen4_prompt_ids_for_check(
+                    processor,
+                    base_messages,
+                    init_img_paths,
+                    reasoning_effort=reasoning_effort,
+                    enable_thinking=think_enabled,
+                    tools=prompt_info.get("tool_declarations"),
+                )
+                hf_chat_aligned = expected_init_ids == init_prompt_ids
+            except (TypeError, ValueError, OSError):
+                hf_chat_aligned = False
 
         task_trajs: list[dict[str, Any]] = []
         for c_idx, cand0 in enumerate(v_task["candidates"]):
@@ -1147,17 +1222,14 @@ def run_node_multiturn_rollout_step(
                         }
                     ],
                     "tool_calls_executed": 0,
+                    "hf_chat_aligned": hf_chat_aligned,
+                    "has_noncanonical_chat_history": False,
                     "stop_reason": None,
                     "active": True,
                     "next_max_tokens": max_tokens,
                 }
             )
         trajs.append(task_trajs)
-
-    think_enabled = adapter.resolve_enable_thinking(
-        enable_thinking=enable_thinking,
-        reasoning_effort=reasoning_effort,
-    )
 
     for turn in range(max_turns):
         continuations: list[dict[str, Any]] = []
@@ -1389,16 +1461,16 @@ def run_node_multiturn_rollout_step(
                     if parsed_prev.thinking_text:
                         asst_turn_msg["reasoning_content"] = parsed_prev.thinking_text
                     # Multimodal Qwen4 continuations go through `/v1/chat/completions`, which
-                    # re-renders `tool_calls` using special `<tool_call>` tokens (248058/248059)
-                    # and canonical JSON formatting (e.g. `0.80 -> 0.8`). Pre-verify exact token
-                    # equality with the native Qwen4 chat template so a rare non-canonical float
-                    # or boundary whitespace in one rollout cleanly ends only that trajectory
-                    # instead of failing strict prompt-token alignment for the whole batch.
-                    if (
-                        will_have_images
-                        and processor is not None
-                        and is_native_qwen4_processor(processor)
-                    ):
+                    # re-renders the ENTIRE `messages` history using special `<tool_call>` tokens
+                    # (248058/248059), canonical JSON formatting (e.g. `0.80 -> 0.8`), and canonical
+                    # BPE tokenization (e.g. `['np','oints']` vs sampled `['n','points']`).
+                    # (a) Check canonical assistant tokenization on EVERY Qwen4 turn (including
+                    #     text-only turns), recording `has_noncanonical_chat_history` so a text-only
+                    #     rollout can finish via `/v1/completions` if it never needs images, while
+                    #     retiring cleanly if it ever transitions to multimodal.
+                    # (b) Also verify cumulative `traj["messages"]` re-tokenization matches
+                    #     `cur_prompt_ids` before transitioning to `/v1/chat/completions`.
+                    if processor is not None and is_native_qwen4_processor(processor):
                         _probe_prefix = encode_qwen4_chat_tokens(
                             processor,
                             [{"role": "user", "content": ""}],
@@ -1422,10 +1494,49 @@ def run_node_multiturn_rollout_step(
                             ):
                                 _expected_asst_ids = _expected_asst_ids[:-1]
                             if [int(t) for t in last_toks] != _expected_asst_ids:
+                                if will_have_images:
+                                    traj["full_raw_chunks"].pop()
+                                    traj["active"] = False
+                                    traj["stop_reason"] = "multimodal_toolcall_noncanonical"
+                                    continue
+                                traj["has_noncanonical_chat_history"] = True
+                        if will_have_images:
+                            if traj.get("has_noncanonical_chat_history"):
                                 traj["full_raw_chunks"].pop()
                                 traj["active"] = False
                                 traj["stop_reason"] = "multimodal_toolcall_noncanonical"
                                 continue
+                            if traj.get("hf_chat_aligned"):
+                                candidate_messages = [
+                                    *traj["messages"],
+                                    asst_turn_msg,
+                                    *tool_turn_msgs,
+                                ]
+                                candidate_images = [*traj["image_paths"], *obs_strs]
+                                candidate_prompt_ids = (
+                                    list(traj["initial_prompt_ids"])
+                                    + list(traj["rollout_token_ids"])
+                                    + list(tool_token_ids)
+                                )
+                                try:
+                                    reencoded_prompt_ids = _encode_qwen4_prompt_ids_for_check(
+                                        processor,
+                                        candidate_messages,
+                                        candidate_images,
+                                        reasoning_effort=reasoning_effort,
+                                        enable_thinking=think_enabled,
+                                        tools=traj.get("tool_declarations"),
+                                    )
+                                except (TypeError, ValueError, OSError):
+                                    reencoded_prompt_ids = None
+                                if (
+                                    reencoded_prompt_ids is not None
+                                    and reencoded_prompt_ids != candidate_prompt_ids
+                                ):
+                                    traj["full_raw_chunks"].pop()
+                                    traj["active"] = False
+                                    traj["stop_reason"] = "multimodal_toolcall_noncanonical"
+                                    continue
                     if obs_strs:
                         traj["image_paths"].extend(obs_strs)
                         traj["tool_image_paths"].extend(obs_strs)

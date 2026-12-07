@@ -1577,6 +1577,450 @@ def test_node_fsdp_grpo_multiturn_visual_and_text_continuations_and_modality_wav
     assert waves[1][0]["assistant_mask"] == c_vis["assistant_mask"]
 
 
+def test_node_fsdp_grpo_step5_text_then_visual_noncanonical_bpe_retires_cleanly(tmp_path: Path):
+    """Reproduce live Step-5 crash: text-only turn emits ['n','points'] then later calls visual tool."""
+    pytest.importorskip("torch")
+
+    class _BpeQwen4Tokenizer(_FakeNativeQwen4Tokenizer):
+        # Canonical BPE merges "npoints" -> [501, 502] ('np', 'oints'),
+        # while sampled non-canonical split is [601, 602] ('n', 'points').
+        # Also simulate tool-boundary merge "42<|im_end|>" vs separate "42" + "<|im_end|>" if needed.
+        CANON_NPOINTS = (501, 502)
+        SAMPLED_NPOINTS = (601, 602)
+        TOOL_MERGE_INJECT = 701
+        SPECIAL = {**_FakeNativeQwen4Tokenizer.SPECIAL, "\n": 198}
+
+        def tokenize_segment(self, text: str, *, allow_special: bool = False) -> list[int]:
+            if not text:
+                return []
+            if not allow_special:
+                out: list[int] = []
+                i = 0
+                while i < len(text):
+                    if text.startswith("npoints", i):
+                        out.extend(self.CANON_NPOINTS)
+                        i += len("npoints")
+                    else:
+                        out.append(10 + ord(text[i]))
+                        i += 1
+                return out
+            out = []
+            idx = 0
+            while idx < len(text):
+                matched = None
+                for tok_str, tok_id in self.SPECIAL.items():
+                    if text.startswith(tok_str, idx):
+                        matched = (tok_str, tok_id)
+                        break
+                if matched is not None:
+                    out.append(matched[1])
+                    idx += len(matched[0])
+                elif text.startswith("npoints", idx):
+                    out.extend(self.CANON_NPOINTS)
+                    idx += len("npoints")
+                else:
+                    out.append(10 + ord(text[idx]))
+                    idx += 1
+            return out
+
+        def decode(self, token_ids: list[int], skip_special_tokens: bool = False) -> str:
+            inv_special = {v: k for k, v in self.SPECIAL.items()}
+            pieces: list[str] = []
+            i = 0
+            while i < len(token_ids):
+                tid = int(token_ids[i])
+                if tid == 501 and i + 1 < len(token_ids) and int(token_ids[i + 1]) == 502:
+                    pieces.append("npoints")
+                    i += 2
+                elif tid == 601 and i + 1 < len(token_ids) and int(token_ids[i + 1]) == 602:
+                    pieces.append("npoints")
+                    i += 2
+                elif tid == self.TOOL_MERGE_INJECT:
+                    pieces.append("merged_tool")
+                    i += 1
+                elif tid in inv_special:
+                    if not skip_special_tokens:
+                        pieces.append(inv_special[tid])
+                    i += 1
+                elif tid >= 10:
+                    pieces.append(chr(tid - 10))
+                    i += 1
+                else:
+                    i += 1
+            return "".join(pieces)
+
+        def encode(
+            self,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]] | None = None,
+            *,
+            add_generation_prompt: bool = False,
+            enable_thinking: bool | None = None,
+            reasoning_effort: str | None = None,
+            preserve_thinking: bool | None = True,
+        ) -> list[Any]:
+            eff = reasoning_effort or ("off" if enable_thinking is False else "low")
+            segs: list[Any] = [
+                SimpleNamespace(text="<|im_start|>system\n", allow_special=True, trainable=False),
+                SimpleNamespace(
+                    text=f"Reasoning effort is set to {eff}.", allow_special=False, trainable=False
+                ),
+                SimpleNamespace(text="<|im_end|>\n", allow_special=True, trainable=False),
+            ]
+            for msg in messages:
+                role = msg["role"]
+                segs.append(
+                    SimpleNamespace(
+                        text=f"<|im_start|>{role}\n", allow_special=True, trainable=False
+                    )
+                )
+                if role == "assistant":
+                    rc = msg.get("reasoning_content")
+                    if rc:
+                        segs.append(
+                            SimpleNamespace(text="<think>", allow_special=True, trainable=True)
+                        )
+                        segs.append(SimpleNamespace(text=str(rc), allow_special=False, trainable=True))
+                        segs.append(
+                            SimpleNamespace(text="</think>", allow_special=True, trainable=True)
+                        )
+                    if msg.get("content"):
+                        segs.append(
+                            SimpleNamespace(
+                                text=str(msg["content"]), allow_special=False, trainable=True
+                            )
+                        )
+                    for tc in msg.get("tool_calls") or []:
+                        fn = tc.get("function", {})
+                        name = str(fn.get("name", ""))
+                        segs.append(
+                            SimpleNamespace(
+                                text=f"<tool_call>\n<function={name}>\n</function>\n</tool_call>",
+                                allow_special=True,
+                                trainable=True,
+                            )
+                        )
+                    segs.append(
+                        SimpleNamespace(text="<|im_end|>\n", allow_special=True, trainable=True)
+                    )
+                elif role == "tool":
+                    content = msg.get("content", "")
+                    if isinstance(content, list):
+                        for part in content:
+                            if part.get("type") in ("image", "image_url"):
+                                segs.append(
+                                    SimpleNamespace(
+                                        text="<|vision_start|><|image_pad|><|vision_end|>",
+                                        allow_special=True,
+                                        trainable=False,
+                                    )
+                                )
+                            elif part.get("type") == "text":
+                                segs.append(
+                                    SimpleNamespace(
+                                        text=str(part.get("text", "")),
+                                        allow_special=False,
+                                        trainable=False,
+                                    )
+                                )
+                    else:
+                        segs.append(
+                            SimpleNamespace(text=str(content), allow_special=False, trainable=False)
+                        )
+                    segs.append(
+                        SimpleNamespace(text="\n<|im_end|>\n", allow_special=True, trainable=False)
+                    )
+                else:
+                    content = msg.get("content", "")
+                    segs.append(
+                        SimpleNamespace(text=str(content), allow_special=False, trainable=False)
+                    )
+                    segs.append(
+                        SimpleNamespace(text="<|im_end|>\n", allow_special=True, trainable=False)
+                    )
+            if add_generation_prompt:
+                segs.append(
+                    SimpleNamespace(
+                        text="<|im_start|>assistant\n<think>", allow_special=True, trainable=False
+                    )
+                )
+            return segs
+
+    class _BpeQwen4Processor(_FakeNativeQwen4Processor):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tokenizer = _BpeQwen4Tokenizer()
+
+    proc = _BpeQwen4Processor()
+    tool_png_b64 = base64.b64encode(_make_tiny_png_bytes(rgb=(15, 25, 35))).decode("ascii")
+    requests_seen: list[tuple[str, dict[str, Any]]] = []
+
+    def _encode_asst_turn(
+        *,
+        thinking: str,
+        tool_name: str | None,
+        final_text: str = "",
+        noncanonical_npoints: bool = False,
+    ) -> tuple[str, list[int]]:
+        tok = proc.tokenizer
+        text_body = f"{thinking}</think>{final_text}"
+        if tool_name is not None:
+            text_body += f"<tool_call>\n<function={tool_name}>\n</function>\n</tool_call>"
+        text_body += "<|im_end|>"
+        ids = tok.tokenize_segment(text_body, allow_special=True)
+        if noncanonical_npoints:
+            # Replace canonical [501, 502] with non-canonical [601, 602] (same decoded text!)
+            replaced: list[int] = []
+            i = 0
+            while i < len(ids):
+                if i + 1 < len(ids) and ids[i] == 501 and ids[i + 1] == 502:
+                    replaced.extend([601, 602])
+                    i += 2
+                else:
+                    replaced.append(ids[i])
+                    i += 1
+            ids = replaced
+        return text_body, ids
+
+    init_prompt_ids_by_task: dict[str, list[int]] = {}
+    step_prompts: list[dict[str, Any]] = []
+    for tid, ptxt in (
+        ("t_noncanon_vis", "Task 0 check then render"),
+        ("t_canon_vis", "Task 1 canonical check then render"),
+        ("t_noncanon_text", "Task 2 noncanon text only"),
+        ("t_cum_mismatch_vis", "Task 3 cumulative tool mismatch then render"),
+    ):
+        p_ids = encode_qwen4_chat_tokens(
+            proc,
+            [{"role": "user", "content": ptxt}],
+            reasoning_effort="low",
+            enable_thinking=True,
+            add_generation_prompt=True,
+        )
+        init_prompt_ids_by_task[tid] = p_ids
+        step_prompts.append(
+            {
+                "id": tid,
+                "prompt_text": ptxt,
+                "prompt_ids": p_ids,
+                "prefilled_open": True,
+            }
+        )
+
+    def _mock_transport(
+        method: str, url: str, _headers: dict[str, str], body: bytes | None, _timeout: float
+    ) -> tuple[int, bytes]:
+        payload = json.loads(body.decode("utf-8")) if body else {}
+        requests_seen.append((url, payload))
+        if url.endswith("/v1/chat/completions"):
+            msgs = payload["messages"]
+            if len(msgs) == 1:
+                txt = msgs[0]["content"][0]["text"]
+                if "Task 0" in txt:
+                    tid = "t_noncanon_vis"
+                    raw, toks = _encode_asst_turn(
+                        thinking="use npoints", tool_name="check_circuit", noncanonical_npoints=True
+                    )
+                elif "Task 1" in txt:
+                    tid = "t_canon_vis"
+                    raw, toks = _encode_asst_turn(
+                        thinking="use npoints", tool_name="check_circuit", noncanonical_npoints=False
+                    )
+                elif "Task 2" in txt:
+                    tid = "t_noncanon_text"
+                    raw, toks = _encode_asst_turn(
+                        thinking="use npoints", tool_name="check_circuit", noncanonical_npoints=True
+                    )
+                else:
+                    tid = "t_cum_mismatch_vis"
+                    raw, toks = _encode_asst_turn(
+                        thinking="clean turn", tool_name="check_circuit", noncanonical_npoints=False
+                    )
+                p_ids = init_prompt_ids_by_task[tid]
+                routed_b64 = base64.b64encode(
+                    encode_npy_bytes_u8([[[0, 1]] for _ in range(len(p_ids) + len(toks) - 1)])
+                ).decode("ascii")
+                return 200, json.dumps(
+                    {
+                        "prompt_token_ids": p_ids,
+                        "choices": [
+                            {
+                                "message": {"content": raw},
+                                "finish_reason": "stop",
+                                "token_ids": toks,
+                                "logprobs": {"content": [{"logprob": -0.1} for _ in toks]},
+                                "routed_experts": routed_b64,
+                            }
+                        ],
+                    }
+                ).encode("utf-8")
+
+            # Turn 2 multimodal /v1/chat/completions (ONLY t_canon_vis should ever arrive here!)
+            # Re-encode messages canonically just like real vLLM does!
+            # Any non-canonical prior turn would mismatch expected_prompt_token_ids and crash!
+            assert not any("Task 0" in str(m) or "Task 3" in str(m) for m in msgs), (
+                f"Non-canonical trajectory leaked into /v1/chat/completions: {msgs}"
+            )
+            fake_img = tmp_path / "srv_img.png"
+            fake_img.write_bytes(_make_tiny_png_bytes())
+            n_imgs = sum(
+                1
+                for m in msgs
+                if isinstance(m.get("content"), list)
+                for p in m["content"]
+                if p.get("type") == "image_url"
+            )
+            reencoded_ids = fsdp_grpo._encode_qwen4_prompt_ids_for_check(
+                proc,
+                msgs,
+                [str(fake_img)] * n_imgs,
+                reasoning_effort="low",
+                enable_thinking=True,
+                tools=None,
+            )
+            raw2, toks2 = _encode_asst_turn(
+                thinking="inspected render", tool_name=None, final_text="FINAL_CODE"
+            )
+            routed_b64 = base64.b64encode(
+                encode_npy_bytes_u8(
+                    [[[2, 3]] for _ in range(len(reencoded_ids) + len(toks2) - 1)]
+                )
+            ).decode("ascii")
+            return 200, json.dumps(
+                {
+                    "prompt_token_ids": reencoded_ids,
+                    "choices": [
+                        {
+                            "message": {"content": raw2},
+                            "finish_reason": "stop",
+                            "token_ids": toks2,
+                            "logprobs": {"content": [{"logprob": -0.1} for _ in toks2]},
+                            "routed_experts": routed_b64,
+                        }
+                    ],
+                }
+            ).encode("utf-8")
+
+        # /v1/completions (Turn 1 text-only continuations)
+        p_ids = [int(t) for t in payload["prompt"]]
+        decoded_prompt = proc.tokenizer.decode(p_ids)
+        if "Task 2" in decoded_prompt:
+            raw1, toks1 = _encode_asst_turn(
+                thinking="text done", tool_name=None, final_text="TEXT_ONLY_ANSWER"
+            )
+        else:
+            # Task 0, Task 1, Task 3 all call render_layout on Turn 1!
+            raw1, toks1 = _encode_asst_turn(
+                thinking="now render layout", tool_name="render_layout", noncanonical_npoints=False
+            )
+        routed_b64 = base64.b64encode(
+            encode_npy_bytes_u8([[[1, 2]] for _ in range(len(p_ids) + len(toks1) - 1)])
+        ).decode("ascii")
+        return 200, json.dumps(
+            {
+                "prompt_token_ids": p_ids,
+                "choices": [
+                    {
+                        "text": raw1,
+                        "finish_reason": "stop",
+                        "token_ids": toks1,
+                        "logprobs": {"token_logprobs": [-0.1 for _ in toks1]},
+                        "routed_experts": routed_b64,
+                    }
+                ],
+            }
+        ).encode("utf-8")
+
+    layout = MoERoutingLayout(
+        num_hidden_layers=1, num_passes=1, num_experts=16, num_experts_per_tok=2
+    )
+    client = VLLMRustClient(
+        VLLMRustClientConfig(
+            base_url="http://127.0.0.1:8000",
+            base_model="qwen4-moe",
+            model_family="qwen4_moe",
+            layout=layout,
+        ),
+        transport=_mock_transport,
+    )
+
+    def _tool_exec(tool_name: str, args: dict[str, Any], task_id: str, turn: int) -> dict[str, Any]:
+        if tool_name == "render_layout":
+            return {
+                "ok": True,
+                "output": "Layout rendered.",
+                "done": False,
+                "feedback_image": f"data:image/png;base64,{tool_png_b64}",
+            }
+        if task_id == "t_cum_mismatch_vis":
+            # Force a tool-turn token/message divergence caught by cumulative check (b).
+            return {"ok": True, "output": "merged_tool", "done": False}
+        return {"ok": True, "output": "DRC OK", "done": False}
+
+    def _tokenize_with_boundary_quirk(text: str) -> list[int]:
+        ids = proc.tokenizer.tokenize_segment(text, allow_special=True)
+        # Simulate a non-canonical tool output tokenization on Task 3's tool output
+        marker = proc.tokenizer.tokenize_segment("merged_tool", allow_special=False)
+        for idx in range(len(ids) - len(marker) + 1):
+            if ids[idx : idx + len(marker)] == marker:
+                return [*ids[:idx], _BpeQwen4Tokenizer.TOOL_MERGE_INJECT, *ids[idx + len(marker) :]]
+        return ids
+
+    resp = fsdp_grpo.run_node_multiturn_rollout_step(
+        vllm_client=client,
+        tool_executor=_tool_exec,
+        tokenize_fn=_tokenize_with_boundary_quirk,
+        step_prompts=step_prompts,
+        adapter_name="policy-v000000",
+        group_size=1,
+        policy_version=0,
+        global_step=5,
+        max_tokens=128,
+        max_length=4096,
+        temperature=1.0,
+        top_p=1.0,
+        top_k=-1,
+        reasoning_effort="low",
+        stop_token_ids=QWEN4_STOP_TOKEN_IDS,
+        return_routed_experts=True,
+        step_ipc_dir=tmp_path / "step5_ipc",
+        max_concurrency=1,
+        seed=42,
+        max_turns=4,
+        family=QWEN4_MOE_ADAPTER,
+        processor=proc,
+    )
+
+    c_noncanon_vis = resp["tasks"][0]["candidates"][0]
+    c_canon_vis = resp["tasks"][1]["candidates"][0]
+    c_noncanon_text = resp["tasks"][2]["candidates"][0]
+    c_cum_mismatch = resp["tasks"][3]["candidates"][0]
+
+    # Task 0 (Turn 0 ['n','points'] -> Turn 1 visual) retired cleanly before /v1/chat/completions
+    assert c_noncanon_vis["stop_reason"] == "multimodal_toolcall_noncanonical"
+    assert c_noncanon_vis["tool_image_paths"] == []
+    assert len(c_noncanon_vis["token_ids"]) == len(c_noncanon_vis["assistant_mask"])
+    assert len(c_noncanon_vis["token_ids"]) == len(c_noncanon_vis["old_logprobs"])
+
+    # Task 3 (tool-turn cumulative mismatch -> Turn 1 visual) caught by check (b) and retired cleanly
+    assert c_cum_mismatch["stop_reason"] == "multimodal_toolcall_noncanonical"
+    assert c_cum_mismatch["tool_image_paths"] == []
+    assert len(c_cum_mismatch["token_ids"]) == len(c_cum_mismatch["assistant_mask"])
+    assert len(c_cum_mismatch["token_ids"]) == len(c_cum_mismatch["old_logprobs"])
+
+    # Task 1 (canonical Turn 0 -> Turn 1 visual -> Turn 2 answer) completed cleanly!
+    assert c_canon_vis["stop_reason"] == "final_answer"
+    assert c_canon_vis["num_turns"] == 3
+    assert len(c_canon_vis["tool_image_paths"]) == 1
+    assert "FINAL_CODE" in c_canon_vis["final_text"]
+
+    # Task 2 (Turn 0 ['n','points'], stays text-only) completed cleanly via /v1/completions!
+    assert c_noncanon_text["stop_reason"] == "final_answer"
+    assert c_noncanon_text["num_turns"] == 2
+    assert c_noncanon_text["tool_image_paths"] == []
+    assert "TEXT_ONLY_ANSWER" in c_noncanon_text["final_text"]
+
+
 def test_multi_image_load_rows_and_collate_vlm_microbatch_gt1(tmp_path: Path):
     torch = pytest.importorskip("torch")
 
