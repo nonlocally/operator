@@ -1753,6 +1753,17 @@ def _call_post_cast_meta_patch(
     return fn(base, config)
 
 
+def _move_module_buffers_to_device(root_mod: Any, target_device: Any) -> int:
+    """Move all non-None module buffers to ``target_device`` without touching FSDP parameters."""
+    moved = 0
+    for mod in root_mod.modules():
+        for b_name, buf in list(mod._buffers.items()):
+            if buf is not None and buf.device != target_device:
+                mod._buffers[b_name] = buf.to(device=target_device)
+                moved += 1
+    return moved
+
+
 def build_fsdp2_lora_model(
     model_path: str | Path,
     *,
@@ -2002,8 +2013,13 @@ def build_fsdp2_lora_model(
         fully_shard(block, **shard_kwargs)
     fully_shard(model, **shard_kwargs)
 
-    # Materialize sharded local tensors on GPU, re-attach CPU-offloaded PLE tables, stream weights.
-    model.to_empty(device=device)
+    # Materialize sharded local tensors on CPU when cpu_offload=True (FSDP2 CPUOffloadPolicy
+    # requires all FSDP parameters on CPU before lazy_init), keeping compute buffers on device.
+    target_compute_device = torch.device(device)
+    param_device = torch.device("cpu") if cpu_offload else device
+    model.to_empty(device=param_device)
+    if cpu_offload and target_compute_device.type != "cpu":
+        _move_module_buffers_to_device(model, target_compute_device)
     ple_offload_stats: dict[str, Any] = {
         "ple_cpu_offload": False,
         "ple_offloaded_modules": [],
@@ -2016,6 +2032,8 @@ def build_fsdp2_lora_model(
     load_stats = spec.load_weights_into_fsdp2(
         model, model_path, device=device, config=config, rank=rank
     )
+    if cpu_offload and target_compute_device.type != "cpu":
+        _move_module_buffers_to_device(model, target_compute_device)
     if ple_offload_stats["ple_cpu_offload"]:
         load_stats = {**load_stats, **ple_offload_stats}
     if not full_ft:

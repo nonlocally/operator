@@ -1643,3 +1643,154 @@ def test_activation_offload_wraps_only_forward_not_backward(
     assert events == ["forward", "backward"]
     assert metrics_off["activation_offload"] is False
     assert metrics_off["fsdp_cpu_offload"] is False
+
+
+def test_fsdp_cpu_offload_materializes_params_on_cpu_and_buffers_on_compute_device(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression test for SG3-v3 startup crash: cpu_offload=True must materialize FSDP2
+    parameters (including root-wrapped visual.patch_embed) via to_empty(device='cpu'),
+    keep buffers on the compute device, and pass FSDP2 _validate_cpu_offload_params.
+    """
+    torch = pytest.importorskip("torch")
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from transformers import AutoModelForImageTextToText
+    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config
+
+    vlm_dir = tmp_path / "tiny_qwen35_vlm"
+    vlm_dir.mkdir()
+    vlm_cfg = Qwen3_5Config(
+        text_config={
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 8,
+            "linear_conv_kernel_dim": 2,
+            "linear_key_head_dim": 8,
+            "linear_value_head_dim": 8,
+            "linear_num_key_heads": 1,
+            "linear_num_value_heads": 2,
+            "vocab_size": 64,
+            "tie_word_embeddings": True,
+        },
+        vision_config={
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "depth": 1,
+            "num_heads": 2,
+            "patch_size": 2,
+            "in_channels": 3,
+            "out_hidden_size": 16,
+            "spatial_merge_size": 1,
+        },
+        tie_word_embeddings=True,
+    )
+    vlm_cfg.save_pretrained(vlm_dir)
+    with torch.device("cpu"):
+        init_vlm = AutoModelForImageTextToText.from_config(vlm_cfg, attn_implementation="sdpa")
+    _make_safetensors_file(
+        vlm_dir / "model.safetensors",
+        {
+            k: v.detach().to(torch.bfloat16).contiguous()
+            for k, v in init_vlm.state_dict().items()
+            if k != "lm_head.weight"
+        },
+    )
+
+    if dist.is_initialized():
+        dist.destroy_process_group()
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(_free_port())
+    dist.init_process_group("gloo", rank=0, world_size=1)
+    try:
+        mesh = init_device_mesh("cpu", (1,))
+
+        # 1. Verify simulated CUDA compute device: to_empty gets CPU, buffers target CUDA
+        to_empty_devices: list[torch.device] = []
+        buffer_target_devices: list[torch.device] = []
+        loader_target_devices: list[torch.device] = []
+
+        orig_to_empty = torch.nn.Module.to_empty
+
+        def _spy_to_empty(self_mod: Any, *, device: Any, recurse: bool = True) -> Any:
+            to_empty_devices.append(torch.device(device))
+            return orig_to_empty(self_mod, device=device, recurse=recurse)
+
+        def _spy_move_buffers(root_mod: Any, target_dev: Any) -> int:
+            buffer_target_devices.append(torch.device(target_dev))
+            # Keep buffers on CPU in this CUDA-less macOS test while recording exact target_dev
+            return sum(1 for _ in root_mod.buffers())
+
+        def _spy_load_weights(
+            model: Any, ckpt_dir: Any, *, device: Any, config: Any = None, rank: int = 0
+        ) -> dict[str, Any]:
+            loader_target_devices.append(torch.device(device))
+            return {"tensors_loaded": 0}
+
+        import dataclasses
+
+        spec = fsdp_loader.get_node_loader_spec("qwen3_5")
+        spy_spec = dataclasses.replace(spec, load_weights_into_fsdp2=_spy_load_weights)
+        monkeypatch.setattr(torch.nn.Module, "to_empty", _spy_to_empty)
+        monkeypatch.setattr(fsdp_loader, "_move_module_buffers_to_device", _spy_move_buffers)
+        monkeypatch.setattr(fsdp_loader, "get_node_loader_spec", lambda _fam: spy_spec)
+
+        fake_cuda = torch.device("cuda", 0)
+        built_sim = fsdp_loader.build_fsdp2_lora_model(
+            vlm_dir,
+            mesh=mesh,
+            device=fake_cuda,
+            gradient_checkpointing=True,
+            model_family="qwen3_5",
+            rank=0,
+            full_ft=True,
+            cpu_offload=True,
+        )
+        assert built_sim["cpu_offload"] is True
+        assert to_empty_devices == [torch.device("cpu")]
+        assert buffer_target_devices == [fake_cuda, fake_cuda]
+        assert loader_target_devices == [fake_cuda]
+        # Every parameter including root-wrapped visual.patch_embed.proj.weight is on CPU
+        for pname, p in built_sim["model"].named_parameters():
+            assert p.device.type == "cpu", f"{pname} unexpectedly on {p.device}"
+
+        # Restore original hooks for real end-to-end VLM FSDP2 Gloo run
+        monkeypatch.undo()
+
+        # 2. Real end-to-end VLM build + forward (triggers FSDP2 _validate_cpu_offload_params)
+        #    + activation_offload forward-only wrapping + backward + _clip_grad_norm + AdamW
+        built_real = fsdp_loader.build_fsdp2_lora_model(
+            vlm_dir,
+            mesh=mesh,
+            device=torch.device("cpu"),
+            gradient_checkpointing=True,
+            model_family="qwen3_5",
+            rank=0,
+            full_ft=True,
+            cpu_offload=True,
+        )
+        vlm = built_real["model"]
+        assert all(p.device.type == "cpu" for p in vlm.parameters())
+        assert any(getattr(b, "device", None) == torch.device("cpu") for b in vlm.buffers())
+
+        opt = torch.optim.AdamW(built_real["trainable"].values(), lr=1e-3, weight_decay=0.0)
+        inp = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+        with torch.autograd.graph.save_on_cpu(pin_memory=True):
+            out = vlm(input_ids=inp, use_cache=False)
+            loss = out.logits.float().square().mean()
+        loss.backward()
+        gnorm = fsdp_sft._clip_grad_norm(
+            list(built_real["trainable"].values()),
+            1.0,
+            cpu_offload=True,
+            device=torch.device("cpu"),
+        )
+        assert gnorm > 0.0
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
