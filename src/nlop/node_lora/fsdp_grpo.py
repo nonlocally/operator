@@ -142,6 +142,7 @@ from nlop.rl_lora.vllm_train import (
     merge_multiturn_routed_experts,
     normalize_vllm_urls,
     prune_staging_adapters,
+    resolve_eff_max_response_tokens,
     resolve_step_ipc_dir,
     resolve_token_norm,
     run_async_per_rollout_step,
@@ -2469,11 +2470,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
         penalize_truncated_failures = bool(getattr(args, "penalize_truncated_failures", False))
         overlong_penalty_coef = float(getattr(args, "overlong_penalty_coef", 0.0))
         overlong_buffer_tokens = int(getattr(args, "overlong_buffer_tokens", 0))
-        eff_max_response_tokens = (
-            min(int(args.max_length), compaction_window_tokens)
-            if max_segments > 1
-            else int(args.max_tokens)
-        )
+        eff_max_response_tokens = resolve_eff_max_response_tokens(args)
         is_multiturn = int(getattr(args, "max_turns", 1)) > 1 or max_segments > 1
         pinned_unload_adapters: set[str] = set()
 
@@ -2878,13 +2875,6 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                         vllm_resp = pack_out["vllm_resp"]
                         step_ipc_dir = pack_out["step_ipc_dir"]
                         last_loaded_vllm_dir = ready["vllm_dir"]
-                        if global_step < target_end_step and not stop_requested:
-                            prefetcher.enqueue(
-                                global_step=global_step + 1,
-                                policy_version=int(cursor_state["policy_version"]),
-                                vllm_dir=active_vllm_dir,
-                                adapter_name=active_adapter_name,
-                            )
                     else:
                         step_rows = select_step_rows(
                             curriculum_rows,
@@ -3002,6 +2992,17 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                         resample_once_fn=_resample_once_r0,
                     )
                     t_score = time.perf_counter() - t_sc0
+
+                    if prefetcher is not None:
+                        if resample_rounds_used > 0:
+                            commit_prefetch_cursor(cursor_state, prefetcher.shadow_cursor)
+                        if global_step < target_end_step and not stop_requested:
+                            prefetcher.enqueue(
+                                global_step=global_step + 1,
+                                policy_version=int(cursor_state["policy_version"]),
+                                vllm_dir=active_vllm_dir,
+                                adapter_name=active_adapter_name,
+                            )
 
                     valid_items_r0 = scored_pack["valid_items"]
                     nonzero_var_r0 = int(scored_pack["nonzero_var_groups"])

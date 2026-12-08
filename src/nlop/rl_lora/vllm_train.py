@@ -3897,6 +3897,7 @@ def run_async_per_rollout_step(
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
     futures_map: dict[tuple[int, int], concurrent.futures.Future[dict[str, Any]]] = {}
     straggler_cutoff_triggered = False
+    t_pool_start = time.perf_counter()
     try:
         for t_idx in range(n_tasks):
             for c_idx in range(group_size):
@@ -3944,6 +3945,7 @@ def run_async_per_rollout_step(
         pool.shutdown(
             wait=not straggler_cutoff_triggered, cancel_futures=straggler_cutoff_triggered
         )
+    pool_wall_elapsed = max(0.0, time.perf_counter() - t_pool_start)
 
     # Check completed futures for exceptions before assembling results
     straggler_cancelled_count = 0
@@ -3958,7 +3960,6 @@ def run_async_per_rollout_step(
             straggler_cancelled_count += 1
 
     final_tasks: list[dict[str, Any]] = []
-    max_elapsed = 0.0
     total_out_tokens = 0
     adapter_name_out: str | None = None
     for t_idx, prompt_info in enumerate(step_prompts):
@@ -3996,7 +3997,6 @@ def run_async_per_rollout_step(
             else:
                 if not task_pids and rec.get("prompt_token_ids"):
                     task_pids = list(rec["prompt_token_ids"])
-                max_elapsed = max(max_elapsed, float(rec.get("elapsed_seconds", 0.0)))
                 total_out_tokens += int(rec.get("output_tokens", 0))
                 if rec.get("adapter_name") is not None:
                     adapter_name_out = str(rec["adapter_name"])
@@ -4017,10 +4017,10 @@ def run_async_per_rollout_step(
         "policy_version": int(policy_version),
         "rollout_policy_version": int(policy_version),
         "adapter_name": adapter_name_out or f"policy-v{int(policy_version):06d}",
-        "elapsed_seconds": round(max_elapsed, 3),
+        "elapsed_seconds": round(pool_wall_elapsed, 3),
         "total_output_tokens": total_out_tokens,
         "total_completion_tokens": total_out_tokens,
-        "throughput_tok_per_s": round(total_out_tokens / max(max_elapsed, 1e-6), 1),
+        "throughput_tok_per_s": round(total_out_tokens / max(pool_wall_elapsed, 1e-6), 1),
         "straggler_cutoff_triggered": straggler_cutoff_triggered,
         "straggler_cancelled_count": straggler_cancelled_count,
         "completed_groups": len(completed_groups_set),
@@ -5193,9 +5193,14 @@ def _collect_valid_step_items(
                 overlong_buffer_tokens=overlong_buffer_tokens,
                 response_lengths=response_lengths,
                 max_response_tokens=max_response_tokens,
+                passed_flags=passed_flags,
             )
+            has_pass_variance = 0 < sum(1 for p in passed_flags if p) < len(passed_flags)
+            has_signal = bool(has_signal and has_pass_variance)
         else:
             advs, has_signal, r_std = compute_group_advantages(rewards, mode=advantage_norm)
+            has_pass_variance = 0 < sum(1 for p in passed_flags if p) < len(passed_flags)
+            has_signal = bool(has_signal and has_pass_variance)
             rollout_masks = [1.0] * len(advs)
             eff_rewards = rewards
 
@@ -5411,6 +5416,23 @@ def resolve_step_ipc_dir(
         raise ValueError(f"round_idx must be >= 0, got {round_idx}")
     step_root = Path(ipc_dir) / f"step_{int(step_num):06d}"
     return step_root, step_root / f"round_{int(round_idx):02d}"
+
+
+def resolve_eff_max_response_tokens(args: argparse.Namespace) -> int:
+    """Resolve effective response length cap for soft overlong penalty shaping.
+
+    Uses ``min(max_length, compaction_window_tokens)`` when ``max_segments > 1``,
+    full trajectory budget ``max_length`` whenever ``max_turns > 1`` (not per-turn
+    ``max_tokens``), and ``max_tokens`` only for single-turn rollouts.
+    """
+    compaction_window_tokens = int(getattr(args, "compaction_window_tokens", 32768))
+    max_segments = int(getattr(args, "max_segments", 1))
+    max_turns = int(getattr(args, "max_turns", 1))
+    if max_segments > 1:
+        return min(int(args.max_length), compaction_window_tokens)
+    if max_turns > 1:
+        return int(args.max_length)
+    return int(args.max_tokens)
 
 
 def _resolve_dynamic_segment_prompt(
@@ -6418,11 +6440,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
     penalize_truncated_failures = bool(getattr(args, "penalize_truncated_failures", False))
     overlong_penalty_coef = float(getattr(args, "overlong_penalty_coef", 0.0))
     overlong_buffer_tokens = int(getattr(args, "overlong_buffer_tokens", 0))
-    eff_max_response_tokens = (
-        min(int(args.max_length), compaction_window_tokens)
-        if max_segments > 1
-        else int(args.max_tokens)
-    )
+    eff_max_response_tokens = resolve_eff_max_response_tokens(args)
     use_per_rollout_async = should_use_per_rollout_async(args)
 
     def _tokenize_tool_text(text: str) -> list[int]:
@@ -6600,14 +6618,6 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 vllm_resp = pack_out["vllm_resp"]
                 step_ipc_dir = pack_out["step_ipc_dir"]
                 last_loaded_vllm_dir = ready["vllm_dir"]
-
-                if global_step < target_end_step and not stop_requested:
-                    prefetcher.enqueue(
-                        global_step=global_step + 1,
-                        policy_version=int(cursor_state["policy_version"]),
-                        vllm_dir=active_vllm_dir,
-                        adapter_name=f"policy-v{int(cursor_state['policy_version']):06d}",
-                    )
             else:
                 step_rows = select_step_rows(
                     curriculum_rows,
@@ -6723,6 +6733,17 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 resample_once_fn=_resample_once,
             )
             t_score = time.perf_counter() - t_sc0
+
+            if prefetcher is not None:
+                if resample_rounds_used > 0:
+                    commit_prefetch_cursor(cursor_state, prefetcher.shadow_cursor)
+                if global_step < target_end_step and not stop_requested:
+                    prefetcher.enqueue(
+                        global_step=global_step + 1,
+                        policy_version=int(cursor_state["policy_version"]),
+                        vllm_dir=active_vllm_dir,
+                        adapter_name=f"policy-v{int(cursor_state['policy_version']):06d}",
+                    )
 
             # 3. Trainer HF BF16 backward + optimizer + scheduler step
             cur_lr = float(optimizer.param_groups[0]["lr"])

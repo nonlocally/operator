@@ -264,8 +264,13 @@ def compute_dapo_group_advantages(
     overlong_buffer_tokens: int = 0,
     response_lengths: Sequence[int] | None = None,
     max_response_tokens: int | None = None,
+    passed_flags: Sequence[bool] | None = None,
 ) -> tuple[list[float], list[float], list[float], bool, float]:
     """Compute DAPO masked group advantages with truncated-failure & soft overlong shaping.
+
+    ``has_signal`` is gated strictly on raw binary pass variance (``0 < pass_count < n``
+    when ``passed_flags`` is provided, or nonzero unshaped ``raw_rewards`` std otherwise)
+    so uniform all-pass and all-fail groups never train on pure length/shaping differences.
 
     Returns ``(advantages, rollout_masks, masked_rewards, has_signal, population_std)``.
     """
@@ -284,11 +289,26 @@ def compute_dapo_group_advantages(
     if n < 2:
         raise ValueError("DAPO group advantages require at least two rewards")
 
+    if passed_flags is not None:
+        if isinstance(passed_flags, (str, bytes)):
+            raise TypeError("passed_flags must be a sequence")
+        pass_list = [bool(p) for p in passed_flags]
+        if len(pass_list) != n:
+            raise ValueError("passed_flags must match raw_rewards length")
+        pass_count = sum(1 for p in pass_list if p)
+        has_raw_signal = 0 < pass_count < n
+    else:
+        raw_list = [float(r) for r in raw_rewards]
+        raw_mean = math.fsum(raw_list) / n
+        raw_var = math.fsum((r - raw_mean) ** 2 for r in raw_list) / n
+        raw_std = math.sqrt(max(0.0, raw_var))
+        has_raw_signal = raw_std > skip_std_tol
+
     mean = math.fsum(masked_rewards) / n
     centered = [r - mean for r in masked_rewards]
     var = math.fsum(c * c for c in centered) / n
     std = math.sqrt(max(0.0, var))
-    if std <= skip_std_tol:
+    if (not has_raw_signal) or std <= skip_std_tol:
         return [0.0] * n, rollout_masks, masked_rewards, False, std
 
     if advantage_norm == "dr_grpo":

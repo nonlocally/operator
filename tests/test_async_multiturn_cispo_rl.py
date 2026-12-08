@@ -1762,7 +1762,8 @@ def test_penalize_truncated_failures_and_soft_overlong_buffer_shaping():
     assert math.isclose(adv_mix[0], 0.75, rel_tol=1e-9)
     assert math.isclose(adv_mix[1], -0.75, rel_tol=1e-9)
 
-    # Case 2: Both raw rewards 0.0 -> [0.0(short), 0.0(trunc)] yields non-zero signal & rollout_mask=1.0
+    # Case 2: Both raw rewards 0.0 (0/2 pass) -> shaping still records masked rewards & mu=1.0,
+    # but has_signal is False so all-fail groups NEVER train on truncation differences alone.
     adv_zero, mu_zero, eff_zero, sig_zero, _ = loss_mod.compute_dapo_group_advantages(
         [0.0, 0.0],
         [False, True],
@@ -1773,13 +1774,13 @@ def test_penalize_truncated_failures_and_soft_overlong_buffer_shaping():
         response_lengths=[1500, 32768],
         max_response_tokens=32768,
     )
-    assert sig_zero is True
+    assert sig_zero is False
     assert mu_zero == [1.0, 1.0]
     assert eff_zero == [0.0, -0.5]
-    assert math.isclose(adv_zero[0], 0.25, rel_tol=1e-9)
-    assert math.isclose(adv_zero[1], -0.25, rel_tol=1e-9)
+    assert adv_zero == [0.0, 0.0]
 
-    # Case 3: Smooth linear buffer penalty on non-truncated long completion in buffer [28672..32768]
+    # Case 3: Both raw rewards 1.0 (2/2 pass) with length in buffer -> shaped reward differs
+    # ([1.0, 0.75]), but has_signal is False so all-pass groups NEVER train on length alone.
     adv_buf, mu_buf, eff_buf, sig_buf, _ = loss_mod.compute_dapo_group_advantages(
         [1.0, 1.0],
         [False, False],
@@ -1790,12 +1791,49 @@ def test_penalize_truncated_failures_and_soft_overlong_buffer_shaping():
         response_lengths=[4000, 30720],
         max_response_tokens=32768,
     )
-    assert sig_buf is True
+    assert sig_buf is False
     assert mu_buf == [1.0, 1.0]
     assert math.isclose(eff_buf[0], 1.0, rel_tol=1e-9)
     assert math.isclose(eff_buf[1], 0.75, rel_tol=1e-9)
-    assert math.isclose(adv_buf[0], 0.125, rel_tol=1e-9)
-    assert math.isclose(adv_buf[1], -0.125, rel_tol=1e-9)
+    assert adv_buf == [0.0, 0.0]
+
+    # Case 4: Mixed-pass group [1.0(short), 1.0(long-in-buffer), 0.0(trunc)] -> genuine signal
+    # AND soft buffer lowers the overlong verified proof advantage vs the short verified proof.
+    adv_m3, mu_m3, eff_m3, sig_m3, _ = loss_mod.compute_dapo_group_advantages(
+        [1.0, 1.0, 0.0],
+        [False, False, True],
+        advantage_norm="dr_grpo",
+        penalize_truncated_failures=True,
+        overlong_penalty_coef=0.5,
+        overlong_buffer_tokens=4096,
+        response_lengths=[4000, 30720, 32768],
+        max_response_tokens=32768,
+        passed_flags=[True, True, False],
+    )
+    assert sig_m3 is True
+    assert mu_m3 == [1.0, 1.0, 1.0]
+    assert math.isclose(eff_m3[0], 1.0, rel_tol=1e-9)
+    assert math.isclose(eff_m3[1], 0.75, rel_tol=1e-9)
+    assert math.isclose(eff_m3[2], -0.5, rel_tol=1e-9)
+    assert adv_m3[0] > adv_m3[1] > 0.0 > adv_m3[2]
+
+    # Case 5: Clean overlong_penalty_coef=0.0 + penalize_truncated_failures=False preserves
+    # mu_i=0 on truncated failures and exact 1.000 on verified proofs regardless of length.
+    adv_clean, mu_clean, eff_clean, sig_clean, _ = loss_mod.compute_dapo_group_advantages(
+        [1.0, 0.0],
+        [False, True],
+        advantage_norm="dr_grpo",
+        penalize_truncated_failures=False,
+        overlong_penalty_coef=0.0,
+        overlong_buffer_tokens=4096,
+        response_lengths=[32000, 32768],
+        max_response_tokens=32768,
+        passed_flags=[True, False],
+    )
+    assert sig_clean is True
+    assert eff_clean == [1.0, 0.0]
+    assert mu_clean == [1.0, 0.0]
+    assert adv_clean == [0.5, -0.5]
 
 
 def test_score_and_group_vllm_rollouts_excludes_infra_build_faults():
@@ -2714,3 +2752,191 @@ def test_resample_rounds_isolate_step_ipc_dirs_and_preserve_routed_experts(
         assert "resolve_step_ipc_dir" in ast.unparse(run_fn)
         resamp_fn = funcs[resamp_name]
         assert "round_idx=round_idx" in ast.unparse(resamp_fn)
+
+
+def test_eff_max_response_tokens_and_binary_pass_variance_signal_gating() -> None:
+    import types
+
+    # Single-turn uses max_tokens
+    args_st = types.SimpleNamespace(
+        max_turns=1,
+        max_segments=1,
+        max_tokens=4096,
+        max_length=32768,
+        compaction_window_tokens=16384,
+    )
+    assert vllm_train.resolve_eff_max_response_tokens(args_st) == 4096
+
+    # Multi-turn (max_turns > 1, max_segments == 1) MUST use max_length, NEVER per-turn max_tokens
+    args_mt = types.SimpleNamespace(
+        max_turns=12,
+        max_segments=1,
+        max_tokens=4096,
+        max_length=32768,
+        compaction_window_tokens=16384,
+    )
+    assert vllm_train.resolve_eff_max_response_tokens(args_mt) == 32768
+
+    # Compacting multi-segment uses min(max_length, compaction_window_tokens)
+    args_seg = types.SimpleNamespace(
+        max_turns=12,
+        max_segments=3,
+        max_tokens=4096,
+        max_length=32768,
+        compaction_window_tokens=16384,
+    )
+    assert vllm_train.resolve_eff_max_response_tokens(args_seg) == 16384
+
+    # 8/8 all-pass and 0/8 all-fail NEVER produce fake nonzero_var_groups in score_and_group_vllm_rollouts
+    class _UniformReward:
+        def __init__(self, all_pass: bool) -> None:
+            self._all_pass = all_pass
+
+        def score_batch(self, candidates, **_kwargs):
+            return RewardBatchResult(
+                request_id="req-unif",
+                request_sha256="sha-unif",
+                results=[
+                    RewardCandidateResult(
+                        candidate_id=c.candidate_id,
+                        reward=1.0 if self._all_pass else 0.0,
+                        passed=self._all_pass,
+                        status="ok" if self._all_pass else "wrong",
+                    )
+                    for c in candidates
+                ],
+                evaluator_identity="d" * 64,
+                controls_passed=True,
+                provenance={"env": "stub"},
+            )
+
+    prompts = [{"id": "t0", "prompt_text": "p", "prompt_ids": [1, 2], "metadata": None}]
+    cands = [
+        {
+            "candidate_id": f"t0-{i}",
+            "truncated": (i % 2 == 1) and False,
+            "token_ids": [10] * (5 if i < 4 else 29000),
+            "token_count": 4000 + i * 3500,
+            "old_logprobs": [-0.1] * (5 if i < 4 else 29000),
+            "assistant_mask": [1] * (5 if i < 4 else 29000),
+        }
+        for i in range(8)
+    ]
+    for all_pass in (True, False):
+        if not all_pass:
+            cands_cur = [{**c, "truncated": (i % 2 == 1)} for i, c in enumerate(cands)]
+        else:
+            cands_cur = cands
+        packed = vllm_train.score_and_group_vllm_rollouts(
+            step_prompts=prompts,
+            vllm_tasks=[{"task_id": "t0", "candidates": cands_cur}],
+            reward_backend=_UniformReward(all_pass),
+            global_step=1,
+            policy_version=0,
+            advantage_norm="dr_grpo",
+            on_control_fault="abort",
+            max_consecutive_control_faults=2,
+            identity_box={"evaluator_identity": "d" * 64},
+            consecutive_control_faults=0,
+            loss_mode="cispo",
+            penalize_truncated_failures=True,
+            overlong_penalty_coef=0.5,
+            overlong_buffer_tokens=4096,
+            max_response_tokens=32768,
+        )
+        assert packed["nonzero_var_groups"] == 0
+        assert packed["dropped_zero_var_groups"] == 1
+        assert packed["valid_items"] == []
+
+
+def test_async_rollout_logs_pool_wall_clock_and_enqueues_prefetch_after_resample(
+    tmp_path: Path,
+) -> None:
+    import ast
+
+    tok = _DummyTokenizer()
+
+    def _rollout_turn_fn(req_payload: dict[str, Any], _ep_idx: int, _ep_url: str) -> dict[str, Any]:
+        entry = req_payload["tasks"][0]
+        # Each task sleeps 0.05s wall clock, while returning a misleading per-turn elapsed_seconds
+        time.sleep(0.05)
+        toks = [11, 12, 13, 14]
+        return {
+            "prompt_token_ids": [1, 2, 3],
+            "candidate": {
+                "candidate_id": f"{entry['task_id']}-c0",
+                "token_ids": toks,
+                "old_logprobs": [-0.1] * len(toks),
+                "raw_text": "done",
+                "finish_reason": "stop",
+                "truncated": False,
+            },
+            "elapsed_seconds": 9.99,
+            "output_tokens": len(toks),
+        }
+
+    step_prompts = [
+        {
+            "id": f"t{i}",
+            "prompt_text": f"task {i}",
+            "vllm_prompt": f"<user>task {i}</user>\n<assistant>",
+            "prompt_ids": [1, 2, 3],
+            "prefilled_open": False,
+            "prefilled_text": False,
+            "image_path": None,
+            "image_paths": [],
+        }
+        for i in range(4)
+    ]
+    t0 = time.monotonic()
+    resp = vllm_train.run_async_per_rollout_step(
+        rollout_turn_fn=_rollout_turn_fn,
+        tool_executor=None,
+        tokenize_fn=lambda s: tok(s)["input_ids"],
+        global_step=1,
+        policy_version=0,
+        active_vllm_dir=None,
+        step_prompts=step_prompts,
+        reasoning_effort="low",
+        group_size=1,
+        seed=1,
+        r3_mode="off",
+        step_ipc_dir=tmp_path / "unused-wallclock",
+        temperature=1.0,
+        top_p=1.0,
+        top_k=-1,
+        max_tokens=16,
+        max_length=128,
+        max_turns=1,
+        rollout_concurrency=2,
+        family="qwen4_moe",
+        processor=tok,
+    )
+    true_elapsed = time.monotonic() - t0
+    # 4 tasks @ 0.05s across concurrency=2 -> ~0.10s wall clock (NOT 9.99s mock per-task value!)
+    assert 0.08 <= resp["elapsed_seconds"] <= max(true_elapsed + 0.05, 0.5)
+    assert resp["elapsed_seconds"] < 1.0
+    assert resp["throughput_tok_per_s"] == pytest.approx(
+        resp["total_output_tokens"] / max(resp["elapsed_seconds"], 1e-6),
+        rel=0.05,
+    )
+
+    # Verify both vllm_train.py and fsdp_grpo.py enqueue next step AFTER accumulate_cispo_resample_step
+    for mod_path in (Path(vllm_train.__file__), Path(fsdp_grpo.__file__)):
+        src = mod_path.read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        funcs = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+        exp_fn = funcs["experiment"]
+        acc_lines = []
+        enq_lines = []
+        for node in ast.walk(exp_fn):
+            if isinstance(node, ast.Call):
+                call_src = ast.unparse(node.func)
+                if call_src == "accumulate_cispo_resample_step":
+                    acc_lines.append(node.lineno)
+                elif call_src == "prefetcher.enqueue":
+                    enq_lines.append(node.lineno)
+        assert len(acc_lines) == 1
+        # Expect 2 prefetcher.enqueue calls: initial pre-loop enqueue (before) and step+1 enqueue (after resample)
+        assert len(enq_lines) == 2
+        assert min(enq_lines) < acc_lines[0] < max(enq_lines)

@@ -2877,3 +2877,28 @@ def test_fsdp_grpo_exception_cleanup_skips_destroy_process_group_and_avoids_allr
                 found_guarded_destroy = True
                 break
     assert found_guarded_destroy is True
+
+
+def test_fsdp_grpo_move2a_eff_max_response_and_move3c_prefetch_order() -> None:
+    import ast
+    from pathlib import Path
+
+    src = Path(fsdp_grpo.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    funcs = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+    exp_fn = funcs["experiment"]
+    exp_src = ast.unparse(exp_fn)
+    assert "resolve_eff_max_response_tokens(args)" in exp_src
+
+    acc_lines = []
+    enq_lines = []
+    for node in ast.walk(exp_fn):
+        if isinstance(node, ast.Call):
+            fn_name = ast.unparse(node.func)
+            if fn_name == "accumulate_cispo_resample_step":
+                acc_lines.append(node.lineno)
+            elif fn_name == "prefetcher.enqueue":
+                enq_lines.append(node.lineno)
+    assert len(acc_lines) == 1
+    assert len(enq_lines) == 2
+    assert min(enq_lines) < acc_lines[0] < max(enq_lines)
