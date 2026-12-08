@@ -14,7 +14,7 @@ import pytest
 import torch
 
 from nlop.node_lora import fsdp_grpo
-from nlop.rewards.protocol import RewardBatchResult, RewardCandidateResult
+from nlop.rewards.protocol import RewardBatchResult, RewardCandidate, RewardCandidateResult
 from nlop.rl_lora import loss as loss_mod
 from nlop.rl_lora import vllm_train
 from nlop.rl_lora.vllm_backend import OffPolicyCorrectionConfig
@@ -2940,3 +2940,347 @@ def test_async_rollout_logs_pool_wall_clock_and_enqueues_prefetch_after_resample
         # Expect 2 prefetcher.enqueue calls: initial pre-loop enqueue (before) and step+1 enqueue (after resample)
         assert len(enq_lines) == 2
         assert min(enq_lines) < acc_lines[0] < max(enq_lines)
+
+
+def test_p0_2_sign_preservation_theorem_exhaustive_g8() -> None:
+    # Exhaustive check across ALL G=8 compositions (1..7 ok, arbitrary bf/trunc failures,
+    # lengths in [1k..32k]) under:
+    #   --penalize-truncated-failures --overlong-penalty-coef 0.10 --overlong-buffer-tokens 8192
+    # Guarantee:
+    #   min(A_ok) >= +0.0375 > 0, max(A_fail) <= -0.0375 < 0, A_trunc < A_short_bf, Z_+ > 0 and Z_- > 0
+    # plus 0/8 and 8/8 dropped cleanly (has_signal=False).
+    max_resp = 32768
+    lam = 0.10
+    buf = 8192
+
+    # 0/8 all-fail and 8/8 all-pass must yield has_signal=False across extreme lengths
+    for k_ok in (0, 8):
+        raw = [1.0 if k_ok == 8 else 0.0] * 8
+        trunc = [False if (k_ok == 8 or i < 4) else True for i in range(8)]
+        lens = [1000, 12000, 24576, 26000, 28672, 30720, 32768, 32768]
+        advs, _mu, _eff, sig, _std = loss_mod.compute_dapo_group_advantages(
+            raw,
+            trunc,
+            advantage_norm="dr_grpo",
+            penalize_truncated_failures=True,
+            overlong_penalty_coef=lam,
+            overlong_buffer_tokens=buf,
+            response_lengths=lens,
+            max_response_tokens=max_resp,
+            passed_flags=[k_ok == 8] * 8,
+        )
+        assert sig is False
+        assert advs == [0.0] * 8
+
+    checked_cases = 0
+    for k_ok in range(1, 8):
+        n_fail = 8 - k_ok
+        for n_trunc in range(n_fail + 1):
+            n_bf = n_fail - n_trunc
+            for ok_len_mode in ("short", "long_worst", "mixed"):
+                for bf_len_mode in ("short", "buffer_worst"):
+                    raw = [1.0] * k_ok + [0.0] * n_fail
+                    passed = [True] * k_ok + [False] * n_fail
+                    trunc = [False] * k_ok + [False] * n_bf + [True] * n_trunc
+                    if ok_len_mode == "short":
+                        ok_lens = [1000] * k_ok
+                    elif ok_len_mode == "long_worst":
+                        # 6 short + 1 max-buffer (1 - lam) worst case for min(A_ok)
+                        ok_lens = [1000] * (k_ok - 1) + [max_resp]
+                    else:
+                        ok_lens = [1000 + (i * 5000) % 31768 for i in range(k_ok)]
+                    if bf_len_mode == "short":
+                        bf_lens = [1500] * n_bf
+                    else:
+                        bf_lens = [32768 if i == 0 else 1500 for i in range(n_bf)]
+                    trunc_lens = [max_resp] * n_trunc
+                    lens = ok_lens + bf_lens + trunc_lens
+
+                    advs, mus, _eff, sig, _std = loss_mod.compute_dapo_group_advantages(
+                        raw,
+                        trunc,
+                        advantage_norm="dr_grpo",
+                        penalize_truncated_failures=True,
+                        overlong_penalty_coef=lam,
+                        overlong_buffer_tokens=buf,
+                        response_lengths=lens,
+                        max_response_tokens=max_resp,
+                        passed_flags=passed,
+                    )
+                    assert sig is True
+                    assert mus == [1.0] * 8
+                    a_ok = advs[:k_ok]
+                    a_fail = advs[k_ok:]
+                    a_bf = advs[k_ok : k_ok + n_bf]
+                    a_tr = advs[k_ok + n_bf :]
+
+                    assert min(a_ok) >= 0.0375 - 1e-12
+                    assert max(a_fail) <= -0.0375 + 1e-12
+                    if a_bf and a_tr and bf_len_mode == "short":
+                        assert max(a_tr) < min(a_bf)
+
+                    asst_masks = [[1] * 10 for _ in range(8)]
+                    z_pos, z_neg, active_tok = loss_mod.compute_sign_balanced_denominators(
+                        advs, mus, asst_masks
+                    )
+                    assert z_pos > 0.0
+                    assert z_neg > 0.0
+                    assert active_tok == 80.0
+                    checked_cases += 1
+    assert checked_cases > 100
+
+
+def test_p0_4_open_session_close_session_final_source_and_score_contract(
+    tmp_path: Path,
+) -> None:
+    from nlop.rewards.server import RewardServer
+
+    tok = _DummyTokenizer()
+    staged_sessions: list[dict[str, Any]] = []
+    closed_sessions: list[str] = []
+
+    def _open_hook(
+        session_id: str, task_id: str, metadata: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        staged_sessions.append(
+            {"session_id": session_id, "task_id": task_id, "metadata": dict(metadata or {})}
+        )
+        return {"main_lean": str((metadata or {}).get("main_lean") or "")}
+
+    def _close_hook(session_id: str, state: Any) -> dict[str, Any]:
+        del state
+        closed_sessions.append(session_id)
+        return {
+            "closed": True,
+            "final_source": "import Mathlib\ntheorem target : 1 = 1 := rfl\n",
+        }
+
+    def _exec_tool(tool_name: str, args: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+        del tool_name, args
+        return {"ok": True, "output": "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT", "done": True}
+
+    def _score_cand(cand: RewardCandidate, **_kwargs: Any) -> RewardCandidateResult:
+        # Must receive final_source in metadata even when candidate completion is empty or prose-only
+        return RewardCandidateResult(
+            candidate_id=cand.candidate_id,
+            reward=1.0,
+            passed=True,
+            status="ok",
+        )
+
+    with RewardServer(
+        _score_cand,
+        tool_executor=_exec_tool,
+        open_session_fn=_open_hook,
+        close_session_fn=_close_hook,
+        verify_controls_on_start=False,
+    ) as srv:
+        srv.start()
+        client = vllm_train.ToolHTTPClient(srv.url)
+        prompt_info = {
+            "id": "lean_t0",
+            "prompt_text": "Prove target.",
+            "vllm_prompt": "<|im_start|>user\nProve target.<|im_end|>\n<|im_start|>assistant\n<think>\n",
+            "prompt_ids": [1, 2, 3],
+            "prefilled_open": True,
+            "challenge_source": "import Mathlib\ntheorem target : 1 = 1 := by sorry\n",
+            "declaration": "target",
+        }
+
+        def _rollout_turn_fn(
+            req_payload: dict[str, Any], _ep_idx: int, _ep_url: str
+        ) -> dict[str, Any]:
+            entry = req_payload["tasks"][0]
+            pids = list(entry.get("expected_prompt_token_ids") or [1, 2, 3])
+            # Assistant triggers tool_done while producing NO inline Lean markdown fences
+            return {
+                "prompt_token_ids": pids,
+                "candidate": {
+                    "candidate_id": f"{entry['task_id']}-c0",
+                    "token_ids": [10, 11, 12],
+                    "old_logprobs": [-0.1, -0.1, -0.1],
+                    "raw_text": (
+                        "Thinking.\n</think>\n"
+                        '<tool_call>{"name": "bash", "arguments": {"command": "echo ok"}}</tool_call>'
+                    ),
+                    "finish_reason": "stop",
+                    "truncated": False,
+                },
+                "elapsed_seconds": 0.005,
+                "output_tokens": 3,
+            }
+
+        resp = vllm_train.run_async_per_rollout_step(
+            rollout_turn_fn=_rollout_turn_fn,
+            tool_executor=client,
+            tokenize_fn=lambda s: tok(s)["input_ids"],
+            global_step=1,
+            policy_version=0,
+            active_vllm_dir=None,
+            step_prompts=[prompt_info],
+            reasoning_effort="low",
+            group_size=1,
+            seed=5,
+            r3_mode="off",
+            step_ipc_dir=tmp_path / "ipc_p04",
+            temperature=1.0,
+            top_p=1.0,
+            top_k=-1,
+            max_tokens=32,
+            max_length=128,
+            max_turns=3,
+            rollout_concurrency=1,
+            family="qwen3_5",
+            processor=tok,
+        )
+        assert len(staged_sessions) == 1
+        st_meta = staged_sessions[0]["metadata"]
+        assert st_meta["main_lean"] == prompt_info["challenge_source"]
+        assert st_meta["lean_toolchain"] == vllm_train.DEFAULT_SANDBOX_TOOLCHAIN
+        assert st_meta["declaration"] == "target"
+        assert len(closed_sessions) == 1
+
+        cand_out = resp["tasks"][0]["candidates"][0]
+        assert cand_out["final_source"] == "import Mathlib\ntheorem target : 1 = 1 := rfl\n"
+
+        # Verify score_task_candidates forwards final_source into RewardCandidate.metadata AND completion
+        seen_cands: list[RewardCandidate] = []
+
+        class _CapturingReward:
+            def score_batch(self, candidates, **_kwargs):
+                seen_cands.extend(candidates)
+                return RewardBatchResult(
+                    request_id="req-p04",
+                    request_sha256="sha-p04",
+                    results=[
+                        RewardCandidateResult(
+                            candidate_id=c.candidate_id,
+                            reward=1.0,
+                            passed=True,
+                            status="ok",
+                        )
+                        for c in candidates
+                    ],
+                    evaluator_identity="e" * 64,
+                    controls_passed=True,
+                    provenance={"env": "stub"},
+                )
+
+        # Case 1: markdown-less prose completion -> final_source passed in metadata
+        cand_prose = {
+            **cand_out,
+            "final_text": "Verified on disk!",
+            "completion": "Verified on disk!",
+        }
+        vllm_train.score_task_candidates(
+            _CapturingReward(),
+            task_id="lean_t0",
+            step=1,
+            policy_version=0,
+            candidates=[cand_prose],
+            identity_box={"evaluator_identity": "e" * 64},
+            family="qwen3_5",
+        )
+        assert len(seen_cands) == 1
+        assert seen_cands[0].metadata is not None
+        assert (
+            seen_cands[0].metadata["final_source"]
+            == "import Mathlib\ntheorem target : 1 = 1 := rfl\n"
+        )
+
+        # Case 2: empty final_text (no raw_text re-parse overriding empty completion)
+        cand_empty = {
+            "candidate_id": "lean_t0-empty",
+            "truncated": False,
+            "finish_reason": "stop",
+            "stop_reason": "tool_done",
+            "final_text": "",
+            "completion": "",
+            "code": "",
+            "final_source": "import Mathlib\ntheorem target : 1 = 1 := rfl\n",
+        }
+        vllm_train.score_task_candidates(
+            _CapturingReward(),
+            task_id="lean_t0",
+            step=1,
+            policy_version=0,
+            candidates=[cand_empty],
+            identity_box={"evaluator_identity": "e" * 64},
+            family="qwen3_5",
+        )
+        assert len(seen_cands) == 2
+        assert seen_cands[1].completion == "import Mathlib\ntheorem target : 1 = 1 := rfl\n"
+        assert (
+            seen_cands[1].metadata is not None
+            and seen_cands[1].metadata["final_source"]
+            == "import Mathlib\ntheorem target : 1 = 1 := rfl\n"
+        )
+
+        # Case 3: node non-async run_node_multiturn_rollout_step stages main_lean and forwards final_source
+        staged_sessions.clear()
+        closed_sessions.clear()
+
+        class _NodeVLLMClient:
+            def generate_batch(self, tasks: list[dict[str, Any]], **_kwargs: Any) -> dict[str, Any]:
+                t = tasks[0]
+                return {
+                    "status": "ok",
+                    "elapsed_seconds": 0.01,
+                    "total_completion_tokens": 3,
+                    "tasks": [
+                        {
+                            "task_id": t["task_id"],
+                            "prompt_token_ids": list(
+                                t.get("expected_prompt_token_ids") or [1, 2, 3]
+                            ),
+                            "candidates": [
+                                {
+                                    "candidate_id": f"{t['task_id']}-c0",
+                                    "token_ids": [10, 11, 12],
+                                    "old_logprobs": [-0.1, -0.1, -0.1],
+                                    "raw_text": (
+                                        "Thinking.\n</think>\n"
+                                        '<tool_call>{"name": "bash", "arguments": {"command": "echo ok"}}</tool_call>'
+                                    ),
+                                    "finish_reason": "stop",
+                                    "truncated": False,
+                                }
+                            ],
+                        }
+                    ],
+                }
+
+        node_resp = fsdp_grpo.run_node_multiturn_rollout_step(
+            vllm_client=_NodeVLLMClient(),
+            tool_executor=client,
+            tokenize_fn=lambda s: tok(s)["input_ids"],
+            step_prompts=[prompt_info],
+            adapter_name=None,
+            group_size=1,
+            policy_version=0,
+            global_step=1,
+            max_tokens=32,
+            max_length=128,
+            temperature=1.0,
+            top_p=1.0,
+            top_k=-1,
+            reasoning_effort="low",
+            stop_token_ids=None,
+            return_routed_experts=False,
+            step_ipc_dir=tmp_path / "ipc_node_p04",
+            max_concurrency=1,
+            seed=5,
+            max_turns=3,
+            family="qwen3_5",
+            processor=tok,
+        )
+        assert len(staged_sessions) == 1
+        assert staged_sessions[0]["metadata"]["main_lean"] == prompt_info["challenge_source"]
+        assert (
+            staged_sessions[0]["metadata"]["lean_toolchain"] == vllm_train.DEFAULT_SANDBOX_TOOLCHAIN
+        )
+        assert len(closed_sessions) == 1
+        assert (
+            node_resp["tasks"][0]["candidates"][0]["final_source"]
+            == "import Mathlib\ntheorem target : 1 = 1 := rfl\n"
+        )

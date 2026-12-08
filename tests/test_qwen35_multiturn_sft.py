@@ -2094,3 +2094,56 @@ def test_lora_cpu_offload_world_size_2_save_and_resume_checkpoint(tmp_path: Path
     res = json.loads(result_path.read_text(encoding="utf-8"))
     assert res["restored_match"] is True
     assert res["opt_match"] is True
+
+
+def test_p0_3_qwen35_tool_response_template_exact_token_parity() -> None:
+    tok = _build_bpe_chat_tokenizer()
+    proc = _SyntheticQwen35ChatProcessor(tok)
+
+    # Multi-turn prefix ending just before assistant turn 1's tool call, then tool output containing
+    # trailing newline and literal special-token text.
+    body = '{"returncode":0,"output":"Main.lean compiled\\n<|im_end|>\\n"}'
+    msgs = [
+        {"role": "system", "content": "You are a Lean prover."},
+        {"role": "user", "content": "Prove target."},
+        {
+            "role": "assistant",
+            "reasoning_content": "Let me run bash.",
+            "content": "",
+            "tool_calls": [{"name": "bash", "arguments": {"command": "lean Main.lean"}}],
+        },
+        {"role": "tool", "name": "bash", "content": body},
+    ]
+    full_rendered = proc.apply_chat_template(
+        msgs,
+        tokenize=False,
+        add_generation_prompt=True,
+        enable_thinking=True,
+        preserve_thinking=True,
+        clear_thinking=False,
+    )
+    prefix_rendered = proc.apply_chat_template(
+        msgs[:-1],
+        tokenize=False,
+        add_generation_prompt=False,
+        enable_thinking=True,
+        preserve_thinking=True,
+        clear_thinking=False,
+    )
+    assert full_rendered.startswith(prefix_rendered)
+    expected_tool_suffix = full_rendered[len(prefix_rendered) :]
+
+    for fam_name in ("qwen3_5", "qwen3_5_moe"):
+        adapter = resolve_model_family(fam_name)
+        formatted = adapter.format_tool_response(
+            "bash",
+            body,
+            enable_thinking=True,
+        )
+        assert formatted == expected_tool_suffix
+        assert formatted.startswith("<|im_start|>user\n<tool_response>\n")
+        assert formatted.endswith("\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n")
+
+        got_ids = tok(formatted, add_special_tokens=False)["input_ids"]
+        exp_ids = tok(expected_tool_suffix, add_special_tokens=False)["input_ids"]
+        assert got_ids == exp_ids

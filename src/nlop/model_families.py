@@ -48,6 +48,7 @@ from nlop.inkling import (
     format_inkling_tool_result,
     format_qwen4_tool_call,
     format_qwen4_tool_result,
+    format_qwen35_tool_result,
     history_clean_text,
     is_thinking_enabled,
     normalize_inkling_wire_effort,
@@ -1203,6 +1204,14 @@ class ModelFamilyAdapter:
             return (
                 f"<|observation|><tool_response>\n{img_prefix}{body}\n</tool_response>\n"
                 f"<|assistant|>\n{think_prefix}"
+            )
+        if self.name in ("qwen3_5", "qwen3_5_moe"):
+            return format_qwen35_tool_result(
+                tool_name,
+                tool_result,
+                is_error=is_error,
+                image_count=n_imgs,
+                enable_thinking=enable_thinking,
             )
         return format_qwen4_tool_result(
             tool_name,

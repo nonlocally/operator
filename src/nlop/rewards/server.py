@@ -496,15 +496,14 @@ class _RewardService:
             return self._open_session_fn(**kwargs)
         return self._open_session_fn(session_id, task_id, metadata)
 
-    def _invoke_close_session_fn(self, entry: _SessionEntry) -> None:
+    def _invoke_close_session_fn(self, entry: _SessionEntry) -> Any:
         if self._close_session_fn is None:
-            return
+            return None
         try:
             sig = inspect.signature(self._close_session_fn)
             params = list(sig.parameters.values())
         except (TypeError, ValueError):
-            self._close_session_fn(entry.session_id, entry.state)
-            return
+            return self._close_session_fn(entry.session_id, entry.state)
         param_names = {p.name for p in params}
         has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
         kwargs: dict[str, Any] = {}
@@ -517,9 +516,8 @@ class _RewardService:
         if "metadata" in param_names:
             kwargs["metadata"] = entry.metadata
         if kwargs or not params:
-            self._close_session_fn(**kwargs)
-            return
-        self._close_session_fn(entry.session_id, entry.state)
+            return self._close_session_fn(**kwargs)
+        return self._close_session_fn(entry.session_id, entry.state)
 
     def _close_entry_outside_sessions_lock(self, entry: _SessionEntry) -> None:
         with entry.lock:
@@ -680,7 +678,7 @@ class _RewardService:
                 return {"ok": True, "session_id": sid, "closed": False}
             entry.closed = True
             try:
-                self._invoke_close_session_fn(entry)
+                hook_result = self._invoke_close_session_fn(entry)
             except RewardMeasurementFault:
                 with self._stats_lock:
                     self._measurement_faults += 1
@@ -693,7 +691,14 @@ class _RewardService:
                     f"close_session hook failed ({type(exc).__name__}): {exc}",
                     details={"session_id": sid, "exception_type": type(exc).__name__},
                 ) from exc
-        return {"ok": True, "session_id": sid, "closed": True}
+        resp: dict[str, Any] = {"ok": True, "session_id": sid, "closed": True}
+        if isinstance(hook_result, Mapping):
+            for k, v in hook_result.items():
+                if k not in ("ok", "session_id", "closed") and v is not None:
+                    resp[str(k)] = v
+            if hook_result.get("closed") is False:
+                resp["closed"] = False
+        return resp
 
     def _resolve_session(
         self,

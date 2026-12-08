@@ -2300,12 +2300,16 @@ def score_task_candidates(
                 meta_dict.setdefault("tool_calls_executed", c.get("tool_calls_executed"))
                 if c.get("stop_reason") is not None:
                     meta_dict.setdefault("stop_reason", c["stop_reason"])
+            final_source = c.get("final_source")
+            if isinstance(final_source, str):
+                meta_dict["final_source"] = final_source
+            comp_str = str(c.get("final_text") or c.get("completion") or c.get("code") or "")
+            if not comp_str.strip() and isinstance(final_source, str) and final_source.strip():
+                comp_str = final_source
             reward_cands.append(
                 RewardCandidate(
                     candidate_id=str(c["candidate_id"]),
-                    completion=str(
-                        c.get("final_text") or c.get("completion") or c.get("code") or ""
-                    ),
+                    completion=comp_str,
                     task_id=str(task_id),
                     prompt=c.get("prompt") if isinstance(c.get("prompt"), str) else prompt_text,
                     metadata=meta_dict or None,
@@ -2879,16 +2883,58 @@ def _default_segment_prompt_builder(
     return vllm_prompt, prompt_ids, messages
 
 
-def _close_session_safe(tool_executor: Any, session_id: str | None) -> None:
+DEFAULT_SANDBOX_TOOLCHAIN = "leanprover/lean4:v4.34.0"
+
+
+def build_tool_session_metadata(
+    prompt_info: Mapping[str, Any],
+    *,
+    cand_id: str,
+    step: int,
+    cand_idx: int,
+) -> dict[str, Any]:
+    """Build ``open_session`` metadata propagating workspace source and toolchain."""
+    meta: dict[str, Any] = {
+        "candidate_id": str(cand_id),
+        "step": int(step),
+        "cand_idx": int(cand_idx),
+    }
+    p_meta = prompt_info.get("metadata")
+    p_meta_map: Mapping[str, Any] = p_meta if isinstance(p_meta, Mapping) else {}
+    main_lean = (
+        prompt_info.get("main_lean")
+        or p_meta_map.get("main_lean")
+        or prompt_info.get("challenge_source")
+        or p_meta_map.get("challenge_source")
+        or prompt_info.get("lean_source")
+        or p_meta_map.get("lean_source")
+    )
+    if isinstance(main_lean, str) and main_lean:
+        meta["main_lean"] = main_lean
+    toolchain = prompt_info.get("lean_toolchain") or p_meta_map.get("lean_toolchain")
+    if isinstance(toolchain, str) and toolchain.strip():
+        meta["lean_toolchain"] = toolchain.strip()
+    elif isinstance(main_lean, str) and main_lean:
+        meta["lean_toolchain"] = DEFAULT_SANDBOX_TOOLCHAIN
+    for key in ("declaration", "guard", "initial_files"):
+        val = prompt_info.get(key) if prompt_info.get(key) is not None else p_meta_map.get(key)
+        if val is not None:
+            meta[key] = val
+    return meta
+
+
+def _close_session_safe(tool_executor: Any, session_id: str | None) -> dict[str, Any] | None:
     if session_id is None or tool_executor is None:
-        return
+        return None
     close_fn = getattr(tool_executor, "close_session", None)
     if not callable(close_fn):
-        return
+        return None
     try:
-        close_fn(session_id)
+        raw = close_fn(session_id)
+        return dict(raw) if isinstance(raw, Mapping) else None
     except Exception as exc:  # noqa: BLE001
         _LOGGER.warning("Failed to close tool session %s cleanly: %s", session_id, exc)
+        return None
 
 
 def run_async_per_rollout_step(
@@ -3032,14 +3078,14 @@ def run_async_per_rollout_step(
     closed_sessions: set[str] = set()
     completed_workers = 0
 
-    def _close_session_once(sid: str | None) -> None:
+    def _close_session_once(sid: str | None) -> dict[str, Any] | None:
         if sid is None:
-            return
+            return None
         with state_lock:
             if sid in closed_sessions:
-                return
+                return None
             closed_sessions.add(sid)
-        _close_session_safe(tool_executor, sid)
+        return _close_session_safe(tool_executor, sid)
 
     def _finalize_segment_routed(
         seg_routed_segs: Sequence[tuple[int, int, str]],
@@ -3205,7 +3251,9 @@ def run_async_per_rollout_step(
         if tool_executor is not None and callable(getattr(tool_executor, "open_session", None)):
             raw_sid = tool_executor.open_session(
                 task_id=task_id,
-                metadata={"candidate_id": cand_id, "step": global_step, "cand_idx": c_idx},
+                metadata=build_tool_session_metadata(
+                    prompt_info, cand_id=cand_id, step=global_step, cand_idx=c_idx
+                ),
             )
             if isinstance(raw_sid, Mapping):
                 raw_sid = raw_sid.get("session_id")
@@ -3693,7 +3741,7 @@ def run_async_per_rollout_step(
                         include_image_pad=True,
                     )
                     if not is_last_call:
-                        if adapter.name == "qwen4_moe":
+                        if adapter.name in ("qwen4_moe", "qwen3_5", "qwen3_5_moe"):
                             asst_hdr = "<|im_start|>assistant\n"
                             if asst_hdr in v_part:
                                 v_part = v_part.split(asst_hdr, 1)[0]
@@ -3812,6 +3860,14 @@ def run_async_per_rollout_step(
                 seg_raw_chunks.append(vllm_tool_msg)
 
             _commit_current_segment()
+            with state_lock:
+                active_sessions.pop((t_idx, c_idx), None)
+            close_res = _close_session_once(session_id)
+            closed_final_source = (
+                close_res.get("final_source")
+                if isinstance(close_res, Mapping) and isinstance(close_res.get("final_source"), str)
+                else None
+            )
             if not completed_segments:
                 # Cancelled before completing turn 0
                 cand_out: dict[str, Any] = {
@@ -3868,6 +3924,8 @@ def run_async_per_rollout_step(
                     cand_out["final_text"] = ""
                     cand_out["completion"] = ""
                     cand_out["code"] = ""
+            if closed_final_source is not None:
+                cand_out["final_source"] = closed_final_source
             return {
                 "t_idx": t_idx,
                 "c_idx": c_idx,
@@ -6373,9 +6431,33 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             img_path_strs = [str(p) for p in resolved_img_paths]
             raw_meta = row.get("metadata")
             cand_meta: dict[str, Any] = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
-            for extra_key in ("ground_truth", "tests", "entry_point", "dataset"):
+            for extra_key in (
+                "ground_truth",
+                "tests",
+                "entry_point",
+                "dataset",
+                "main_lean",
+                "challenge_source",
+                "lean_source",
+                "lean_toolchain",
+                "declaration",
+                "guard",
+                "alternatives",
+                "initial_files",
+            ):
                 if extra_key in row and row[extra_key] is not None and extra_key not in cand_meta:
                     cand_meta[extra_key] = row[extra_key]
+            resolved_main_lean = (
+                cand_meta.get("main_lean")
+                or cand_meta.get("challenge_source")
+                or cand_meta.get("lean_source")
+            )
+            if (
+                isinstance(resolved_main_lean, str)
+                and resolved_main_lean
+                and "main_lean" not in cand_meta
+            ):
+                cand_meta["main_lean"] = resolved_main_lean
             prompt_cache[tid] = {
                 "id": tid,
                 "level": row.get("level"),

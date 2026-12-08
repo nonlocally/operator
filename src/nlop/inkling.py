@@ -1622,6 +1622,40 @@ def format_qwen4_tool_result(
     return f"<|im_start|>tool\n{inner}\n<|im_end|>\n<|im_start|>assistant\n{think_prefix}"
 
 
+def format_qwen35_tool_result(
+    tool_name: str,
+    tool_result: Any,
+    *,
+    is_error: bool = False,
+    image_count: int = 0,
+    enable_thinking: bool = True,
+) -> str:
+    """Format a Qwen3.5 / Goedel-Prover-V3 tool response + next assistant turn prefix.
+
+    Matches ``Goedel-Prover-V3/chat_template.jinja``:
+    ``<|im_start|>user\\n<tool_response>\\n{content}\\n</tool_response><|im_end|>\\n<|im_start|>assistant\\n<think>\\n``
+    (or ``<think>\\n\\n</think>\\n\\n`` when ``enable_thinking=False``).
+    """
+    if not isinstance(tool_name, str) or not tool_name.strip():
+        raise ValueError("tool_name must be a non-empty string")
+    if tool_result is None:
+        raise ValueError("tool_result cannot be None")
+    if isinstance(tool_result, str):
+        body = tool_result
+    elif isinstance(tool_result, (Mapping, list)):
+        body = _canonical_compact_json(tool_result)
+    else:
+        body = str(tool_result)
+    if is_error and not body.startswith("[tool_error"):
+        body = f"[tool_error:{tool_name.strip()}] {body}"
+    img_prefix = "<|vision_start|><|image_pad|><|vision_end|>" * max(0, int(image_count))
+    think_prefix = "<think>\n" if enable_thinking else "<think>\n\n</think>\n\n"
+    return (
+        f"<|im_start|>user\n<tool_response>\n{img_prefix}{body}\n</tool_response>"
+        f"<|im_end|>\n<|im_start|>assistant\n{think_prefix}"
+    )
+
+
 def _build_inkling_system_parts(
     *,
     reasoning_effort: str | float | int | None,

@@ -2902,3 +2902,18 @@ def test_fsdp_grpo_move2a_eff_max_response_and_move3c_prefetch_order() -> None:
     assert len(acc_lines) == 1
     assert len(enq_lines) == 2
     assert min(enq_lines) < acc_lines[0] < max(enq_lines)
+
+
+def test_p0_2_and_p0_7_fsdp_grpo_metrics_z_pos_z_neg_and_checkpoint_path() -> None:
+    import ast
+    from pathlib import Path
+
+    grpo_src = Path(fsdp_grpo.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(grpo_src)
+    funcs = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+    exp_src = ast.unparse(funcs["experiment"])
+    assert "'z_pos':" in exp_src and "'z_neg':" in exp_src
+
+    loader_src = Path(fsdp_loader.__file__).read_text(encoding="utf-8")
+    assert "'path': str(destination)" in loader_src or '"path": str(destination)' in loader_src
+    assert 'atomic_write_json(output_dir / "checkpoint-latest.json", ckpt_meta)' in grpo_src

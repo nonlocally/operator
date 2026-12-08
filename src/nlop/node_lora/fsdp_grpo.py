@@ -134,6 +134,7 @@ from nlop.rl_lora.vllm_train import (
     _resolve_dynamic_segment_prompt,
     accumulate_cispo_resample_step,
     assert_safe_lora_hot_reload,
+    build_tool_session_metadata,
     commit_prefetch_cursor,
     completion_logprobs_fast,
     cosine_warmup_lr_multiplier,
@@ -1490,7 +1491,9 @@ def run_node_multiturn_rollout_step(
         sid = traj.get("session_id")
         if sid is not None:
             traj["session_id"] = None
-            _close_session_safe(tool_executor, sid)
+            close_res = _close_session_safe(tool_executor, sid)
+            if isinstance(close_res, Mapping) and isinstance(close_res.get("final_source"), str):
+                traj["final_source"] = close_res["final_source"]
 
     try:
         for t_idx, (prompt_info, v_task) in enumerate(zip(step_prompts, v_tasks0, strict=True)):
@@ -1545,11 +1548,9 @@ def run_node_multiturn_rollout_step(
                 if can_open_session:
                     raw_sid = tool_executor.open_session(
                         task_id=str(prompt_info["id"]),
-                        metadata={
-                            "candidate_id": cand_id,
-                            "step": global_step,
-                            "cand_idx": c_idx,
-                        },
+                        metadata=build_tool_session_metadata(
+                            prompt_info, cand_id=cand_id, step=global_step, cand_idx=c_idx
+                        ),
                     )
                     if isinstance(raw_sid, Mapping):
                         raw_sid = raw_sid.get("session_id")
@@ -1727,7 +1728,7 @@ def run_node_multiturn_rollout_step(
                             include_image_pad=False,
                         )
                         if not is_last_call:
-                            if adapter.name == "qwen4_moe":
+                            if adapter.name in ("qwen4_moe", "qwen3_5", "qwen3_5_moe"):
                                 asst_hdr = "<|im_start|>assistant\n"
                                 if asst_hdr in part_msg:
                                     part_msg = part_msg.split(asst_hdr, 1)[0]
@@ -2071,6 +2072,11 @@ def run_node_multiturn_rollout_step(
                     "tool_image_paths": list(traj["tool_image_paths"]),
                     "routed_experts_path": routed_path_out,
                     "routed_experts_shape": routed_shape_out,
+                    **(
+                        {"final_source": traj["final_source"]}
+                        if isinstance(traj.get("final_source"), str)
+                        else {}
+                    ),
                 }
             )
         final_tasks.append(
@@ -2711,13 +2717,37 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 img_path_strs = [str(p) for p in resolved_img_paths]
                 raw_meta = row.get("metadata")
                 cand_meta: dict[str, Any] = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
-                for extra_key in ("ground_truth", "tests", "entry_point", "dataset"):
+                for extra_key in (
+                    "ground_truth",
+                    "tests",
+                    "entry_point",
+                    "dataset",
+                    "main_lean",
+                    "challenge_source",
+                    "lean_source",
+                    "lean_toolchain",
+                    "declaration",
+                    "guard",
+                    "alternatives",
+                    "initial_files",
+                ):
                     if (
                         extra_key in row
                         and row[extra_key] is not None
                         and extra_key not in cand_meta
                     ):
                         cand_meta[extra_key] = row[extra_key]
+                resolved_main_lean = (
+                    cand_meta.get("main_lean")
+                    or cand_meta.get("challenge_source")
+                    or cand_meta.get("lean_source")
+                )
+                if (
+                    isinstance(resolved_main_lean, str)
+                    and resolved_main_lean
+                    and "main_lean" not in cand_meta
+                ):
+                    cand_meta["main_lean"] = resolved_main_lean
                 prompt_cache[task_id] = {
                     "id": task_id,
                     "level": row.get("level"),
@@ -3575,6 +3605,8 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                     "nonzero_var_groups": scored_pack["nonzero_var_groups"],
                     "valid_groups": scored_pack["valid_groups"],
                     "nonzero_var_group_frac": round(scored_pack["nonzero_var_groups"] / val_g, 4),
+                    "z_pos": round(float(z_pos), 4),
+                    "z_neg": round(float(z_neg), 4),
                     "excluded_faults": scored_pack["excluded_fault_tasks"],
                     "infra_excluded_count": int(scored_pack.get("infra_excluded_count", 0)),
                     "resample_rounds_used": resample_rounds_used,
