@@ -2726,14 +2726,15 @@ def _validate_inkling_tool_call_envelope(
     if not isinstance(decoded, dict):
         return call
     keys = list(decoded.keys())
-    if "args" in decoded and set(keys) <= {"name", "args"}:
+    if "args" in decoded or "name" in decoded:
         name_val = decoded.get("name")
+        args_val = decoded.get("args")
         if (
-            "name" not in decoded
-            or not keys
-            or keys[0] != "name"
+            keys != ["name", "args"]
             or not isinstance(name_val, str)
+            or not name_val.strip()
             or name_val.strip() != call.name
+            or not isinstance(args_val, dict)
         ):
             return ParsedToolCall(
                 name=call.name,
@@ -2741,7 +2742,10 @@ def _validate_inkling_tool_call_envelope(
                 raw_args=call.raw_args,
                 valid_json=False,
                 complete=call.complete,
-                parse_error="Inkling tool JSON envelope must start with '\"name\"' before '\"args\"'",
+                parse_error=(
+                    "Inkling tool JSON envelope must have exact keys '\"name\"' then "
+                    "'\"args\"' with matching tool name and object '\"args\"'"
+                ),
             )
     return call
 
