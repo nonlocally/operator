@@ -33,6 +33,7 @@ import os
 import random
 import re
 import signal
+import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -340,6 +341,10 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--wandb-run-name", default=None)
 
     args = parser.parse_args(argv)
+    raw_cli_args = list(sys.argv[1:] if argv is None else argv)
+    args._reasoning_effort_explicit = any(
+        a == "--reasoning-effort" or a.startswith("--reasoning-effort=") for a in raw_cli_args
+    )
 
     if args.revision is not None:
         if not re.fullmatch(r"[0-9a-fA-F]{40}", args.revision):
@@ -390,6 +395,8 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error(str(exc))
     elif args.model_family == "qwen4_moe":
         try:
+            if not args._reasoning_effort_explicit and args.enable_thinking is not False:
+                args.reasoning_effort = "high"
             args.reasoning_effort = normalize_qwen4_reasoning_effort(
                 args.reasoning_effort, enable_thinking=args.enable_thinking
             )
@@ -402,6 +409,8 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
                 if detected.name == "glm5_next":
                     args.reasoning_effort = normalize_glm5_reasoning_effort(args.reasoning_effort)
                 elif detected.name == "qwen4_moe":
+                    if not args._reasoning_effort_explicit and args.enable_thinking is not False:
+                        args.reasoning_effort = "high"
                     args.reasoning_effort = normalize_qwen4_reasoning_effort(
                         args.reasoning_effort, enable_thinking=args.enable_thinking
                     )
@@ -414,6 +423,12 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
             or str(args.reasoning_effort).strip().lower() == "off"
         ):
             try:
+                if (
+                    "qwen4" in str(args.model).lower()
+                    and not args._reasoning_effort_explicit
+                    and args.enable_thinking is not False
+                ):
+                    args.reasoning_effort = "high"
                 args.reasoning_effort = normalize_qwen4_reasoning_effort(
                     args.reasoning_effort, enable_thinking=args.enable_thinking
                 )
@@ -1146,6 +1161,139 @@ def _encode_multiturn_messages_sft(
     }
 
 
+def _encode_native_qwen4_multiturn_messages_sft(
+    row: Mapping[str, Any],
+    processor: Any,
+    *,
+    vision: bool,
+    max_length: int,
+    reasoning_effort: str,
+    enable_thinking: bool | None,
+    loss_mode: str,
+    per_row_reasoning_effort: bool,
+    sft_all_turns: bool,
+    row_image_paths: Sequence[Any],
+    tool_declarations: Sequence[Mapping[str, Any]] | None,
+) -> dict[str, Any]:
+    """Encode multi-turn ``messages`` natively via ``Qwen4ChatEncoder.encode()``.
+
+    Preserves exact ``Qwen4ChatEncoder`` token boundaries (``\\n\\n``, ``<think>`` masking)
+    while honoring per-turn ``loss`` masks and ``--sft-all-turns``.
+    """
+    raw_messages = [m for m in row["messages"] if isinstance(m, Mapping)]
+    has_loss_meta = any(m.get("loss") is not None for m in raw_messages)
+    all_turns_active = bool(sft_all_turns or has_loss_meta)
+
+    if all_turns_active:
+        sup_flags = [_is_turn_supervised(m, sft_all_turns=sft_all_turns) for m in raw_messages]
+    else:
+        last_asst = max(
+            (idx for idx, m in enumerate(raw_messages) if m.get("role") == "assistant"),
+            default=-1,
+        )
+        sup_flags = [idx == last_asst for idx in range(len(raw_messages))]
+
+    if not any(sup_flags):
+        raise ValueError(f"{row['id']}: zero supervised assistant turns in 'messages'")
+
+    msg_images: list[Any] = []
+    if vision:
+        for m in raw_messages:
+            m_imgs = m.get("images")
+            if isinstance(m_imgs, list):
+                msg_images.extend(m_imgs)
+    all_image_paths = list(row_image_paths) if row_image_paths else msg_images
+    has_any_image = bool(all_image_paths)
+    images: list[Any] = []
+    if has_any_image:
+        from PIL import Image
+
+        for img_path in all_image_paths:
+            with Image.open(img_path) as source:
+                images.append(source.convert("RGB"))
+
+    q4_full_messages = _prepare_qwen4_sft_messages(
+        row, vision=vision, row_image_paths=all_image_paths
+    )
+    if not q4_full_messages or len(q4_full_messages) != len(sup_flags):
+        raise ValueError(f"{row['id']}: malformed multi-turn 'messages' for Qwen4 encoding")
+
+    raw_tools = row.get("tools")
+    effective_tools: list[dict[str, Any]] | None = None
+    if isinstance(raw_tools, Sequence) and not isinstance(raw_tools, (str, bytes)) and raw_tools:
+        effective_tools = [dict(t) for t in raw_tools if isinstance(t, Mapping)]
+    elif tool_declarations:
+        effective_tools = [dict(t) for t in tool_declarations]
+
+    eff_effort = reasoning_effort
+    if per_row_reasoning_effort:
+        raw_row_effort = row.get("reasoning_effort")
+        if isinstance(raw_row_effort, str) and raw_row_effort.strip():
+            eff_effort = normalize_qwen4_reasoning_effort(
+                raw_row_effort, enable_thinking=enable_thinking
+            )
+
+    first_asst = next(
+        (i for i, m in enumerate(q4_full_messages) if m.get("role") == "assistant"),
+        len(q4_full_messages),
+    )
+    q4_encoded = encode_qwen4_sft_tokens_and_labels(
+        processor,
+        list(q4_full_messages[:first_asst]),
+        "",
+        reasoning_effort=eff_effort,
+        enable_thinking=enable_thinking,
+        raw_completion=False,
+        preserve_thinking=True if all_turns_active else False,
+        tools=effective_tools,
+        images=images if has_any_image else None,
+        loss_mode=loss_mode,
+        full_messages=q4_full_messages,
+        supervised_assistant_mask=sup_flags,
+    )
+    length = int(q4_encoded["total_token_count"])
+    if length > max_length:
+        raise ValueError(
+            f"{row['id']}: {length} tokens exceeds --max-length={max_length}; no truncation applied"
+        )
+    supervised = int(q4_encoded["supervised_tokens"])
+    if supervised <= 0:
+        raise ValueError(f"{row['id']}: zero supervised completion tokens")
+
+    full = {
+        k: v
+        for k, v in q4_encoded.items()
+        if k
+        not in (
+            "prompt_token_count",
+            "total_token_count",
+            "supervised_tokens",
+            "position_ids",
+            "rope_deltas",
+        )
+    }
+    prompt_len = int(q4_encoded["prompt_token_count"])
+    prompt = {
+        "input_ids": full["input_ids"][:, :prompt_len],
+        "attention_mask": full["attention_mask"][:, :prompt_len],
+    }
+    for vkey in ("pixel_values", "image_grid_thw", "mm_token_type_ids"):
+        if vkey in full:
+            prompt[vkey] = full[vkey][:, :prompt_len] if vkey == "mm_token_type_ids" else full[vkey]
+    prompt_ids_bytes = ",".join(str(int(t)) for t in full["input_ids"][0, :prompt_len].tolist())
+    return {
+        "id": row["id"],
+        "full": full,
+        "prompt": prompt,
+        "tokens": length,
+        "prompt_tokens": prompt_len,
+        "supervised_tokens": supervised,
+        "has_image": has_any_image,
+        "rendered_prompt_sha256": hashlib.sha256(prompt_ids_bytes.encode("utf-8")).hexdigest(),
+        "target_sha256": hashlib.sha256(str(row.get("target", "")).encode("utf-8")).hexdigest(),
+    }
+
+
 def encode_node_sft_example(
     row: Mapping[str, Any],
     processor: Any,
@@ -1177,14 +1325,21 @@ def encode_node_sft_example(
     )
     raw_messages = row.get("messages")
     has_messages = isinstance(raw_messages, list) and len(raw_messages) > 0
-    has_turn_loss_meta = has_messages and any(
-        isinstance(m, Mapping) and m.get("loss") is not None for m in raw_messages
-    )
-    if (
-        has_messages
-        and not raw_completion
-        and (not use_native_qwen4_tokens or sft_all_turns or has_turn_loss_meta)
-    ):
+    if has_messages and not raw_completion:
+        if use_native_qwen4_tokens:
+            return _encode_native_qwen4_multiturn_messages_sft(
+                row,
+                processor,
+                vision=vision,
+                max_length=max_length,
+                reasoning_effort=reasoning_effort,
+                enable_thinking=enable_thinking,
+                loss_mode=loss_mode,
+                per_row_reasoning_effort=per_row_reasoning_effort,
+                sft_all_turns=bool(sft_all_turns),
+                row_image_paths=row_image_paths,
+                tool_declarations=tool_declarations,
+            )
         return _encode_multiturn_messages_sft(
             row,
             processor,
@@ -1910,6 +2065,11 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
         if family.name == "glm5_next":
             args.reasoning_effort = normalize_glm5_reasoning_effort(args.reasoning_effort)
         elif family.name == "qwen4_moe":
+            if (
+                not getattr(args, "_reasoning_effort_explicit", True)
+                and args.enable_thinking is not False
+            ):
+                args.reasoning_effort = "high"
             args.reasoning_effort = normalize_qwen4_reasoning_effort(
                 args.reasoning_effort, enable_thinking=args.enable_thinking
             )

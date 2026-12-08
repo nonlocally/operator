@@ -117,6 +117,7 @@ from nlop.model_families import (
     resolve_effective_r3_mode,
     resolve_model_family,
     resolve_trust_remote_code,
+    tokenize_qwen4_tool_observation,
     verify_vllm_adapter_export,
 )
 from nlop.rewards import (
@@ -679,6 +680,10 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--wandb-run-name", default=None)
 
     args = parser.parse_args(argv)
+    raw_cli_args = list(sys.argv[1:] if argv is None else argv)
+    args._reasoning_effort_explicit = any(
+        a == "--reasoning-effort" or a.startswith("--reasoning-effort=") for a in raw_cli_args
+    )
 
     if args.r3 is not None:
         args.r3_mode = "off" if args.r3 == "off" else "replay"
@@ -805,6 +810,12 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     raw_effort_str = str(args.reasoning_effort).strip().lower()
     if args.model_family == "qwen4_moe" or raw_effort_str == "off":
         try:
+            if (
+                args.model_family == "qwen4_moe"
+                and not args._reasoning_effort_explicit
+                and args.enable_thinking is not False
+            ):
+                args.reasoning_effort = "high"
             normalized_effort = normalize_qwen4_reasoning_effort(
                 args.reasoning_effort, enable_thinking=args.enable_thinking
             )
@@ -3120,6 +3131,10 @@ def run_async_per_rollout_step(
                 step_ipc_dir / f"s{global_step:04d}_t{t_idx}_c{c_idx}_seg{seg_idx}_merged.npy"
             )
             save_routed_fn(str(merged_path), merged_arr)
+            for _p_len, _g_len, r_path in seg_routed_segs:
+                if r_path and str(r_path) != str(merged_path):
+                    with contextlib.suppress(OSError):
+                        Path(str(r_path)).unlink(missing_ok=True)
             routed_path_out = str(merged_path)
             routed_shape_out = (
                 [int(x) for x in merged_arr.shape]
@@ -4803,6 +4818,10 @@ def run_multiturn_rollout_step(
                 step_ipc_dir.mkdir(parents=True, exist_ok=True)
                 merged_path = step_ipc_dir / f"s{global_step:04d}_t{t_idx}_c{c_idx}_merged.npy"
                 save_routed_fn(str(merged_path), merged_arr)
+                for _p_len, _g_len, r_path in traj["routed_segments"]:
+                    if r_path and str(r_path) != str(merged_path):
+                        with contextlib.suppress(OSError):
+                            Path(str(r_path)).unlink(missing_ok=True)
                 routed_path_out = str(merged_path)
                 routed_shape_out = (
                     [int(x) for x in merged_arr.shape]
@@ -5994,6 +6013,11 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
     if family.is_inkling:
         args.reasoning_effort = normalize_vllm_effort(args.reasoning_effort)
     elif family.name == "qwen4_moe":
+        if (
+            not getattr(args, "_reasoning_effort_explicit", True)
+            and args.enable_thinking is not False
+        ):
+            args.reasoning_effort = "high"
         args.reasoning_effort = normalize_qwen4_reasoning_effort(
             args.reasoning_effort, enable_thinking=args.enable_thinking
         )
@@ -6527,6 +6551,8 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
 
     def _tokenize_tool_text(text: str) -> list[int]:
         tok = getattr(processor, "tokenizer", processor)
+        if family.name == "qwen4_moe":
+            return tokenize_qwen4_tool_observation(tok, text)
         if hasattr(tok, "tokenize_segment") and callable(tok.tokenize_segment):
             return [int(x) for x in tok.tokenize_segment(text, allow_special=True)]
         encoded = tok(text, add_special_tokens=False)

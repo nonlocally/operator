@@ -2031,6 +2031,69 @@ def _count_message_image_placeholders(messages: Sequence[Mapping[str, Any]]) -> 
     return count
 
 
+def tokenize_qwen4_tool_observation(tokenizer: Any, text: str) -> list[int]:
+    """Tokenize a Qwen4 RL tool observation in 3 isolated segments matching ``Qwen4ChatEncoder``.
+
+    Encodes:
+      1. ``_sp("<|im_start|>tool\\n")`` (plus optional leading newline / visual tags)
+      2. ``_dt(body, allow_special=False)`` (anti-injection & preserves trailing ``\\n`` boundary)
+      3. ``_sp("\\n<|im_end|>\\n<|im_start|>assistant\\n<think>")`` (or ``<think></think>``)
+    """
+    tok = getattr(tokenizer, "tokenizer", tokenizer)
+    has_seg = hasattr(tok, "tokenize_segment") and callable(tok.tokenize_segment)
+
+    def _sp(chunk: str) -> list[int]:
+        if not chunk:
+            return []
+        if has_seg:
+            return [int(t) for t in tok.tokenize_segment(chunk, allow_special=True)]
+        if hasattr(tok, "encode") and callable(tok.encode):
+            return [int(t) for t in tok.encode(chunk, add_special_tokens=False)]
+        enc = tok(chunk, add_special_tokens=False)["input_ids"]
+        if enc and isinstance(enc[0], list):
+            enc = enc[0]
+        return [int(t) for t in enc]
+
+    def _dt(chunk: str) -> list[int]:
+        if not chunk:
+            return []
+        if has_seg:
+            return [int(t) for t in tok.tokenize_segment(chunk, allow_special=False)]
+        if hasattr(tok, "encode") and callable(tok.encode):
+            return [int(t) for t in tok.encode(chunk, add_special_tokens=False)]
+        enc = tok(chunk, add_special_tokens=False)["input_ids"]
+        if enc and isinstance(enc[0], list):
+            enc = enc[0]
+        return [int(t) for t in enc]
+
+    open_prefix = ""
+    for cand_open in ("\n<|im_start|>tool\n", "<|im_start|>tool\n"):
+        if text.startswith(cand_open):
+            open_prefix = cand_open
+            break
+
+    close_suffix = ""
+    for cand_close in (
+        "\n<|im_end|>\n<|im_start|>assistant\n<think></think>",
+        "\n<|im_end|>\n<|im_start|>assistant\n<think>",
+        "\n<|im_end|>\n",
+    ):
+        if text.endswith(cand_close):
+            close_suffix = cand_close
+            break
+
+    if open_prefix and close_suffix and len(text) >= len(open_prefix) + len(close_suffix):
+        middle = text[len(open_prefix) : len(text) - len(close_suffix)]
+        img_tag = "<|vision_start|><|image_pad|><|vision_end|>"
+        img_prefix = ""
+        while middle.startswith(img_tag):
+            img_prefix += img_tag
+            middle = middle[len(img_tag) :]
+        return _sp(open_prefix + img_prefix) + _dt(middle) + _sp(close_suffix)
+
+    return _sp(text)
+
+
 def encode_qwen4_sft_tokens_and_labels(
     processor: Any,
     prompt_messages: list[dict[str, Any]],
@@ -2046,6 +2109,7 @@ def encode_qwen4_sft_tokens_and_labels(
     image_processor_kwargs: Mapping[str, Any] | None = None,
     full_messages: list[dict[str, Any]] | None = None,
     reasoning_content: str | None = None,
+    supervised_assistant_mask: Sequence[bool] | None = None,
 ) -> dict[str, Any]:
     """Native token-space SFT encoder for Qwen4 (``encoding_qwen4.py`` + ``Qwen4VLProcessor``).
 
@@ -2120,6 +2184,49 @@ def encode_qwen4_sft_tokens_and_labels(
             full_ids_unexp, unexp_labels = encoder.to_tokens_and_labels(segs)
             full_ids_unexp = [int(t) for t in full_ids_unexp]
             unexp_labels = [int(t) for t in unexp_labels]
+            if supervised_assistant_mask is not None:
+                if len(supervised_assistant_mask) != len(conv_messages):
+                    raise ValueError("supervised_assistant_mask must match conv_messages length")
+                last_msg_idx = len(conv_messages) - 1
+                keep_hist_think = bool(enc_kwargs.get("preserve_thinking", True))
+
+                def _slice_for_prefix(end_idx: int) -> list[dict[str, Any]]:
+                    sliced = conv_messages[:end_idx]
+                    if keep_hist_think:
+                        return sliced
+                    return [
+                        {mk: mv for mk, mv in m.items() if mk != "reasoning_content"}
+                        if (m.get("role") == "assistant" and i < last_msg_idx)
+                        else m
+                        for i, m in enumerate(sliced)
+                    ]
+
+                def _encode_prefix_ids(msgs_slice: list[dict[str, Any]]) -> list[int]:
+                    prefix_segs = encoder.encode(msgs_slice, tools=tools_list, **enc_kwargs)
+                    if hasattr(encoder, "to_tokens") and callable(encoder.to_tokens):
+                        return [int(t) for t in encoder.to_tokens(prefix_segs)]
+                    ids_p, _ = encoder.to_tokens_and_labels(prefix_segs)
+                    return [int(t) for t in ids_p]
+
+                for m_idx, (msg_item, is_sup) in enumerate(
+                    zip(conv_messages, supervised_assistant_mask, strict=True)
+                ):
+                    if msg_item.get("role") == "assistant" and not bool(is_sup):
+                        before_ids = _encode_prefix_ids(_slice_for_prefix(m_idx))
+                        through_ids = (
+                            full_ids_unexp
+                            if m_idx == last_msg_idx
+                            else _encode_prefix_ids(_slice_for_prefix(m_idx + 1))
+                        )
+                        if (
+                            full_ids_unexp[: len(before_ids)] != before_ids
+                            or full_ids_unexp[: len(through_ids)] != through_ids
+                        ):
+                            raise ValueError(
+                                f"Qwen4ChatEncoder prefix mismatch masking turn {m_idx}"
+                            )
+                        for pos in range(len(before_ids), len(through_ids)):
+                            unexp_labels[pos] = -100
         else:
             full_ids_unexp = encode_qwen4_chat_tokens(
                 processor,

@@ -22,8 +22,10 @@ Importing this module uses ONLY the Python standard library and stdlib-only
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import hashlib
+import io
 import json
 import math
 import os
@@ -31,6 +33,7 @@ import random
 import re
 import shutil
 import signal
+import sys
 import threading
 import time
 import urllib.parse
@@ -73,6 +76,7 @@ from nlop.model_families import (
     resolve_inkling_effort,
     resolve_model_family,
     resolve_trust_remote_code,
+    tokenize_qwen4_tool_observation,
 )
 from nlop.node_lora.fsdp_loader import (
     RefAdapterSwapper,
@@ -99,7 +103,7 @@ from nlop.node_lora.inkling2_patches import (
 from nlop.node_lora.vllm_rust_client import (
     VLLMRustClient,
     VLLMRustClientConfig,
-    decode_and_validate_routed_experts,
+    decode_and_validate_routed_experts_npy_bytes,
     encode_image_data_url,
 )
 from nlop.rewards import RewardSourceError, build_reward_backend, is_sha256_hex
@@ -446,6 +450,10 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--wandb-run-name", default=None)
 
     args = parser.parse_args(argv)
+    raw_cli_args = list(sys.argv[1:] if argv is None else argv)
+    args._reasoning_effort_explicit = any(
+        a == "--reasoning-effort" or a.startswith("--reasoning-effort=") for a in raw_cli_args
+    )
 
     if args.r3 is not None:
         args.r3_mode = "off" if args.r3 == "off" else "replay"
@@ -567,6 +575,8 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error(str(exc))
     elif args.model_family == "qwen4_moe":
         try:
+            if not args._reasoning_effort_explicit and args.enable_thinking is not False:
+                args.reasoning_effort = "high"
             args.reasoning_effort = normalize_qwen4_reasoning_effort(
                 args.reasoning_effort, enable_thinking=args.enable_thinking
             )
@@ -579,6 +589,8 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
                 if detected.name == "glm5_next":
                     args.reasoning_effort = normalize_glm5_reasoning_effort(args.reasoning_effort)
                 elif detected.name == "qwen4_moe":
+                    if not args._reasoning_effort_explicit and args.enable_thinking is not False:
+                        args.reasoning_effort = "high"
                     args.reasoning_effort = normalize_qwen4_reasoning_effort(
                         args.reasoning_effort, enable_thinking=args.enable_thinking
                     )
@@ -591,6 +603,12 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
             or str(args.reasoning_effort).strip().lower() == "off"
         ):
             try:
+                if (
+                    "qwen4" in str(args.model).lower()
+                    and not args._reasoning_effort_explicit
+                    and args.enable_thinking is not False
+                ):
+                    args.reasoning_effort = "high"
                 args.reasoning_effort = normalize_qwen4_reasoning_effort(
                     args.reasoning_effort, enable_thinking=args.enable_thinking
                 )
@@ -1015,15 +1033,18 @@ def _load_slot_r3_snapshot(
         )
     routed_b64 = slot.get("routed_experts_b64")
     if isinstance(routed_b64, str) and routed_b64:
-        _shape, _descr, nested = decode_and_validate_routed_experts(
+        import numpy as np
+
+        _shape, _descr, npy_bytes = decode_and_validate_routed_experts_npy_bytes(
             routed_b64,
             prompt_tokens=len(slot["prompt_ids"]),
             completion_tokens=len(slot["token_ids"]),
             prompt_start=0,
             layout=moe_layout,
         )
+        routed_arr = np.load(io.BytesIO(npy_bytes))
         return vllm_routed_experts_to_r3_snapshot(
-            nested,
+            routed_arr,
             router_keys_by_layer=r3.router_indices,
             layout=moe_layout,
             as_torch=True,
@@ -2019,6 +2040,10 @@ def run_node_multiturn_rollout_step(
                 step_ipc_dir.mkdir(parents=True, exist_ok=True)
                 merged_path = step_ipc_dir / f"s{global_step:04d}_t{t_idx}_c{c_idx}_merged.npy"
                 save_routed_fn(str(merged_path), merged_arr)
+                for _p_len, _g_len, r_path in traj["routed_segments"]:
+                    if r_path and str(r_path) != str(merged_path):
+                        with contextlib.suppress(OSError):
+                            Path(str(r_path)).unlink(missing_ok=True)
                 routed_path_out = str(merged_path)
                 routed_shape_out = (
                     [int(x) for x in merged_arr.shape]
@@ -2203,6 +2228,11 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
         if family.name == "glm5_next":
             args.reasoning_effort = normalize_glm5_reasoning_effort(args.reasoning_effort)
         elif family.name == "qwen4_moe":
+            if (
+                not getattr(args, "_reasoning_effort_explicit", True)
+                and args.enable_thinking is not False
+            ):
+                args.reasoning_effort = "high"
             args.reasoning_effort = normalize_qwen4_reasoning_effort(
                 args.reasoning_effort, enable_thinking=args.enable_thinking
             )
@@ -2786,6 +2816,8 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
 
         def _tokenize_tool_text(text: str) -> list[int]:
             tok = getattr(processor, "tokenizer", processor)
+            if family.name == "qwen4_moe":
+                return tokenize_qwen4_tool_observation(tok, text)
             if hasattr(tok, "tokenize_segment") and callable(tok.tokenize_segment):
                 return [int(x) for x in tok.tokenize_segment(text, allow_special=True)]
             encoded = tok(text, add_special_tokens=False)

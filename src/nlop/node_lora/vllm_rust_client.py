@@ -30,13 +30,16 @@ Importing this module uses ONLY the Python standard library and stdlib-only
 
 from __future__ import annotations
 
+import ast
 import base64
+import binascii
 import concurrent.futures
 import errno
 import hashlib
 import http.client
 import json
 import math
+import struct
 import time
 import urllib.error
 import urllib.parse
@@ -64,6 +67,8 @@ from nlop.node_lora.inkling2_patches import (
 )
 from nlop.rewards.protocol import is_loopback_host
 from nlop.rl_lora.vllm_backend import (
+    _NPY_DTYPES,
+    _NPY_MAGIC,
     GLM5_FLASH_LAYOUT,
     MoERoutingLayout,
     VLLMRolloutError,
@@ -279,6 +284,112 @@ def encode_image_data_url(
         raise ValueError("Image payload cannot be empty")
     b64 = base64.b64encode(raw).decode("ascii")
     return f"data:{mime};base64,{b64}"
+
+
+def _parse_npy_header_fast(raw: bytes) -> tuple[tuple[int, ...], str, int]:
+    """Parse ``.npy`` v1/v2/v3 header and validate exact byte length without unpacking elements."""
+    if len(raw) < 10 or raw[:6] != _NPY_MAGIC:
+        raise ValueError("Invalid .npy magic header")
+    major, minor = raw[6], raw[7]
+    if major == 1:
+        header_len = struct.unpack("<H", raw[8:10])[0]
+        offset = 10
+    elif major in (2, 3):
+        if len(raw) < 12:
+            raise ValueError("Truncated .npy v2/v3 header")
+        header_len = struct.unpack("<I", raw[8:12])[0]
+        offset = 12
+    else:
+        raise ValueError(f"Unsupported .npy format version {major}.{minor}")
+    payload_offset = offset + header_len
+    if payload_offset > len(raw):
+        raise ValueError("Truncated .npy header payload")
+    header_text = raw[offset:payload_offset].decode("latin1").strip()
+    try:
+        header = ast.literal_eval(header_text)
+    except (SyntaxError, ValueError) as exc:
+        raise ValueError(f"Malformed .npy header dict: {exc}") from exc
+    if not isinstance(header, dict):
+        raise ValueError("Expected dict in .npy header")
+    if header.get("fortran_order"):
+        raise ValueError("Fortran-ordered .npy routed_experts arrays are unsupported")
+    descr = str(header.get("descr", ""))
+    if descr not in _NPY_DTYPES:
+        raise ValueError(f"Unsupported .npy integer dtype for routed_experts: {descr!r}")
+    shape = header.get("shape")
+    if not isinstance(shape, tuple) or any(type(d) is not int or d < 0 for d in shape):
+        raise ValueError(f"Invalid .npy shape: {shape!r}")
+    _fmt_unit, itemsize = _NPY_DTYPES[descr]
+    count = math.prod(shape) if shape else 1
+    if len(raw) - payload_offset != count * itemsize:
+        raise ValueError(
+            f"Truncated or oversized .npy data: expected {count * itemsize} bytes, "
+            f"got {len(raw) - payload_offset}"
+        )
+    return shape, descr, payload_offset
+
+
+def decode_and_validate_routed_experts_npy_bytes(
+    routed_payload: str,
+    *,
+    prompt_tokens: int,
+    completion_tokens: int,
+    prompt_start: int = 0,
+    layout: MoERoutingLayout = GLM5_FLASH_LAYOUT,
+) -> tuple[tuple[int, int, int], str, bytes]:
+    """Fast C-level base64 + NumPy header/range validation returning raw ``.npy`` bytes.
+
+    Decodes base64 once and validates shape, dtype (forbidding uint8 when ``num_experts > 256``),
+    and ``0 <= id < num_experts`` in C via ``np.frombuffer`` with zero Python element loops.
+    """
+    if not isinstance(routed_payload, str) or not routed_payload:
+        raise VLLMRolloutError("Missing or empty routed_experts base64 payload")
+    try:
+        raw = binascii.a2b_base64(routed_payload, strict_mode=(len(routed_payload) <= 65536))
+    except Exception as exc:
+        raise VLLMRolloutError(f"Invalid base64 routed_experts payload: {exc}") from exc
+
+    try:
+        shape, descr, payload_offset = _parse_npy_header_fast(raw)
+    except ValueError as exc:
+        raise VLLMRolloutError(f"Invalid routed_experts .npy payload: {exc}") from exc
+    if len(shape) != 3:
+        raise VLLMRolloutError(f"Expected 3D routed_experts .npy array, got shape {shape}")
+    num_experts = layout.num_experts
+    if num_experts > 256 and descr in ("|u1", "<u1", ">u1", "u1"):
+        raise VLLMRolloutError(
+            f"routed_experts .npy dtype {descr!r} (uint8) cannot represent "
+            f"{num_experts} experts (>256); expected uint16 (<u2)"
+        )
+    validate_routed_experts_shape(
+        shape,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        prompt_start=prompt_start,
+        layout=layout,
+        require_full_sequence=(prompt_start == 0),
+    )
+
+    import numpy as np
+
+    arr = np.frombuffer(raw, dtype=np.dtype(descr), offset=payload_offset)
+    if arr.size > 0:
+        if np.issubdtype(arr.dtype, np.unsignedinteger):
+            arr_max = int(arr.max())
+            if arr_max >= num_experts:
+                raise VLLMRolloutError(
+                    f"routed_experts id {arr_max} out of range 0..{num_experts - 1}"
+                )
+        else:
+            arr_min = int(arr.min())
+            arr_max = int(arr.max())
+            if arr_min < 0 or arr_max >= num_experts:
+                bad_id = arr_min if arr_min < 0 else arr_max
+                raise VLLMRolloutError(
+                    f"routed_experts id {bad_id} out of range 0..{num_experts - 1}"
+                )
+    t_len, n_visits, topk = shape
+    return (t_len, n_visits, topk), descr, raw
 
 
 def decode_and_validate_routed_experts(
@@ -1128,23 +1239,35 @@ class VLLMRustClient:
             routed_dtype: str | None = None
             routed_path: str | None = None
             if return_routed_experts:
-                routed_shape, routed_dtype, nested_routed = decode_and_validate_routed_experts(
-                    routed_raw,
-                    prompt_tokens=len(prompt_ids),
-                    completion_tokens=len(token_ids),
-                    prompt_start=0,
-                    layout=self.config.layout,
-                )
-                if isinstance(routed_raw, str):
-                    npy_bytes = base64.b64decode(routed_raw.encode("ascii"))
-                    routed_b64 = routed_raw
-                else:
-                    npy_bytes = (
-                        encode_npy_bytes_u16(nested_routed)
-                        if self.config.layout.num_experts > 256
-                        else encode_npy_bytes_u8(nested_routed)
+                if isinstance(routed_raw, str) and ipc_root is not None:
+                    routed_shape, routed_dtype, npy_bytes = (
+                        decode_and_validate_routed_experts_npy_bytes(
+                            routed_raw,
+                            prompt_tokens=len(prompt_ids),
+                            completion_tokens=len(token_ids),
+                            prompt_start=0,
+                            layout=self.config.layout,
+                        )
                     )
-                    routed_b64 = base64.b64encode(npy_bytes).decode("ascii")
+                    routed_b64 = None
+                else:
+                    routed_shape, routed_dtype, nested_routed = decode_and_validate_routed_experts(
+                        routed_raw,
+                        prompt_tokens=len(prompt_ids),
+                        completion_tokens=len(token_ids),
+                        prompt_start=0,
+                        layout=self.config.layout,
+                    )
+                    if isinstance(routed_raw, str):
+                        npy_bytes = base64.b64decode(routed_raw.encode("ascii"))
+                        routed_b64 = routed_raw
+                    else:
+                        npy_bytes = (
+                            encode_npy_bytes_u16(nested_routed)
+                            if self.config.layout.num_experts > 256
+                            else encode_npy_bytes_u8(nested_routed)
+                        )
+                        routed_b64 = base64.b64encode(npy_bytes).decode("ascii")
                 if ipc_root is not None:
                     safe_tid = "".join(
                         ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in task_id

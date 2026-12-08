@@ -3284,3 +3284,226 @@ def test_p0_4_open_session_close_session_final_source_and_score_contract(
             node_resp["tasks"][0]["candidates"][0]["final_source"]
             == "import Mathlib\ntheorem target : 1 = 1 := rfl\n"
         )
+
+
+def test_p0_6_fast_routed_experts_npy_decode_under_15ms_and_per_turn_unlink(
+    tmp_path: Path,
+) -> None:
+    import base64
+    import io
+
+    from nlop.model_families import QWEN4_MOE_ADAPTER
+    from nlop.node_lora.vllm_rust_client import (
+        VLLMRolloutError,
+        VLLMRustClient,
+        VLLMRustClientConfig,
+        decode_and_validate_routed_experts_npy_bytes,
+    )
+
+    qwen4_layout = QWEN4_MOE_ADAPTER.default_moe_layout
+    assert qwen4_layout is not None
+
+    # Build a realistic [16384, 40, 8] uint16 .npy array and base64 payload
+    seq_len = 16384
+    arr_big = np.full((seq_len, 40, 8), fill_value=123, dtype=np.uint16)
+    buf = io.BytesIO()
+    np.save(buf, arr_big, allow_pickle=False)
+    npy_raw = buf.getvalue()
+    b64_big = base64.b64encode(npy_raw).decode("ascii")
+
+    # Warm up numpy import cleanly before timing pure C decode + validation
+    decode_and_validate_routed_experts_npy_bytes(
+        b64_big,
+        prompt_tokens=16380,
+        completion_tokens=5,
+        layout=qwen4_layout,
+    )
+
+    # Measure steady-state C decode time (best of 3 runs to avoid OS page-fault / GC jitter)
+    timings_ms: list[float] = []
+    shape: tuple[int, int, int] = (0, 0, 0)
+    descr = ""
+    decoded_bytes = b""
+    for _ in range(3):
+        t0 = time.perf_counter()
+        shape, descr, decoded_bytes = decode_and_validate_routed_experts_npy_bytes(
+            b64_big,
+            prompt_tokens=16380,
+            completion_tokens=5,
+            layout=qwen4_layout,
+        )
+        timings_ms.append((time.perf_counter() - t0) * 1000.0)
+    elapsed_ms = min(timings_ms)
+    assert shape == (seq_len, 40, 8)
+    assert descr == "<u2"
+    assert decoded_bytes == npy_raw
+    assert elapsed_ms < 15.0, f"Expected < 15ms C decode, got {elapsed_ms:.2f}ms ({timings_ms})"
+
+    # Negative validation: out-of-range expert ID, uint8 dtype when >256 experts, bad shape
+    bad_id_arr = np.zeros((16, 40, 8), dtype=np.uint16)
+    bad_id_arr[0, 0, 0] = 999
+    bad_id_buf = io.BytesIO()
+    np.save(bad_id_buf, bad_id_arr, allow_pickle=False)
+    with pytest.raises(VLLMRolloutError, match="out of range"):
+        decode_and_validate_routed_experts_npy_bytes(
+            base64.b64encode(bad_id_buf.getvalue()).decode("ascii"),
+            prompt_tokens=10,
+            completion_tokens=7,
+            layout=qwen4_layout,
+        )
+
+    import dataclasses
+
+    over256_layout = dataclasses.replace(qwen4_layout, num_experts=512)
+    u8_arr = np.zeros((16, 40, 8), dtype=np.uint8)
+    u8_buf = io.BytesIO()
+    np.save(u8_buf, u8_arr, allow_pickle=False)
+    with pytest.raises(VLLMRolloutError, match="uint8"):
+        decode_and_validate_routed_experts_npy_bytes(
+            base64.b64encode(u8_buf.getvalue()).decode("ascii"),
+            prompt_tokens=10,
+            completion_tokens=7,
+            layout=over256_layout,
+        )
+
+    with pytest.raises(VLLMRolloutError, match="length|shape"):
+        decode_and_validate_routed_experts_npy_bytes(
+            b64_big,
+            prompt_tokens=100,
+            completion_tokens=5,
+            layout=qwen4_layout,
+        )
+
+    # VLLMRustClient.generate_task with ipc_root writes .npy directly and keeps routed_experts_b64=None
+    small_arr = np.full((11, 40, 8), fill_value=7, dtype=np.uint16)
+    small_buf = io.BytesIO()
+    np.save(small_buf, small_arr, allow_pickle=False)
+    small_b64 = base64.b64encode(small_buf.getvalue()).decode("ascii")
+
+    def _fake_transport(
+        _method: str, _url: str, _headers: dict[str, str], _body: bytes | None, _timeout: float
+    ) -> tuple[int, bytes]:
+        import json
+
+        resp = {
+            "id": "cmpl-1",
+            "prompt_token_ids": [1, 2, 3, 4, 5, 6, 7, 8],
+            "choices": [
+                {
+                    "text": "done",
+                    "token_ids": [20, 21, 22, 23],
+                    "finish_reason": "stop",
+                    "logprobs": {"content": [{"logprob": -0.1}] * 4},
+                    "routed_experts": small_b64,
+                }
+            ],
+            "usage": {"completion_tokens": 4},
+        }
+        return 200, json.dumps(resp).encode("utf-8")
+
+    ipc_dir = tmp_path / "rust_ipc"
+    ipc_dir.mkdir(parents=True, exist_ok=True)
+    client = VLLMRustClient(
+        VLLMRustClientConfig(
+            base_url="http://127.0.0.1:8000",
+            base_model="dummy-qwen4",
+            model_family="qwen4_moe",
+            layout=qwen4_layout,
+        ),
+        transport=_fake_transport,
+    )
+    gen_res = client.generate_task(
+        {"task_id": "t0", "prompt_token_ids": [1, 2, 3, 4, 5, 6, 7, 8]},
+        adapter_name=None,
+        group_size=1,
+        policy_version=0,
+        step=1,
+        max_tokens=16,
+        temperature=1.0,
+        top_p=1.0,
+        top_k=-1,
+        reasoning_effort="high",
+        clear_thinking=True,
+        stop_token_ids=[248046],
+        return_routed_experts=True,
+        routed_ipc_dir=ipc_dir,
+    )
+    cand = gen_res["candidates"][0]
+    assert cand["routed_experts_b64"] is None
+    assert cand["routed_experts_path"] is not None
+    assert np.array_equal(np.load(cand["routed_experts_path"]), small_arr)
+
+    # Multi-turn merge_multiturn_routed_experts unlinks intermediate per-turn .npy files while
+    # preserving single-turn .npy files and the merged .npy output
+    tok = _DummyTokenizer()
+    per_turn_paths: list[Path] = []
+
+    class _ToolExec:
+        def execute_tool(self, **_kwargs: Any) -> dict[str, Any]:
+            return {"ok": True, "output": "ok", "done": False}
+
+    def _rollout_turn_2t(req_payload: dict[str, Any], _ep_idx: int, _ep_url: str) -> dict[str, Any]:
+        entry = req_payload["tasks"][0]
+        pids = list(entry.get("expected_prompt_token_ids") or [1, 2, 3])
+        toks = [30, 31, 32, 33]
+        is_cont = "::s0t0" not in entry["task_id"]
+        raw = "done" if is_cont else '<tool_call>{"name": "bash", "arguments": {}}</tool_call>'
+        arr = np.full((len(pids) + len(toks) - 1, 2, 2), fill_value=3, dtype=np.uint16)
+        p = tmp_path / "mt_unlink" / f"turn_{len(per_turn_paths)}.npy"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        np.save(p, arr)
+        per_turn_paths.append(p)
+        return {
+            "prompt_token_ids": pids,
+            "candidate": {
+                "candidate_id": f"{entry['task_id']}-c0",
+                "token_ids": toks,
+                "old_logprobs": [-0.1] * len(toks),
+                "raw_text": raw,
+                "finish_reason": "stop",
+                "truncated": False,
+                "routed_experts_path": str(p),
+                "routed_experts_shape": list(arr.shape),
+            },
+            "elapsed_seconds": 0.005,
+            "output_tokens": len(toks),
+        }
+
+    mt_resp = vllm_train.run_async_per_rollout_step(
+        rollout_turn_fn=_rollout_turn_2t,
+        tool_executor=_ToolExec(),
+        tokenize_fn=lambda s: tok(s)["input_ids"],
+        global_step=1,
+        policy_version=0,
+        active_vllm_dir=None,
+        step_prompts=[
+            {
+                "id": "t_unlink",
+                "prompt_text": "solve",
+                "vllm_prompt": "<user>solve</user>\n<assistant>",
+                "prompt_ids": [1, 2, 3],
+                "prefilled_open": False,
+                "prefilled_text": False,
+                "image_path": None,
+                "image_paths": [],
+            }
+        ],
+        reasoning_effort="high",
+        group_size=1,
+        seed=5,
+        r3_mode="replay",
+        step_ipc_dir=tmp_path / "mt_unlink",
+        temperature=1.0,
+        top_p=1.0,
+        top_k=-1,
+        max_tokens=32,
+        max_length=256,
+        max_turns=3,
+        rollout_concurrency=1,
+        family="qwen4_moe",
+        processor=tok,
+    )
+    assert len(per_turn_paths) == 2
+    assert all(not p.exists() for p in per_turn_paths)
+    merged_out = Path(mt_resp["tasks"][0]["candidates"][0]["routed_experts_path"])
+    assert merged_out.is_file()
