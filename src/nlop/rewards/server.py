@@ -673,7 +673,43 @@ class _RewardService:
         if entry is None:
             return {"ok": True, "session_id": sid, "closed": False}
 
-        with entry.lock:
+        # Best-effort cooperative abort before waiting on entry.lock so wedged tool
+        # executions (e.g. blocked Lean REPLs) can unwind without freezing /close_session.
+        seen_abort_owners: set[int] = set()
+        for owner in (self.tool_executor, self.scorer, getattr(self, "evaluator", None)):
+            if owner is None or id(owner) in seen_abort_owners:
+                continue
+            seen_abort_owners.add(id(owner))
+            abort_fn = getattr(owner, "abort_session", None)
+            if callable(abort_fn):
+                try:
+                    abort_fn(sid)
+                except Exception:  # noqa: BLE001
+                    pass
+
+        acquired = entry.lock.acquire(timeout=2.0)
+        if not acquired:
+
+            def _deferred_close() -> None:
+                with entry.lock:
+                    if not entry.closed:
+                        entry.closed = True
+                        try:
+                            self._invoke_close_session_fn(entry)
+                        except Exception:  # noqa: BLE001
+                            with self._stats_lock:
+                                self._measurement_faults += 1
+                with self._sessions_lock:
+                    self._sessions.pop(sid, None)
+
+            threading.Thread(
+                target=_deferred_close,
+                name=f"nlop-close-session-{sid[:32]}",
+                daemon=True,
+            ).start()
+            return {"ok": True, "session_id": sid, "closed": True, "deferred": True}
+
+        try:
             if entry.closed:
                 return {"ok": True, "session_id": sid, "closed": False}
             entry.closed = True
@@ -691,6 +727,8 @@ class _RewardService:
                     f"close_session hook failed ({type(exc).__name__}): {exc}",
                     details={"session_id": sid, "exception_type": type(exc).__name__},
                 ) from exc
+        finally:
+            entry.lock.release()
         resp: dict[str, Any] = {"ok": True, "session_id": sid, "closed": True}
         if isinstance(hook_result, Mapping):
             for k, v in hook_result.items():

@@ -2887,12 +2887,20 @@ def test_fsdp_grpo_move2a_eff_max_response_and_move3c_prefetch_order() -> None:
     tree = ast.parse(src)
     funcs = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
     exp_fn = funcs["experiment"]
+    step_fn = funcs["_run_rank0_rollout_score_and_prefetch_step"]
     exp_src = ast.unparse(exp_fn)
     assert "resolve_eff_max_response_tokens(args)" in exp_src
 
+    exp_enq_lines = [
+        node.lineno
+        for node in ast.walk(exp_fn)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "prefetcher.enqueue"
+    ]
+    assert len(exp_enq_lines) == 1
+
     acc_lines = []
     enq_lines = []
-    for node in ast.walk(exp_fn):
+    for node in ast.walk(step_fn):
         if isinstance(node, ast.Call):
             fn_name = ast.unparse(node.func)
             if fn_name == "accumulate_cispo_resample_step":
@@ -2902,6 +2910,7 @@ def test_fsdp_grpo_move2a_eff_max_response_and_move3c_prefetch_order() -> None:
     assert len(acc_lines) == 1
     assert len(enq_lines) == 2
     assert min(enq_lines) < acc_lines[0] < max(enq_lines)
+    assert "not prefetcher.has_inflight" in ast.unparse(step_fn)
 
 
 def test_p0_2_and_p0_7_fsdp_grpo_metrics_z_pos_z_neg_and_checkpoint_path() -> None:

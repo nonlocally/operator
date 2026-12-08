@@ -2921,25 +2921,36 @@ def test_async_rollout_logs_pool_wall_clock_and_enqueues_prefetch_after_resample
         rel=0.05,
     )
 
-    # Verify both vllm_train.py and fsdp_grpo.py enqueue next step AFTER accumulate_cispo_resample_step
-    for mod_path in (Path(vllm_train.__file__), Path(fsdp_grpo.__file__)):
+    # Verify both vllm_train.py and fsdp_grpo.py enqueue step+1 BEFORE accumulate_cispo_resample_step
+    # (for A3 overlap) and guard post-resample cursor commit/enqueue with `not prefetcher.has_inflight`.
+    for mod_path, helper_name in (
+        (Path(vllm_train.__file__), "experiment"),
+        (Path(fsdp_grpo.__file__), "_run_rank0_rollout_score_and_prefetch_step"),
+    ):
         src = mod_path.read_text(encoding="utf-8")
         tree = ast.parse(src)
         funcs = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
         exp_fn = funcs["experiment"]
+        step_fn = funcs[helper_name]
+        exp_enq_lines = [
+            node.lineno
+            for node in ast.walk(exp_fn)
+            if isinstance(node, ast.Call) and ast.unparse(node.func) == "prefetcher.enqueue"
+        ]
+        assert len(exp_enq_lines) >= 1
         acc_lines = []
-        enq_lines = []
-        for node in ast.walk(exp_fn):
+        step_enq_lines = []
+        for node in ast.walk(step_fn):
             if isinstance(node, ast.Call):
                 call_src = ast.unparse(node.func)
                 if call_src == "accumulate_cispo_resample_step":
                     acc_lines.append(node.lineno)
                 elif call_src == "prefetcher.enqueue":
-                    enq_lines.append(node.lineno)
+                    step_enq_lines.append(node.lineno)
         assert len(acc_lines) == 1
-        # Expect 2 prefetcher.enqueue calls: initial pre-loop enqueue (before) and step+1 enqueue (after resample)
-        assert len(enq_lines) == 2
-        assert min(enq_lines) < acc_lines[0] < max(enq_lines)
+        # Expect early pre-scoring enqueue (before resample) and guarded fallback enqueue (after resample)
+        assert min(step_enq_lines) < acc_lines[0] < max(step_enq_lines)
+        assert "not prefetcher.has_inflight" in ast.unparse(step_fn)
 
 
 def test_p0_2_sign_preservation_theorem_exhaustive_g8() -> None:
@@ -3510,3 +3521,476 @@ def test_p0_6_fast_routed_experts_npy_decode_under_15ms_and_per_turn_unlink(
     assert all(not p.exists() for p in per_turn_paths)
     merged_out = Path(mt_resp["tasks"][0]["candidates"][0]["routed_experts_path"])
     assert merged_out.is_file()
+
+
+def test_a1_tool_http_client_close_session_timeout_and_concurrent_straggler_close(
+    tmp_path: Path,
+):
+    import json
+
+    recorded_timeouts: list[tuple[str, float]] = []
+
+    def _mock_transport(
+        _method: str, url: str, _headers: dict[str, str], _body: bytes | None, timeout: float
+    ) -> tuple[int, bytes]:
+        recorded_timeouts.append((url.rsplit("/", 1)[-1], timeout))
+        if url.endswith("/close_session"):
+            return 200, json.dumps({"ok": True, "closed": True}).encode("utf-8")
+        return 200, json.dumps({"ok": True, "output": "ok", "done": False}).encode("utf-8")
+
+    cli_long = vllm_train.ToolHTTPClient(
+        "http://127.0.0.1:8765", timeout=120.0, transport=_mock_transport
+    )
+    cli_long.execute_tool(tool_name="echo", args={}, task_id="t0", turn=0, session_id="s1")
+    assert cli_long.close_session("s1") == {"ok": True, "closed": True}
+
+    cli_short = vllm_train.ToolHTTPClient(
+        "http://127.0.0.1:8765", timeout=2.5, transport=_mock_transport
+    )
+    assert cli_short.close_session("s2") == {"ok": True, "closed": True}
+    assert recorded_timeouts == [
+        ("execute_tool", 120.0),
+        ("close_session", 5.0),
+        ("close_session", 2.5),
+    ]
+
+    # Straggler cutoff closes lingering active sessions concurrently in daemon threads
+    open_calls = 0
+    close_started = threading.Event()
+    close_threads_finished: list[float] = []
+    close_lock = threading.Lock()
+    slow_entered = 0
+    slow_started = threading.Event()
+    slow_release = threading.Event()
+
+    class _SlowCloseTool:
+        def open_session(
+            self, *, task_id: str, session_id: str | None = None, metadata: Any = None
+        ):
+            del metadata
+            nonlocal open_calls
+            with close_lock:
+                open_calls += 1
+            return session_id or f"{task_id}-sid-{open_calls}"
+
+        def execute_tool(self, **_kwargs: Any) -> dict[str, Any]:
+            return {"ok": True, "output": "ok", "done": False}
+
+        def close_session(self, session_id: str) -> dict[str, Any]:
+            if session_id.startswith("t1"):
+                close_started.set()
+                time.sleep(0.25)
+                with close_lock:
+                    close_threads_finished.append(time.monotonic())
+            return {"ok": True, "closed": True}
+
+    tok = _DummyTokenizer()
+
+    def _rollout_turn(req_payload: dict[str, Any], _ep_idx: int, _ep_url: str) -> dict[str, Any]:
+        nonlocal slow_entered
+        entry = req_payload["tasks"][0]
+        tid = entry["task_id"]
+        if "slow" in str(entry.get("prompt_text", "")) or "t1" in tid:
+            with close_lock:
+                slow_entered += 1
+                if slow_entered >= 2:
+                    slow_started.set()
+            slow_release.wait(timeout=2.0)
+        else:
+            slow_started.wait(timeout=1.0)
+        return {
+            "prompt_token_ids": list(entry.get("expected_prompt_token_ids") or [1, 2, 3]),
+            "candidate": {
+                "candidate_id": f"{tid}-c0",
+                "token_ids": [20, 21, 22],
+                "old_logprobs": [-0.1, -0.1, -0.1],
+                "raw_text": "done",
+                "finish_reason": "stop",
+                "truncated": False,
+            },
+            "elapsed_seconds": 0.005,
+            "output_tokens": 3,
+        }
+
+    t0 = time.monotonic()
+    try:
+        out = vllm_train.run_async_per_rollout_step(
+            rollout_turn_fn=_rollout_turn,
+            tool_executor=_SlowCloseTool(),
+            tokenize_fn=lambda s: tok(s)["input_ids"],
+            global_step=1,
+            policy_version=0,
+            active_vllm_dir=None,
+            step_prompts=[
+                {
+                    "id": "t0",
+                    "prompt_text": "fast",
+                    "vllm_prompt": "<user>fast</user>\n<assistant>",
+                    "prompt_ids": [1, 2, 3],
+                    "prefilled_open": False,
+                    "prefilled_text": False,
+                },
+                {
+                    "id": "t1",
+                    "prompt_text": "slow",
+                    "vllm_prompt": "<user>slow</user>\n<assistant>",
+                    "prompt_ids": [1, 2, 3],
+                    "prefilled_open": False,
+                    "prefilled_text": False,
+                },
+            ],
+            reasoning_effort="low",
+            group_size=2,
+            seed=11,
+            r3_mode="off",
+            step_ipc_dir=tmp_path / "straggler_ipc",
+            temperature=1.0,
+            top_p=1.0,
+            top_k=-1,
+            max_tokens=16,
+            max_length=128,
+            max_turns=2,
+            rollout_concurrency=4,
+            straggler_cutoff=0.5,
+            straggler_grace_seconds=0.05,
+        )
+        wall = time.monotonic() - t0
+    finally:
+        slow_release.set()
+
+    # Wait briefly for slow daemon close threads to prove concurrent execution (<0.50s sequential)
+    deadline = time.monotonic() + 2.0
+    while len(close_threads_finished) < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    assert slow_started.is_set()
+    assert close_started.is_set()
+    # Both straggler closes blocked 0.25s each; non-blocking daemon dispatch returns fast
+    assert wall < 0.25, f"Straggler close blocked caller thread: {wall:.3f}s"
+    assert len(out["tasks"]) == 2
+
+
+def test_a2_parallel_score_task_candidates_preserves_order_and_fault_semantics():
+    import nlop.rewards.protocol as reward_proto
+
+    step_prompts = [
+        {"id": f"t{i}", "prompt_text": f"p{i}", "prompt_ids": [1, 2], "level": i} for i in range(4)
+    ]
+    vllm_tasks = [
+        {
+            "task_id": f"t{i}",
+            "prompt_token_ids": [1, 2],
+            "candidates": [
+                {
+                    "candidate_id": f"t{i}-c0",
+                    "token_ids": [10, 11],
+                    "assistant_mask": [1, 1],
+                    "old_logprobs": [-0.2, -0.3],
+                    "final_text": "ok",
+                    "truncated": False,
+                    "stop_reason": "stop",
+                },
+                {
+                    "candidate_id": f"t{i}-c1",
+                    "token_ids": [12, 13],
+                    "assistant_mask": [1, 1],
+                    "old_logprobs": [-0.2, -0.3],
+                    "final_text": "bad",
+                    "truncated": False,
+                    "stop_reason": "stop",
+                },
+            ],
+        }
+        for i in range(4)
+    ]
+
+    eval_id = "a" * 64
+
+    class _ParallelSlowScorer:
+        def score_batch(
+            self,
+            candidates: list[RewardCandidate],
+            *,
+            task_id: str | None = None,
+            step: int | None = None,
+            policy_version: int | None = None,
+        ) -> RewardBatchResult:
+            del task_id, step, policy_version
+            # Reverse sleep delays so completion order is scrambled (t3 finishes first, t0 last)
+            idx = int(candidates[0].task_id[1:])
+            time.sleep(0.18 if idx == 0 else 0.14 if idx == 1 else 0.10)
+            if idx == 1:
+                raise reward_proto.RewardMeasurementFault("control", "ctrl fault on t1")
+            results = tuple(
+                RewardCandidateResult(
+                    candidate_id=c.candidate_id,
+                    reward=1.0 if c.candidate_id.endswith("-c0") else 0.0,
+                    passed=bool(c.candidate_id.endswith("-c0")),
+                    status="ok",
+                )
+                for c in candidates
+            )
+            return RewardBatchResult(
+                evaluator_identity=eval_id,
+                results=results,
+                controls_passed=True,
+                request_id="req-a2",
+                request_sha256="sha-a2",
+                provenance={"source": "unit-test"},
+            )
+
+    t0 = time.perf_counter()
+    scored_pack = vllm_train.score_and_group_vllm_rollouts(
+        step_prompts=step_prompts,
+        vllm_tasks=vllm_tasks,
+        reward_backend=_ParallelSlowScorer(),
+        global_step=1,
+        policy_version=0,
+        advantage_norm="dr_grpo",
+        on_control_fault="exclude",
+        max_consecutive_control_faults=3,
+        identity_box={"evaluator_identity": eval_id},
+        consecutive_control_faults=0,
+        loss_mode="cispo",
+        straggler_cutoff=1.0,
+    )
+    elapsed = time.perf_counter() - t0
+    # 4 tasks * 0.10-0.18s sequentially would take >= 0.52s; ThreadPoolExecutor finishes in ~0.2s
+    assert elapsed < 0.35, f"Expected parallel scoring across tasks, took {elapsed:.3f}s"
+    assert [s["task_id"] for s in scored_pack["task_summaries"]] == ["t0", "t2", "t3"]
+    assert [e["task_id"] for e in scored_pack["excluded_fault_tasks"]] == ["t1"]
+    assert [it[0]["id"] for it in scored_pack["valid_items"]] == [
+        "t0",
+        "t0",
+        "t2",
+        "t2",
+        "t3",
+        "t3",
+    ]
+
+
+def test_a2_a3_early_prefetch_enqueue_t_score_isolation_and_cli_flags(tmp_path: Path):
+    # Verify CLI flags --curriculum-jsonl, --ple-cpu-offload, --staging-keep-last, --save-every,
+    # and --vllm-allow-non-loopback propagation into VLLMRustClientConfig
+    parsed = fsdp_grpo.arguments(
+        [
+            "--model",
+            "dummy-model",
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--data-dir",
+            str(tmp_path / "data"),
+            "--curriculum-jsonl",
+            str(tmp_path / "cur.jsonl"),
+            "--ple-cpu-offload",
+            "--staging-keep-last",
+            "5",
+            "--save-every",
+            "5",
+            "--vllm-allow-non-loopback",
+        ]
+    )
+    assert parsed.curriculum_jsonl == tmp_path / "cur.jsonl"
+    assert parsed.ple_cpu_offload is True
+    assert parsed.staging_keep_last == 5
+    assert parsed.save_every == 5
+    assert parsed.vllm_allow_non_loopback is True
+    cfg_remote = fsdp_grpo._build_vllm_rust_client_config(
+        parsed,
+        base_url="http://10.0.0.5:8000",
+        base_model="dummy-model",
+        model_family="qwen4_moe",
+        layout=None,
+    )
+    assert cfg_remote.allow_non_loopback is True
+    parsed_local = fsdp_grpo.arguments(
+        [
+            "--model",
+            "dummy-model",
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--data-dir",
+            str(tmp_path / "data"),
+        ]
+    )
+    with pytest.raises(ValueError, match="non-loopback"):
+        fsdp_grpo._build_vllm_rust_client_config(
+            parsed_local,
+            base_url="http://10.0.0.5:8000",
+            base_model="dummy-model",
+            model_family="qwen4_moe",
+            layout=None,
+        )
+
+    rows = [{"id": f"row-{i}"} for i in range(8)]
+    cursor_state: dict[str, Any] = {
+        "policy_version": 0,
+        "curriculum_cursor": 0,
+        "curriculum_order": list(range(len(rows))),
+        "epoch": 0,
+    }
+    observed_events: list[tuple[str, Any]] = []
+    inflight_during_scoring: list[bool] = []
+    inflight_step_during_scoring: list[int | None] = []
+    rollout_entered_step2 = threading.Event()
+
+    def _run_rollout(
+        step_num: int,
+        pv: int,
+        vllm_dir: Path | None,
+        adapter_name: str | None,
+        step_rows: list[dict[str, Any]],
+        round_idx: int = 0,
+    ) -> dict[str, Any]:
+        del pv, vllm_dir, adapter_name
+        observed_events.append(("rollout", step_num, round_idx, [r["id"] for r in step_rows]))
+        if step_num == 2 and round_idx == 0:
+            rollout_entered_step2.set()
+            time.sleep(0.05)
+        if round_idx > 0:
+            # Resample rollout sleeps 0.25s: A2 must NOT count this in t_score!
+            time.sleep(0.25)
+        return {
+            "step_prompts": [{"id": r["id"]} for r in step_rows],
+            "vllm_resp": {
+                "tasks": [{"task_id": r["id"], "candidates": []} for r in step_rows],
+                "elapsed_seconds": 0.25 if round_idx > 0 else 0.1,
+                "throughput_tok_per_s": 100.0,
+            },
+            "step_ipc_dir": tmp_path / f"ipc_s{step_num}_r{round_idx}",
+        }
+
+    prefetcher = vllm_train.AsyncBatchPrefetcher(
+        curriculum_rows=rows,
+        initial_cursor_state=cursor_state,
+        batch_tasks=2,
+        seed=42,
+        rollout_fn=_run_rollout,
+    )
+    try:
+        prefetcher.enqueue(
+            global_step=1,
+            policy_version=0,
+            vllm_dir=tmp_path / "v0",
+            adapter_name="policy-v000000",
+        )
+
+        def _collect_valid_step_items(
+            *,
+            step_prompts: list[dict[str, Any]],
+            vllm_tasks: list[dict[str, Any]],
+            global_step: int,
+            policy_version: int,
+            consecutive_control_faults: int,
+            **_kwargs: Any,
+        ) -> dict[str, Any]:
+            del vllm_tasks, policy_version
+            observed_events.append(("score", global_step, [p["id"] for p in step_prompts]))
+            inflight_during_scoring.append(prefetcher.has_inflight)
+            inflight_step_during_scoring.append(
+                prefetcher._inflight["global_step"] if prefetcher._inflight is not None else None
+            )
+            time.sleep(0.02)
+            # Trigger 1 resample on initial call of step 1 (call 1) and initial call of step 2 (call 3)
+            has_mix = 0 if len(inflight_during_scoring) in (1, 3) else 1
+            return {
+                "valid_items": (
+                    [
+                        (
+                            {"prompt_id": step_prompts[0]["id"]},
+                            {"token_ids": [1, 2], "assistant_mask": [1, 1], "rollout_mask": 1.0},
+                            1.0,
+                        )
+                    ]
+                    if has_mix
+                    else []
+                ),
+                "nonzero_var_groups": has_mix,
+                "dropped_zero_var_groups": 1 - has_mix,
+                "valid_groups": 1,
+                "valid_ok_count": 1 if has_mix else 0,
+                "trunc_count": 0,
+                "total_cands": 1,
+                "infra_excluded_count": 0,
+                "all_rewards": [1.0 if has_mix else 0.0],
+                "all_passed": [bool(has_mix)],
+                "mean_reward": 1.0 if has_mix else 0.0,
+                "pass_rate": 1.0 if has_mix else 0.0,
+                "truncation_rate": 0.0,
+                "mean_metrics": {},
+                "z_pos": 2.0 if has_mix else 0.0,
+                "z_neg": 0.0,
+                "global_active_tokens": 2.0 if has_mix else 0.0,
+                "excluded_fault_tasks": [],
+                "straggler_excluded_tasks": [],
+                "task_summaries": [],
+                "consecutive_control_faults": consecutive_control_faults,
+                "metrics": {},
+            }
+
+        step1_out = fsdp_grpo._run_rank0_rollout_score_and_prefetch_step(
+            prefetcher=prefetcher,
+            curriculum_rows=rows,
+            cursor_state=cursor_state,
+            global_step=1,
+            target_end_step=2,
+            stop_requested=False,
+            active_vllm_dir=tmp_path / "v0",
+            active_adapter_name="policy-v000000",
+            batch_tasks=2,
+            seed=42,
+            staging_dir=tmp_path / "staging",
+            staging_keep_last=2,
+            loss_mode="cispo",
+            min_mixed_groups=1,
+            max_resample_rounds=1,
+            consecutive_control_faults=0,
+            run_rollout_fn=_run_rollout,
+            collect_valid_step_items_fn=_collect_valid_step_items,
+            collect_kwargs={},
+        )
+
+        # A3: step 2 enqueue happened BEFORE scoring step 1, and remained inflight across resample
+        assert inflight_during_scoring == [True, True]
+        assert inflight_step_during_scoring == [2, 2]
+        assert rollout_entered_step2.wait(timeout=1.0)
+        assert prefetcher.has_inflight is True
+        # Step 1 committed only step 1's rows (row-0, row-1); did NOT clobber step 2's inflight cursor!
+        assert cursor_state["curriculum_cursor"] == 2
+        assert step1_out["resample_rounds_used"] == 1
+        # A2: t_score excludes the 0.25s resample rollout sleep (~0.04s vs >= 0.25s)
+        assert step1_out["t_score"] < 0.15, f"t_score leaked rollout time: {step1_out['t_score']}"
+        assert math.isclose(step1_out["t_roll"], 0.35, rel_tol=1e-6)
+
+        # Step 2 (target_end_step): no further step enqueued, not prefetcher.has_inflight lets
+        # resample cursor advance cleanly onto cursor_state.
+        step2_out = fsdp_grpo._run_rank0_rollout_score_and_prefetch_step(
+            prefetcher=prefetcher,
+            curriculum_rows=rows,
+            cursor_state=cursor_state,
+            global_step=2,
+            target_end_step=2,
+            stop_requested=False,
+            active_vllm_dir=tmp_path / "v0",
+            active_adapter_name="policy-v000000",
+            batch_tasks=2,
+            seed=42,
+            staging_dir=tmp_path / "staging",
+            staging_keep_last=2,
+            loss_mode="cispo",
+            min_mixed_groups=1,
+            max_resample_rounds=1,
+            consecutive_control_faults=0,
+            run_rollout_fn=_run_rollout,
+            collect_valid_step_items_fn=_collect_valid_step_items,
+            collect_kwargs={},
+        )
+        assert step2_out["resample_rounds_used"] == 1
+        assert prefetcher.has_inflight is False
+        # Step 2 (target_end_step) committed step 2 (2), step 1 resample (2), and step 2 resample (2) -> 8
+        assert cursor_state["curriculum_cursor"] == 8
+        assert cursor_state["epoch"] == 0
+        assert step2_out["t_score"] < 0.15
+        assert math.isclose(step2_out["t_roll"], 0.35, rel_tol=1e-6)
+    finally:
+        prefetcher.close(wait=True)

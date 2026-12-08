@@ -533,3 +533,131 @@ def test_normalize_tool_request_session_id_and_inprocess_backend_helpers():
         assert backend.close_session(sid)["closed"] is True
         assert srv.active_session_count == 0
     srv.close()
+
+
+def test_close_session_aborts_owner_and_defers_after_lock_timeout():
+    abort_calls: list[str] = []
+    close_calls: list[str] = []
+
+    class _AbortableTool:
+        def __init__(self) -> None:
+            self.entered = threading.Event()
+            self.release = threading.Event()
+
+        def abort_session(self, sid: str) -> None:
+            abort_calls.append(sid)
+            self.release.set()
+
+        def execute_tool(
+            self,
+            tool_name: str,
+            args: dict[str, Any],
+            task_id: str,
+            turn: int,
+            session_id: str | None = None,
+        ) -> dict[str, Any]:
+            self.entered.set()
+            assert self.release.wait(timeout=5.0)
+            return {"ok": True, "output": f"{tool_name}:{session_id}", "done": False}
+
+        def close_session(self, session_id: str, state: Any = None) -> dict[str, Any]:
+            close_calls.append(session_id)
+            return {"closed": True}
+
+    abortable = _AbortableTool()
+    srv1 = RewardServer(
+        _simple_scorer,
+        controls=_ok_controls(),
+        tool_executor=abortable,
+    )
+    sid1 = srv1.open_session({"task_id": "t-abort"})["session_id"]
+
+    def _run_tool1() -> None:
+        srv1.execute_tool(
+            {
+                "tool_name": "lean_check",
+                "args": {},
+                "task_id": "t-abort",
+                "turn": 0,
+                "session_id": sid1,
+            }
+        )
+
+    t1 = threading.Thread(target=_run_tool1, daemon=True)
+    t1.start()
+    assert abortable.entered.wait(timeout=2.0)
+
+    t_close0 = time.monotonic()
+    res1 = srv1.close_session({"session_id": sid1})
+    elapsed1 = time.monotonic() - t_close0
+    assert elapsed1 < 1.0
+    assert res1 == {"ok": True, "session_id": sid1, "closed": True}
+    assert abort_calls == [sid1]
+    assert close_calls == [sid1]
+    t1.join(timeout=2.0)
+    srv1.close()
+
+    # Case 2: broken abort_session + wedged tool holding entry.lock > 2.0s triggers deferred close
+    wedged_entered = threading.Event()
+    wedged_release = threading.Event()
+    deferred_closed = threading.Event()
+    wedged_abort_calls: list[str] = []
+
+    class _WedgedTool:
+        def abort_session(self, sid: str) -> None:
+            wedged_abort_calls.append(sid)
+            raise RuntimeError("abort ignored")
+
+        def execute_tool(
+            self,
+            tool_name: str,
+            args: dict[str, Any],
+            task_id: str,
+            turn: int,
+            session_id: str | None = None,
+        ) -> dict[str, Any]:
+            wedged_entered.set()
+            assert wedged_release.wait(timeout=5.0)
+            return {"ok": True, "output": "done", "done": False}
+
+        def close_session(self, session_id: str, state: Any = None) -> dict[str, Any]:
+            close_calls.append(session_id)
+            deferred_closed.set()
+            return {"closed": True}
+
+    srv2 = RewardServer(
+        _simple_scorer,
+        controls=_ok_controls(),
+        tool_executor=_WedgedTool(),
+    )
+    sid2 = srv2.open_session({"task_id": "t-wedge"})["session_id"]
+
+    def _run_tool2() -> None:
+        srv2.execute_tool(
+            {
+                "tool_name": "lean_check",
+                "args": {},
+                "task_id": "t-wedge",
+                "turn": 0,
+                "session_id": sid2,
+            }
+        )
+
+    t2 = threading.Thread(target=_run_tool2, daemon=True)
+    t2.start()
+    assert wedged_entered.wait(timeout=2.0)
+
+    t_close2 = time.monotonic()
+    res2 = srv2.close_session({"session_id": sid2})
+    elapsed2 = time.monotonic() - t_close2
+    assert 1.9 <= elapsed2 < 2.6
+    assert res2 == {"ok": True, "session_id": sid2, "closed": True, "deferred": True}
+    assert wedged_abort_calls == [sid2]
+    assert srv2.active_session_count == 0
+    assert not deferred_closed.is_set()
+
+    wedged_release.set()
+    t2.join(timeout=2.0)
+    assert deferred_closed.wait(timeout=2.0)
+    assert sid2 in close_calls
+    srv2.close()

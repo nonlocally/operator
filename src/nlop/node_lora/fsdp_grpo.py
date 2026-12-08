@@ -2140,6 +2140,188 @@ def _resolve_resume_lora_targets(
 # ---------------------------------------------------------------------------
 
 
+def _build_vllm_rust_client_config(
+    args: argparse.Namespace,
+    *,
+    base_url: str,
+    base_model: str,
+    model_family: str,
+    layout: Any,
+) -> VLLMRustClientConfig:
+    return VLLMRustClientConfig(
+        base_url=base_url,
+        base_model=base_model,
+        timeout_seconds=args.vllm_timeout,
+        allow_non_loopback=bool(getattr(args, "vllm_allow_non_loopback", False)),
+        model_family=model_family,
+        layout=layout,
+        max_concurrency=args.rollout_concurrency,
+    )
+
+
+def _run_rank0_rollout_score_and_prefetch_step(
+    *,
+    prefetcher: AsyncBatchPrefetcher | None,
+    curriculum_rows: Sequence[Mapping[str, Any]],
+    cursor_state: dict[str, Any],
+    global_step: int,
+    target_end_step: int,
+    stop_requested: bool,
+    active_vllm_dir: Path | None,
+    active_adapter_name: str | None,
+    batch_tasks: int,
+    seed: int,
+    staging_dir: Path,
+    staging_keep_last: int,
+    loss_mode: str,
+    min_mixed_groups: int,
+    max_resample_rounds: int,
+    consecutive_control_faults: int,
+    run_rollout_fn: Callable[..., dict[str, Any]],
+    collect_valid_step_items_fn: Callable[..., dict[str, Any]],
+    collect_kwargs: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Execute Rank-0 rollout pop, early next-step prefetch enqueue, scoring, and resamples."""
+    if prefetcher is not None:
+        ready = prefetcher.pop_ready()
+        commit_prefetch_cursor(cursor_state, ready["after_cursor"])
+        rollout_pv_r0 = int(ready["rollout_policy_version"])
+        pack_out = ready["vllm_resp"]
+        step_prompts_r0 = pack_out["step_prompts"]
+        vllm_resp = pack_out["vllm_resp"]
+        step_ipc_dir = pack_out["step_ipc_dir"]
+        last_loaded_vllm_dir = ready["vllm_dir"]
+        # Enqueue step+1 BEFORE scoring so vLLM-rs overlaps next rollout with /score & resamples.
+        if global_step < target_end_step and not stop_requested:
+            prefetcher.enqueue(
+                global_step=global_step + 1,
+                policy_version=int(cursor_state["policy_version"]),
+                vllm_dir=active_vllm_dir,
+                adapter_name=active_adapter_name,
+            )
+    else:
+        step_rows = select_step_rows(
+            curriculum_rows,
+            cursor_state=cursor_state,
+            batch_tasks=batch_tasks,
+            seed=seed,
+        )
+        rollout_pv_r0 = int(cursor_state["policy_version"])
+        pack_out = run_rollout_fn(
+            global_step,
+            rollout_pv_r0,
+            active_vllm_dir,
+            active_adapter_name,
+            step_rows,
+        )
+        step_prompts_r0 = pack_out["step_prompts"]
+        vllm_resp = pack_out["vllm_resp"]
+        step_ipc_dir = pack_out["step_ipc_dir"]
+        last_loaded_vllm_dir = active_vllm_dir
+
+    t_roll = float(vllm_resp["elapsed_seconds"])
+    vllm_tok_per_s = float(vllm_resp["throughput_tok_per_s"])
+    protected_after_rollout: set[Path] = set()
+    if active_vllm_dir is not None:
+        protected_after_rollout.add(active_vllm_dir)
+    if last_loaded_vllm_dir is not None:
+        protected_after_rollout.add(last_loaded_vllm_dir)
+    if prefetcher is not None and prefetcher.inflight_vllm_dir is not None:
+        protected_after_rollout.add(prefetcher.inflight_vllm_dir)
+    prune_staging_adapters(
+        staging_dir,
+        keep_last=staging_keep_last,
+        protected=protected_after_rollout,
+    )
+
+    t_score = 0.0
+    t_sc0 = time.perf_counter()
+    scored_pack = collect_valid_step_items_fn(
+        step_prompts=step_prompts_r0,
+        vllm_tasks=vllm_resp["tasks"],
+        global_step=global_step,
+        policy_version=rollout_pv_r0,
+        consecutive_control_faults=consecutive_control_faults,
+        **collect_kwargs,
+    )
+    t_score += time.perf_counter() - t_sc0
+    consecutive_control_faults = scored_pack["consecutive_control_faults"]
+
+    def _resample_once_r0(round_idx: int) -> dict[str, Any]:
+        nonlocal consecutive_control_faults, step_prompts_r0, vllm_resp
+        nonlocal rollout_pv_r0, t_roll, t_score
+        res_rows = (
+            prefetcher.select_resample_rows()
+            if prefetcher is not None
+            else select_step_rows(
+                curriculum_rows,
+                cursor_state=cursor_state,
+                batch_tasks=batch_tasks,
+                seed=seed + round_idx * 10007,
+            )
+        )
+        res_pv = int(cursor_state["policy_version"])
+        res_pack = run_rollout_fn(
+            global_step,
+            res_pv,
+            active_vllm_dir,
+            active_adapter_name,
+            res_rows,
+            round_idx=round_idx,
+        )
+        t_roll += float(res_pack["vllm_resp"]["elapsed_seconds"])
+        t_res_sc0 = time.perf_counter()
+        res_scored = collect_valid_step_items_fn(
+            step_prompts=res_pack["step_prompts"],
+            vllm_tasks=res_pack["vllm_resp"]["tasks"],
+            global_step=global_step,
+            policy_version=res_pv,
+            consecutive_control_faults=consecutive_control_faults,
+            **collect_kwargs,
+        )
+        t_score += time.perf_counter() - t_res_sc0
+        consecutive_control_faults = res_scored["consecutive_control_faults"]
+        if res_scored["nonzero_var_groups"] > 0:
+            step_prompts_r0 = res_pack["step_prompts"]
+            vllm_resp = res_pack["vllm_resp"]
+            rollout_pv_r0 = res_pv
+        return res_scored
+
+    scored_pack, resample_rounds_used = accumulate_cispo_resample_step(
+        scored_pack,
+        loss_mode=loss_mode,
+        min_mixed_groups=min_mixed_groups,
+        max_resample_rounds=max_resample_rounds,
+        stop_requested=stop_requested,
+        resample_once_fn=_resample_once_r0,
+    )
+
+    if prefetcher is not None and not prefetcher.has_inflight:
+        if resample_rounds_used > 0:
+            commit_prefetch_cursor(cursor_state, prefetcher.shadow_cursor)
+        if global_step < target_end_step and not stop_requested:
+            prefetcher.enqueue(
+                global_step=global_step + 1,
+                policy_version=int(cursor_state["policy_version"]),
+                vllm_dir=active_vllm_dir,
+                adapter_name=active_adapter_name,
+            )
+
+    return {
+        "step_prompts_r0": step_prompts_r0,
+        "vllm_resp": vllm_resp,
+        "step_ipc_dir": step_ipc_dir,
+        "last_loaded_vllm_dir": last_loaded_vllm_dir,
+        "rollout_pv_r0": rollout_pv_r0,
+        "t_roll": t_roll,
+        "t_score": t_score,
+        "vllm_tok_per_s": vllm_tok_per_s,
+        "scored_pack": scored_pack,
+        "resample_rounds_used": resample_rounds_used,
+        "consecutive_control_faults": consecutive_control_faults,
+    }
+
+
 def experiment(args: argparse.Namespace) -> dict[str, Any]:
     import torch
     import torch.distributed as dist
@@ -2517,13 +2699,12 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 resolved_base_model = args.vllm_base_model or str(args.model)
                 for url_idx, v_url in enumerate(resolved_vllm_urls):
                     probe_client = VLLMRustClient(
-                        VLLMRustClientConfig(
+                        _build_vllm_rust_client_config(
+                            args,
                             base_url=v_url,
                             base_model=resolved_base_model,
-                            timeout_seconds=args.vllm_timeout,
                             model_family=family.name,
                             layout=moe_layout,
-                            max_concurrency=args.rollout_concurrency,
                         )
                     )
                     health = probe_client.wait_ready(timeout_s=args.vllm_timeout)
@@ -2536,13 +2717,12 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                     else:
                         served_models = health.get("models") or []
                     client_i = VLLMRustClient(
-                        VLLMRustClientConfig(
+                        _build_vllm_rust_client_config(
+                            args,
                             base_url=v_url,
                             base_model=resolved_base_model,
-                            timeout_seconds=args.vllm_timeout,
                             model_family=family.name,
                             layout=moe_layout,
-                            max_concurrency=args.rollout_concurrency,
                         )
                     )
                     if vllm_v0_name in served_models:
@@ -2928,143 +3108,51 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             if rank == 0:
                 try:
                     assert vllm_client is not None
-                    if prefetcher is not None:
-                        ready = prefetcher.pop_ready()
-                        commit_prefetch_cursor(cursor_state, ready["after_cursor"])
-                        rollout_pv_r0 = int(ready["rollout_policy_version"])
-                        pack_out = ready["vllm_resp"]
-                        step_prompts_r0 = pack_out["step_prompts"]
-                        vllm_resp = pack_out["vllm_resp"]
-                        step_ipc_dir = pack_out["step_ipc_dir"]
-                        last_loaded_vllm_dir = ready["vllm_dir"]
-                    else:
-                        step_rows = select_step_rows(
-                            curriculum_rows,
-                            cursor_state=cursor_state,
-                            batch_tasks=args.batch_tasks,
-                            seed=args.seed,
-                        )
-                        rollout_pv_r0 = int(cursor_state["policy_version"])
-                        pack_out = _run_rollout_for_step(
-                            global_step,
-                            rollout_pv_r0,
-                            active_vllm_dir,
-                            active_adapter_name,
-                            step_rows,
-                        )
-                        step_prompts_r0 = pack_out["step_prompts"]
-                        vllm_resp = pack_out["vllm_resp"]
-                        step_ipc_dir = pack_out["step_ipc_dir"]
-                        last_loaded_vllm_dir = active_vllm_dir
-
-                    t_roll = float(vllm_resp["elapsed_seconds"])
-                    vllm_tok_per_s = float(vllm_resp["throughput_tok_per_s"])
-                    protected_after_rollout: set[Path] = set()
-                    if active_vllm_dir is not None:
-                        protected_after_rollout.add(active_vllm_dir)
-                    if last_loaded_vllm_dir is not None:
-                        protected_after_rollout.add(last_loaded_vllm_dir)
-                    if prefetcher is not None and prefetcher.inflight_vllm_dir is not None:
-                        protected_after_rollout.add(prefetcher.inflight_vllm_dir)
-                    prune_staging_adapters(
-                        staging_dir,
-                        keep_last=args.staging_keep_last,
-                        protected=protected_after_rollout,
-                    )
-
-                    t_sc0 = time.perf_counter()
-                    scored_pack = _collect_valid_step_items(
-                        step_prompts=step_prompts_r0,
-                        vllm_tasks=vllm_resp["tasks"],
-                        reward_backend=reward_backend,
+                    r0_out = _run_rank0_rollout_score_and_prefetch_step(
+                        prefetcher=prefetcher,
+                        curriculum_rows=curriculum_rows,
+                        cursor_state=cursor_state,
                         global_step=global_step,
-                        policy_version=rollout_pv_r0,
-                        advantage_norm=args.advantage_norm,
-                        on_control_fault=args.on_control_fault,
-                        max_consecutive_control_faults=args.max_consecutive_control_faults,
-                        identity_box=identity_box,
-                        consecutive_control_faults=consecutive_control_faults,
-                        family=family,
-                        enable_thinking=args.enable_thinking,
-                        loss_mode=loss_mode,
-                        straggler_cutoff=straggler_cutoff,
-                        penalize_truncated_failures=penalize_truncated_failures,
-                        overlong_penalty_coef=overlong_penalty_coef,
-                        overlong_buffer_tokens=overlong_buffer_tokens,
-                        max_response_tokens=eff_max_response_tokens,
-                    )
-                    consecutive_control_faults = scored_pack["consecutive_control_faults"]
-
-                    def _resample_once_r0(round_idx: int) -> dict[str, Any]:
-                        nonlocal consecutive_control_faults, step_prompts_r0, vllm_resp
-                        nonlocal rollout_pv_r0, t_roll
-                        res_rows = (
-                            prefetcher.select_resample_rows()
-                            if prefetcher is not None
-                            else select_step_rows(
-                                curriculum_rows,
-                                cursor_state=cursor_state,
-                                batch_tasks=args.batch_tasks,
-                                seed=args.seed + round_idx * 10007,
-                            )
-                        )
-                        res_pv = int(cursor_state["policy_version"])
-                        res_pack = _run_rollout_for_step(
-                            global_step,
-                            res_pv,
-                            active_vllm_dir,
-                            active_adapter_name,
-                            res_rows,
-                            round_idx=round_idx,
-                        )
-                        t_roll += float(res_pack["vllm_resp"]["elapsed_seconds"])
-                        res_scored = _collect_valid_step_items(
-                            step_prompts=res_pack["step_prompts"],
-                            vllm_tasks=res_pack["vllm_resp"]["tasks"],
-                            reward_backend=reward_backend,
-                            global_step=global_step,
-                            policy_version=res_pv,
-                            advantage_norm=args.advantage_norm,
-                            on_control_fault=args.on_control_fault,
-                            max_consecutive_control_faults=args.max_consecutive_control_faults,
-                            identity_box=identity_box,
-                            consecutive_control_faults=consecutive_control_faults,
-                            family=family,
-                            enable_thinking=args.enable_thinking,
-                            loss_mode=loss_mode,
-                            straggler_cutoff=straggler_cutoff,
-                            penalize_truncated_failures=penalize_truncated_failures,
-                            overlong_penalty_coef=overlong_penalty_coef,
-                            overlong_buffer_tokens=overlong_buffer_tokens,
-                            max_response_tokens=eff_max_response_tokens,
-                        )
-                        consecutive_control_faults = res_scored["consecutive_control_faults"]
-                        if res_scored["nonzero_var_groups"] > 0:
-                            step_prompts_r0 = res_pack["step_prompts"]
-                            vllm_resp = res_pack["vllm_resp"]
-                            rollout_pv_r0 = res_pv
-                        return res_scored
-
-                    scored_pack, resample_rounds_used = accumulate_cispo_resample_step(
-                        scored_pack,
+                        target_end_step=target_end_step,
+                        stop_requested=stop_requested,
+                        active_vllm_dir=active_vllm_dir,
+                        active_adapter_name=active_adapter_name,
+                        batch_tasks=args.batch_tasks,
+                        seed=args.seed,
+                        staging_dir=staging_dir,
+                        staging_keep_last=args.staging_keep_last,
                         loss_mode=loss_mode,
                         min_mixed_groups=min_mixed_groups,
                         max_resample_rounds=max_resample_rounds,
-                        stop_requested=stop_requested,
-                        resample_once_fn=_resample_once_r0,
+                        consecutive_control_faults=consecutive_control_faults,
+                        run_rollout_fn=_run_rollout_for_step,
+                        collect_valid_step_items_fn=_collect_valid_step_items,
+                        collect_kwargs={
+                            "reward_backend": reward_backend,
+                            "advantage_norm": args.advantage_norm,
+                            "on_control_fault": args.on_control_fault,
+                            "max_consecutive_control_faults": args.max_consecutive_control_faults,
+                            "identity_box": identity_box,
+                            "family": family,
+                            "enable_thinking": args.enable_thinking,
+                            "loss_mode": loss_mode,
+                            "straggler_cutoff": straggler_cutoff,
+                            "penalize_truncated_failures": penalize_truncated_failures,
+                            "overlong_penalty_coef": overlong_penalty_coef,
+                            "overlong_buffer_tokens": overlong_buffer_tokens,
+                            "max_response_tokens": eff_max_response_tokens,
+                        },
                     )
-                    t_score = time.perf_counter() - t_sc0
-
-                    if prefetcher is not None:
-                        if resample_rounds_used > 0:
-                            commit_prefetch_cursor(cursor_state, prefetcher.shadow_cursor)
-                        if global_step < target_end_step and not stop_requested:
-                            prefetcher.enqueue(
-                                global_step=global_step + 1,
-                                policy_version=int(cursor_state["policy_version"]),
-                                vllm_dir=active_vllm_dir,
-                                adapter_name=active_adapter_name,
-                            )
+                    step_prompts_r0 = r0_out["step_prompts_r0"]
+                    step_ipc_dir = r0_out["step_ipc_dir"]
+                    last_loaded_vllm_dir = r0_out["last_loaded_vllm_dir"]
+                    rollout_pv_r0 = int(r0_out["rollout_pv_r0"])
+                    t_roll = float(r0_out["t_roll"])
+                    t_score = float(r0_out["t_score"])
+                    vllm_tok_per_s = float(r0_out["vllm_tok_per_s"])
+                    scored_pack = r0_out["scored_pack"]
+                    resample_rounds_used = int(r0_out["resample_rounds_used"])
+                    consecutive_control_faults = int(r0_out["consecutive_control_faults"])
 
                     valid_items_r0 = scored_pack["valid_items"]
                     nonzero_var_r0 = int(scored_pack["nonzero_var_groups"])

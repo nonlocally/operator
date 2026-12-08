@@ -2499,12 +2499,19 @@ class ToolHTTPClient:
             headers["Authorization"] = f"Bearer {self.auth_token}"
         return headers
 
-    def _post_raw(self, url: str, headers: dict[str, str], body: bytes) -> tuple[int, bytes]:
+    def _post_raw(
+        self,
+        url: str,
+        headers: dict[str, str],
+        body: bytes,
+        timeout: float | None = None,
+    ) -> tuple[int, bytes]:
+        req_timeout = self.timeout if timeout is None else float(timeout)
         if self._transport is not None:
-            return self._transport("POST", url, headers, body, self.timeout)
+            return self._transport("POST", url, headers, body, req_timeout)
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with urllib.request.urlopen(req, timeout=req_timeout) as resp:
                 return int(resp.status), resp.read()
         except urllib.error.HTTPError as exc:
             payload = exc.read() if exc.fp is not None else b""
@@ -2552,7 +2559,9 @@ class ToolHTTPClient:
             {"session_id": session_id.strip()}, sort_keys=True, allow_nan=False
         ).encode("utf-8")
         url = f"{self.base_url}/close_session"
-        status, raw = self._post_raw(url, self._headers(), body)
+        status, raw = self._post_raw(
+            url, self._headers(), body, timeout=min(float(self.timeout), 5.0)
+        )
         if status == 404:
             return None
         if status < 200 or status >= 300:
@@ -4001,7 +4010,12 @@ def run_async_per_rollout_step(
                     with state_lock:
                         lingering = list(active_sessions.values())
                     for sid in lingering:
-                        _close_session_once(sid)
+                        threading.Thread(
+                            target=_close_session_once,
+                            args=(sid,),
+                            name="nlop-straggler-close",
+                            daemon=True,
+                        ).start()
                     for fut in futures_map.values():
                         fut.cancel()
     except BaseException:
@@ -4009,7 +4023,12 @@ def run_async_per_rollout_step(
         with state_lock:
             lingering = list(active_sessions.values())
         for sid in lingering:
-            _close_session_once(sid)
+            threading.Thread(
+                target=_close_session_once,
+                args=(sid,),
+                name="nlop-straggler-close",
+                daemon=True,
+            ).start()
         for fut in futures_map.values():
             fut.cancel()
         pool.shutdown(wait=False, cancel_futures=True)
@@ -5146,6 +5165,7 @@ def _collect_valid_step_items(
     infra_excluded_count = 0
     consec_ctrl = consecutive_control_faults
 
+    aligned_entries: list[tuple[Mapping[str, Any], Any, list[dict[str, Any]]]] = []
     for prompt, v_task in zip(step_prompts, vllm_tasks, strict=True):
         if v_task["task_id"] != prompt["id"]:
             raise RuntimeError(
@@ -5170,41 +5190,71 @@ def _collect_valid_step_items(
             )
             for c in v_task["candidates"]
         ]
+        aligned_entries.append((prompt, prefilled_open, raw_v_cands))
+
+    scored_outcomes: list[tuple[str, Any]] = [("", None)] * len(aligned_entries)
+
+    def _score_task_worker(
+        pos: int,
+        prompt_item: Mapping[str, Any],
+        prefilled_flag: Any,
+        cands: list[dict[str, Any]],
+    ) -> tuple[int, str, Any]:
         try:
-            scored = score_task_candidates(
+            res = score_task_candidates(
                 reward_backend,
-                task_id=prompt["id"],
+                task_id=prompt_item["id"],
                 step=global_step,
                 policy_version=policy_version,
-                candidates=raw_v_cands,
+                candidates=cands,
                 identity_box=identity_box,
                 family=family,
                 enable_thinking=enable_thinking,
-                prefilled_open=prefilled_open,
-                prompt_text=prompt.get("prompt_text"),
-                task_metadata=prompt.get("metadata"),
+                prefilled_open=prefilled_flag,
+                prompt_text=prompt_item.get("prompt_text"),
+                task_metadata=prompt_item.get("metadata"),
             )
-        except RewardMeasurementFault as exc:
-            kind = getattr(exc, "kind", "measurement")
-            if kind == "control" and on_control_fault == "exclude":
-                consec_ctrl += 1
-                excluded_fault_tasks.append(
-                    {
-                        "task_id": prompt["id"],
-                        "level": prompt.get("level"),
-                        "kind": kind,
-                        "error": str(exc)[:500],
-                    }
-                )
-                if consec_ctrl >= max_consecutive_control_faults:
-                    raise RuntimeError(
-                        f"Aborting after {consec_ctrl} consecutive control faults: {exc}"
-                    ) from exc
-                continue
-            # Abort-never-zero for all non-control faults (and control faults when mode=='abort')
-            raise
-        except RewardSourceError:
-            raise
+            return pos, "ok", res
+        except (RewardMeasurementFault, RewardSourceError) as exc:
+            return pos, "exc", exc
+
+    if aligned_entries:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=max(1, len(aligned_entries))
+        ) as score_pool:
+            futs = [
+                score_pool.submit(_score_task_worker, pos, prompt_item, prefilled_flag, cands)
+                for pos, (prompt_item, prefilled_flag, cands) in enumerate(aligned_entries)
+            ]
+            for fut in concurrent.futures.as_completed(futs):
+                pos, tag, payload = fut.result()
+                scored_outcomes[pos] = (tag, payload)
+
+    for (prompt, _prefilled_open, raw_v_cands), (outcome_tag, outcome_val) in zip(
+        aligned_entries, scored_outcomes, strict=True
+    ):
+        if outcome_tag == "exc":
+            exc = outcome_val
+            if isinstance(exc, RewardMeasurementFault):
+                kind = getattr(exc, "kind", "measurement")
+                if kind == "control" and on_control_fault == "exclude":
+                    consec_ctrl += 1
+                    excluded_fault_tasks.append(
+                        {
+                            "task_id": prompt["id"],
+                            "level": prompt.get("level"),
+                            "kind": kind,
+                            "error": str(exc)[:500],
+                        }
+                    )
+                    if consec_ctrl >= max_consecutive_control_faults:
+                        raise RuntimeError(
+                            f"Aborting after {consec_ctrl} consecutive control faults: {exc}"
+                        ) from exc
+                    continue
+            raise exc
+
+        scored = outcome_val
 
         infra_errors = [
             (str(sc.get("status") or ""), str(sc.get("error") or ""))
@@ -6726,6 +6776,13 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 vllm_resp = pack_out["vllm_resp"]
                 step_ipc_dir = pack_out["step_ipc_dir"]
                 last_loaded_vllm_dir = ready["vllm_dir"]
+                if global_step < target_end_step and not stop_requested:
+                    prefetcher.enqueue(
+                        global_step=global_step + 1,
+                        policy_version=int(cursor_state["policy_version"]),
+                        vllm_dir=active_vllm_dir,
+                        adapter_name=f"policy-v{int(cursor_state['policy_version']):06d}",
+                    )
             else:
                 step_rows = select_step_rows(
                     curriculum_rows,
@@ -6759,6 +6816,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             )
 
             # 2. Canonical reward scoring (never routing truncated prose; abort-never-zero)
+            t_score = 0.0
             t_sc0 = time.perf_counter()
             scored_pack = _collect_valid_step_items(
                 step_prompts=step_prompts,
@@ -6780,11 +6838,13 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 overlong_buffer_tokens=overlong_buffer_tokens,
                 max_response_tokens=eff_max_response_tokens,
             )
+            t_score += time.perf_counter() - t_sc0
             consecutive_control_faults = scored_pack["consecutive_control_faults"]
 
             # DAPO dynamic sampling: accumulate mixed-signal groups across resample rounds
             def _resample_once(round_idx: int) -> dict[str, Any]:
-                nonlocal consecutive_control_faults, step_prompts, vllm_resp, rollout_pv, t_roll
+                nonlocal consecutive_control_faults, step_prompts, vllm_resp, rollout_pv
+                nonlocal t_roll, t_score
                 res_rows = (
                     prefetcher.select_resample_rows()
                     if prefetcher is not None
@@ -6805,6 +6865,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                     round_idx=round_idx,
                 )
                 t_roll += float(res_pack["vllm_resp"]["elapsed_seconds"])
+                t_res_sc0 = time.perf_counter()
                 res_scored = _collect_valid_step_items(
                     step_prompts=res_pack["step_prompts"],
                     vllm_tasks=res_pack["vllm_resp"]["tasks"],
@@ -6825,6 +6886,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                     overlong_buffer_tokens=overlong_buffer_tokens,
                     max_response_tokens=eff_max_response_tokens,
                 )
+                t_score += time.perf_counter() - t_res_sc0
                 consecutive_control_faults = res_scored["consecutive_control_faults"]
                 if res_scored["nonzero_var_groups"] > 0:
                     step_prompts = res_pack["step_prompts"]
@@ -6840,9 +6902,8 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 stop_requested=stop_requested,
                 resample_once_fn=_resample_once,
             )
-            t_score = time.perf_counter() - t_sc0
 
-            if prefetcher is not None:
+            if prefetcher is not None and not prefetcher.has_inflight:
                 if resample_rounds_used > 0:
                     commit_prefetch_cursor(cursor_state, prefetcher.shadow_cursor)
                 if global_step < target_end_step and not stop_requested:
