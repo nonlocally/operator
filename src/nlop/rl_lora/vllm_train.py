@@ -5400,6 +5400,19 @@ def accumulate_cispo_resample_step(
     return scored_pack, resample_round
 
 
+def resolve_step_ipc_dir(
+    ipc_dir: Path,
+    step_num: int,
+    *,
+    round_idx: int = 0,
+) -> tuple[Path, Path]:
+    """Return ``(step_root_ipc_dir, round_ipc_dir)`` for rollout & resample isolation."""
+    if int(round_idx) < 0:
+        raise ValueError(f"round_idx must be >= 0, got {round_idx}")
+    step_root = Path(ipc_dir) / f"step_{int(step_num):06d}"
+    return step_root, step_root / f"round_{int(round_idx):02d}"
+
+
 def _resolve_dynamic_segment_prompt(
     base_prompt: Mapping[str, Any],
     vc: Mapping[str, Any],
@@ -6428,9 +6441,12 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
         vllm_dir_for_step: Path | None,
         _adapter_name: str | None,
         rows_for_step: Sequence[Mapping[str, Any]],
+        *,
+        round_idx: int = 0,
     ) -> dict[str, Any]:
         prompts_for_step = [get_encoded_prompt(r) for r in rows_for_step]
-        step_ipc = ipc_dir / f"step_{step_num:06d}"
+        step_root_ipc_dir, step_ipc = resolve_step_ipc_dir(ipc_dir, step_num, round_idx=round_idx)
+        rollout_seed = int(args.seed) + int(round_idx) * 10007
         if int(getattr(args, "max_turns", 1)) > 1 or use_per_rollout_async:
 
             def _gen_on_ep(req_body: dict[str, Any], _ep_idx: int, ep_url: str) -> dict[str, Any]:
@@ -6462,7 +6478,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                     step_prompts=prompts_for_step,
                     reasoning_effort=args.reasoning_effort,
                     group_size=args.group_size,
-                    seed=args.seed,
+                    seed=rollout_seed,
                     r3_mode=effective_r3_mode,
                     step_ipc_dir=step_ipc,
                     temperature=args.temperature,
@@ -6504,7 +6520,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                     step_prompts=prompts_for_step,
                     reasoning_effort=args.reasoning_effort,
                     group_size=args.group_size,
-                    seed=args.seed,
+                    seed=rollout_seed,
                     r3_mode=effective_r3_mode,
                     step_ipc_dir=step_ipc,
                     temperature=args.temperature,
@@ -6529,7 +6545,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 step_prompts=prompts_for_step,
                 reasoning_effort=args.reasoning_effort,
                 group_size=args.group_size,
-                seed=args.seed,
+                seed=rollout_seed,
                 r3_mode=effective_r3_mode,
                 step_ipc_dir=step_ipc,
                 temperature=args.temperature,
@@ -6544,7 +6560,12 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                     f"{ep_url.rstrip('/')}/generate", vllm_req, timeout=args.vllm_timeout
                 )
             resp.setdefault("rollout_policy_version", int(pv_for_step))
-        return {"step_prompts": prompts_for_step, "vllm_resp": resp, "step_ipc_dir": step_ipc}
+        return {
+            "step_prompts": prompts_for_step,
+            "vllm_resp": resp,
+            "step_ipc_dir": step_root_ipc_dir,
+            "round_ipc_dir": step_ipc,
+        }
 
     prefetcher: AsyncBatchPrefetcher | None = None
     if async_prefetch and start_global_step < target_end_step:
@@ -6663,6 +6684,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                     active_vllm_dir,
                     f"policy-v{res_pv:06d}",
                     res_rows,
+                    round_idx=round_idx,
                 )
                 t_roll += float(res_pack["vllm_resp"]["elapsed_seconds"])
                 res_scored = _collect_valid_step_items(

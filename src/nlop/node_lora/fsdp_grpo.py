@@ -142,6 +142,7 @@ from nlop.rl_lora.vllm_train import (
     merge_multiturn_routed_experts,
     normalize_vllm_urls,
     prune_staging_adapters,
+    resolve_step_ipc_dir,
     resolve_token_norm,
     run_async_per_rollout_step,
 )
@@ -2772,6 +2773,8 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             _vllm_dir_for_step: Any,
             adapter_name_for_step: str | None,
             rows_for_step: Sequence[Mapping[str, Any]],
+            *,
+            round_idx: int = 0,
         ) -> dict[str, Any]:
             assert vllm_client is not None
             prompts_for_step = [get_encoded_prompt(str(r["id"])) for r in rows_for_step]
@@ -2781,7 +2784,9 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 if family.is_inkling
                 else args.reasoning_effort
             )
-            local_ipc_dir = ipc_dir / f"step_{step_num:06d}"
+            step_root_ipc_dir, local_ipc_dir = resolve_step_ipc_dir(
+                ipc_dir, step_num, round_idx=round_idx
+            )
             resp = run_node_multiturn_rollout_step(
                 vllm_client=vllm_client,
                 tool_executor=tool_client,
@@ -2801,7 +2806,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                 return_routed_experts=(effective_r3_mode == "replay"),
                 step_ipc_dir=local_ipc_dir,
                 max_concurrency=args.rollout_concurrency,
-                seed=args.seed + step_num * 97,
+                seed=args.seed + step_num * 97 + int(round_idx) * 10007,
                 max_turns=int(getattr(args, "max_turns", 1)),
                 family=family,
                 enable_thinking=args.enable_thinking,
@@ -2818,7 +2823,8 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
             return {
                 "step_prompts": prompts_for_step,
                 "vllm_resp": resp,
-                "step_ipc_dir": local_ipc_dir,
+                "step_ipc_dir": step_root_ipc_dir,
+                "round_ipc_dir": local_ipc_dir,
             }
 
         prefetcher: AsyncBatchPrefetcher | None = None
@@ -2957,6 +2963,7 @@ def experiment(args: argparse.Namespace) -> dict[str, Any]:
                             active_vllm_dir,
                             active_adapter_name,
                             res_rows,
+                            round_idx=round_idx,
                         )
                         t_roll += float(res_pack["vllm_resp"]["elapsed_seconds"])
                         res_scored = _collect_valid_step_items(

@@ -2540,3 +2540,177 @@ def test_sync_and_node_multiturn_rollout_step_routed_experts_trims_trailing_tool
             assert (
                 arr_out.shape[0] == len(task_out["prompt_token_ids"]) + len(cand["token_ids"]) - 1
             )
+
+
+def test_resample_rounds_isolate_step_ipc_dirs_and_preserve_routed_experts(
+    tmp_path: Path,
+) -> None:
+    import ast
+    import shutil
+
+    tok = _DummyTokenizer()
+    ipc_root = tmp_path / "ipc"
+    root0, round0 = vllm_train.resolve_step_ipc_dir(ipc_root, 1, round_idx=0)
+    root1, round1 = vllm_train.resolve_step_ipc_dir(ipc_root, 1, round_idx=1)
+    assert root0 == root1 == ipc_root / "step_000001"
+    assert round0 == ipc_root / "step_000001" / "round_00"
+    assert round1 == ipc_root / "step_000001" / "round_01"
+    with pytest.raises(ValueError, match="round_idx"):
+        vllm_train.resolve_step_ipc_dir(ipc_root, 1, round_idx=-1)
+
+    class _MixedReward:
+        def score_batch(self, candidates, **_kwargs):
+            return RewardBatchResult(
+                request_id="req-resamp-ipc",
+                request_sha256="sha-resamp-ipc",
+                results=[
+                    RewardCandidateResult(
+                        candidate_id=c.candidate_id,
+                        reward=1.0 if c.candidate_id.endswith("-c0") else 0.0,
+                        passed=c.candidate_id.endswith("-c0"),
+                        status="ok",
+                    )
+                    for c in candidates
+                ],
+                evaluator_identity="b" * 64,
+                controls_passed=True,
+                provenance={"env": "stub"},
+            )
+
+    class _SimpleToolExecutor:
+        def execute_tool(self, **_kwargs: Any) -> dict[str, Any]:
+            return {"ok": True, "output": "res", "done": False}
+
+    def _run_round(round_idx: int) -> dict[str, Any]:
+        _step_root, round_ipc = vllm_train.resolve_step_ipc_dir(ipc_root, 1, round_idx=round_idx)
+        # Round 0 produces length-5 turns (A), Round 1 produces length-9 turns (B != A)
+        gen_len = 5 if round_idx == 0 else 9
+        call_cnt = {"n": 0}
+
+        def _rollout_turn(
+            req_payload: dict[str, Any], _ep_idx: int, _ep_url: str
+        ) -> dict[str, Any]:
+            entry = req_payload["tasks"][0]
+            tid = entry["task_id"]
+            pids = list(entry.get("expected_prompt_token_ids") or [1, 2, 3])
+            toks = [40 + i for i in range(gen_len)]
+            is_cont = "::s0t0" not in tid
+            raw = "done" if is_cont else '<tool_call>{"name": "bash", "arguments": {}}</tool_call>'
+            call_cnt["n"] += 1
+            seq_len = len(pids) + len(toks) - 1
+            arr = np.full((seq_len, 2, 2), fill_value=round_idx + 1, dtype=np.int32)
+            # Same per-round IPC directory pattern that used to collide across rounds
+            p = round_ipc / f"turn_seg_{call_cnt['n']}.npy"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            np.save(p, arr)
+            return {
+                "prompt_token_ids": pids,
+                "candidate": {
+                    "candidate_id": f"{tid}-c0",
+                    "token_ids": toks,
+                    "old_logprobs": [-0.1] * len(toks),
+                    "raw_text": raw,
+                    "finish_reason": "stop",
+                    "truncated": False,
+                    "routed_experts_path": str(p),
+                    "routed_experts_shape": list(arr.shape),
+                },
+                "elapsed_seconds": 0.005,
+                "output_tokens": len(toks),
+            }
+
+        step_prompts = [
+            {
+                "id": "same_task_id",
+                "prompt_text": "solve",
+                "vllm_prompt": "<user>solve</user>\n<assistant>",
+                "prompt_ids": [1, 2, 3],
+                "prefilled_open": False,
+                "prefilled_text": False,
+                "image_path": None,
+                "image_paths": [],
+            }
+        ]
+        resp = vllm_train.run_async_per_rollout_step(
+            rollout_turn_fn=_rollout_turn,
+            tool_executor=_SimpleToolExecutor(),
+            tokenize_fn=lambda s: tok(s)["input_ids"],
+            global_step=1,
+            policy_version=0,
+            active_vllm_dir=None,
+            step_prompts=step_prompts,
+            reasoning_effort="low",
+            group_size=2,
+            seed=7 + round_idx,
+            r3_mode="replay",
+            step_ipc_dir=round_ipc,
+            temperature=1.0,
+            top_p=1.0,
+            top_k=-1,
+            max_tokens=32,
+            max_length=256,
+            max_turns=3,
+            rollout_concurrency=2,
+            family="qwen4_moe",
+            processor=tok,
+        )
+        return vllm_train.score_and_group_vllm_rollouts(
+            step_prompts=step_prompts,
+            vllm_tasks=resp["tasks"],
+            reward_backend=_MixedReward(),
+            global_step=1,
+            policy_version=0,
+            advantage_norm="dr_grpo",
+            on_control_fault="abort",
+            max_consecutive_control_faults=3,
+            identity_box={"evaluator_identity": None},
+            consecutive_control_faults=0,
+            family="qwen4_moe",
+            enable_thinking=None,
+            loss_mode="cispo",
+        )
+
+    pack0 = _run_round(0)
+    merged_pack, rounds_used = vllm_train.accumulate_cispo_resample_step(
+        pack0,
+        loss_mode="cispo",
+        min_mixed_groups=2,
+        max_resample_rounds=1,
+        stop_requested=False,
+        resample_once_fn=_run_round,
+    )
+    assert rounds_used == 1
+    assert merged_pack["nonzero_var_groups"] == 2
+    assert len(merged_pack["valid_items"]) == 4
+
+    # First 2 items came from round_00 (length A), last 2 from round_01 (length B != A).
+    # Verify both rounds kept disjoint paths on disk and exact matching lengths.
+    round0_items = merged_pack["valid_items"][:2]
+    round1_items = merged_pack["valid_items"][2:]
+    paths_r0 = {vc["routed_experts_path"] for _, vc, _ in round0_items}
+    paths_r1 = {vc["routed_experts_path"] for _, vc, _ in round1_items}
+    assert paths_r0.isdisjoint(paths_r1)
+    len_r0 = {np.load(vc["routed_experts_path"]).shape[0] for _, vc, _ in round0_items}
+    len_r1 = {np.load(vc["routed_experts_path"]).shape[0] for _, vc, _ in round1_items}
+    assert len(len_r0) == 1 and len(len_r1) == 1 and len_r0 != len_r1
+    for _p, vc, _adv in merged_pack["valid_items"]:
+        arr = np.load(vc["routed_experts_path"])
+        assert arr.shape[0] == len(vc["prompt_ids"]) + len(vc["token_ids"]) - 1
+
+    # Removing step_root_ipc_dir removes all round_XX subdirectories cleanly
+    assert round0.is_dir() and round1.is_dir()
+    shutil.rmtree(root0, ignore_errors=True)
+    assert not root0.exists()
+
+    # AST check: both vllm_train and fsdp_grpo wire round_idx into _run_rollout_for_step & _resample_once*
+    for mod_path, resamp_name in (
+        (Path(vllm_train.__file__), "_resample_once"),
+        (Path(fsdp_grpo.__file__), "_resample_once_r0"),
+    ):
+        tree = ast.parse(mod_path.read_text(encoding="utf-8"))
+        funcs = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+        run_fn = funcs["_run_rollout_for_step"]
+        assert "round_idx" in [a.arg for a in run_fn.args.kwonlyargs]
+        assert "resolve_step_ipc_dir" in ast.unparse(run_fn)
+        resamp_fn = funcs[resamp_name]
+        assert "round_idx=round_idx" in ast.unparse(resamp_fn)
