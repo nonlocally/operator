@@ -651,12 +651,16 @@ def _attach_reference_logprobs(
     groups: Sequence[TrajectoryGroup],
     ref_sampling_client: SamplingClientProtocol,
     *,
+    advantages: Sequence[Sequence[float]] | None = None,
     timeout: float | None = None,
 ) -> list[TrajectoryGroup]:
-    """Score active trajectories under ``ref_sampling_client`` and populate ``action_ref_logprobs``."""
+    """Score non-zero-advantage trajectories under ``ref_sampling_client`` for ``ref_logprobs``."""
     pending: list[tuple[int, int, int, int, int, Any]] = []
     for g_idx, group in enumerate(groups):
+        group_advs = advantages[g_idx] if advantages is not None else None
         for t_idx, traj in enumerate(group.trajectories):
+            if group_advs is not None and float(group_advs[t_idx]) == 0.0:
+                continue
             for tr_idx, tr in enumerate(traj.transitions):
                 if not tr.action_tokens:
                     continue
@@ -921,6 +925,7 @@ def run_rl_loop(
                 active_groups = _attach_reference_logprobs(
                     active_groups,
                     frozen_ref_client,
+                    advantages=active_advs,
                     timeout=config.timeout_seconds,
                 )
 

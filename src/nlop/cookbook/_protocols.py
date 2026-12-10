@@ -294,6 +294,7 @@ class FallbackSamplingParams:
     stop_token_ids: tuple[int, ...] = ()
     seed: int | None = None
     logprobs: bool = True
+    logprobs_mode: Literal["raw", "processed"] = "raw"
     return_routed_experts: bool = False
 
     def __post_init__(self) -> None:
@@ -441,21 +442,29 @@ def make_sampling_params(
     stop_token_ids: Sequence[int] = (),
     seed: int | None = None,
     logprobs: bool = True,
+    logprobs_mode: Literal["raw", "processed"] = "raw",
     return_routed_experts: bool = False,
 ) -> Any:
     """Construct ``SamplingParams`` using ``nlop.service.types`` when present."""
     cls = get_service_type("SamplingParams", FallbackSamplingParams)
-    return cls(
-        max_tokens=max_tokens,
-        temperature=temperature,
-        top_p=top_p,
-        top_k=top_k,
-        stop=tuple(stop),
-        stop_token_ids=tuple(int(tid) for tid in stop_token_ids),
-        seed=seed,
-        logprobs=logprobs,
-        return_routed_experts=return_routed_experts,
-    )
+    kwargs: dict[str, Any] = {
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "top_p": top_p,
+        "top_k": top_k,
+        "stop": tuple(stop),
+        "stop_token_ids": tuple(int(tid) for tid in stop_token_ids),
+        "seed": seed,
+        "logprobs": logprobs,
+        "return_routed_experts": return_routed_experts,
+    }
+    try:
+        sig = inspect.signature(cls)
+        if "logprobs_mode" in sig.parameters:
+            kwargs["logprobs_mode"] = logprobs_mode
+    except (TypeError, ValueError):
+        pass
+    return cls(**kwargs)
 
 
 def resolve_future(value_or_future: Any, *, timeout: float | None = None) -> Any:

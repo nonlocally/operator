@@ -201,12 +201,23 @@ def open_service_client(
         tok_spec = str(getattr(args, "tokenizer", "reference")).strip().lower()
         is_ref_tok = tok_spec in ("reference", "byte", "byte-level", "byte_level")
         if tokenizer is not None:
-            raw_vocab = getattr(tokenizer, "vocab_size", None)
-            if isinstance(raw_vocab, bool) or not isinstance(raw_vocab, int) or raw_vocab < 4:
+            raw_vocab = getattr(tokenizer, "vocab_size", 0)
+            vocab_from_attr = (
+                raw_vocab if isinstance(raw_vocab, int) and not isinstance(raw_vocab, bool) else 0
+            )
+            vocab_from_len = 0
+            if hasattr(tokenizer, "__len__"):
+                try:
+                    tok_len = len(tokenizer)  # type: ignore[arg-type]
+                    if isinstance(tok_len, int) and not isinstance(tok_len, bool):
+                        vocab_from_len = tok_len
+                except TypeError:
+                    vocab_from_len = 0
+            vocab_size = max(vocab_from_attr, vocab_from_len)
+            if vocab_size < 4:
                 raise ValueError(
                     "--in-process-reference requires a tokenizer with integer vocab_size >= 4"
                 )
-            vocab_size = raw_vocab
         elif is_ref_tok:
             vocab_size = ByteLevelReferenceTokenizer().vocab_size
         else:

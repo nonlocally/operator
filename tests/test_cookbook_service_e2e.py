@@ -522,3 +522,21 @@ def test_e2e_uds_recipes_run_live_without_mocks(tmp_path: Path):
     with pytest.raises(ValueError, match="does not support external tokenizer"):
         with open_service_client(bad_inproc_args):
             pass
+
+    # HF-like tokenizer where len(tok) > tok.vocab_size uses max(vocab_size, len(tok))
+    class _ExtendedVocabTokenizer:
+        vocab_size = 256
+
+        def __len__(self) -> int:
+            return 280
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            del add_special_tokens
+            return [279] + list(text.encode("utf-8"))
+
+        def decode(self, ids) -> str:
+            return bytes(i for i in ids if 0 <= i < 256).decode("utf-8", errors="replace")
+
+    with open_service_client(inproc_args, tokenizer=_ExtendedVocabTokenizer()) as sc:
+        caps = sc.get_server_capabilities()
+        assert caps.extra["vocab_size"] == 280

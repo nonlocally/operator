@@ -114,6 +114,7 @@ def _merge_sampling_params(
         stop_token_ids=tuple(stop_ids),
         seed=seed_override if seed_override is not None else base_seed,
         logprobs=bool(getattr(base, "logprobs", True)),
+        logprobs_mode=getattr(base, "logprobs_mode", "raw"),
         return_routed_experts=bool(getattr(base, "return_routed_experts", False)),
     )
 

@@ -478,6 +478,27 @@ def test_multiturn_env_rollout_and_datums():
     assert history[0].mean_reward == pytest.approx(1.5)
 
 
+def test_rl_loop_skips_ref_logprobs_on_zero_advantage_trajectories():
+    ref_sampler = _StubSamplingClient(
+        completion_fn=lambda _p, _i, _sp: FallbackSampledSequence(tokens=(20,), logprobs=(-0.2,))
+    )
+    client = _StubTrainingClient()
+    # Rewards [0.0, 0.5, 1.0] -> mean 0.5 -> advantages [-0.5, 0.0, +0.5]: middle traj is zero!
+    builder = _ToyGroupBuilder(
+        group_size=3,
+        scorer=lambda trajs: [(0.0, {}), (0.5, {}), (1.0, {})][: len(trajs)],
+    )
+    history = run_rl_loop(
+        client,
+        ListRLDataset([builder], batch_size=1),
+        RLConfig(group_size=3, num_steps=1, kl_coef=0.05),
+        ref_sampling_client=ref_sampler,
+    )
+    assert history[0].optimizer_stepped is True
+    assert history[0].num_datums == 2
+    assert len(ref_sampler.logprob_calls) == 2
+
+
 class _ToyEnv:
     def __init__(self, prompt_tokens: tuple[int, ...]) -> None:
         self._mi = make_model_input(prompt_tokens)
