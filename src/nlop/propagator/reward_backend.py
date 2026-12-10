@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import hashlib
+import logging
 import math
 import threading
 from collections.abc import Mapping, Sequence
@@ -42,6 +43,9 @@ from nlop.rewards.protocol import (
     normalize_score_request,
     parse_strict_json,
 )
+
+_LOGGER = logging.getLogger(__name__)
+DEFAULT_CANCEL_TIMEOUT_S = 5.0
 
 PROPAGATOR_INFRA_FAILURE_REASONS: frozenset[str] = frozenset(
     {
@@ -88,6 +92,7 @@ class PropagatorRewardConfig:
     required_ro_caches: tuple[str, ...] = ()
     reservation_id: str | None = None
     env: Mapping[str, str] = field(default_factory=dict)
+    allowed_env_keys: frozenset[str] = field(default_factory=frozenset)
     controls: tuple[ControlProbe, ...] = ()
     expected_evaluator_identity: str | None = None
     network_mode: str = "none"
@@ -120,6 +125,11 @@ class PropagatorRewardConfig:
         if not isinstance(self.evaluator_version, str) or not self.evaluator_version.strip():
             raise RewardConfigError("evaluator_version must be a non-empty string")
 
+        if isinstance(self.allowed_env_keys, (str, bytes)):
+            raise RewardConfigError("allowed_env_keys must be an iterable of env key names")
+        normalized_allow = frozenset(str(k) for k in self.allowed_env_keys)
+        object.__setattr__(self, "allowed_env_keys", normalized_allow)
+
         try:
             validate_data_classification(
                 self.data_classification,
@@ -127,7 +137,9 @@ class PropagatorRewardConfig:
                 self.backend_kind,
                 allow_restricted=self.allow_restricted,
             )
-            validate_env_mapping(self.env, reject_secrets=True)
+            validate_env_mapping(
+                self.env, reject_secrets=True, allowed_env_keys=normalized_allow
+            )
             for cache_name in self.required_ro_caches:
                 validate_relative_posix_path(cache_name, allow_glob=False)
             validate_relative_posix_path(self.request_filename, allow_glob=False)
@@ -610,7 +622,9 @@ class PropagatorRewardBackend:
         spec: dict[str, Any] = {
             "image": cfg.image,
             "command": list(cfg.verifier_command),
-            "env": validate_env_mapping(cfg.env, reject_secrets=True),
+            "env": validate_env_mapping(
+                cfg.env, reject_secrets=True, allowed_env_keys=cfg.allowed_env_keys
+            ),
             "resources": resources,
             "data_classification": cfg.data_classification,
             "trust_zone": cfg.trust_zone,
@@ -628,9 +642,13 @@ class PropagatorRewardBackend:
 
     def _cancel_job_best_effort(self, job_id: str) -> None:
         try:
-            self._client.cancel_job(job_id)
-        except Exception:  # noqa: BLE001
-            pass
+            self._client.cancel_job(job_id, timeout_s=DEFAULT_CANCEL_TIMEOUT_S)
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning(
+                "Failed to cancel Propagator verifier job %s: %s",
+                job_id,
+                scrub_secrets(str(exc)),
+            )
 
     def _execute_chunk(
         self,
@@ -690,7 +708,11 @@ class PropagatorRewardBackend:
                 input_manifest,
                 idempotency_key=f"reward-{chunk_payload['request_sha256'][:32]}",
             )
-            created = self._client.create_job(spec, allow_restricted=cfg.allow_restricted)
+            created = self._client.create_job(
+                spec,
+                allow_restricted=cfg.allow_restricted,
+                allowed_env_keys=cfg.allowed_env_keys,
+            )
             job_id = str(created.get("job_id") or "")
             if not job_id:
                 raise RewardMeasurementFault(
@@ -883,6 +905,7 @@ class PropagatorRewardBackend:
             active_job_ids: set[str] = set()
             active_lock = threading.Lock()
             abort_event = threading.Event()
+            cancelled_siblings: set[str] = set()
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
                 future_to_idx = {
                     pool.submit(
@@ -908,7 +931,10 @@ class PropagatorRewardBackend:
                         for other in future_to_idx:
                             other.cancel()
                         with active_lock:
-                            to_cancel = list(active_job_ids)
+                            to_cancel = [
+                                jid for jid in active_job_ids if jid not in cancelled_siblings
+                            ]
+                            cancelled_siblings.update(to_cancel)
                         for jid in to_cancel:
                             self._cancel_job_best_effort(jid)
                 if first_error is not None:

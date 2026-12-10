@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,7 @@ from nlop.propagator.client import (
     PropagatorClient,
     PropagatorConfig,
     PropagatorPolicyError,
+    assert_no_secrets_in_env,
     extract_tar_gz_to_dict,
     fit_input_blob_manifest_for_job_spec,
     pack_bytes_mapping_tar_gz,
@@ -49,6 +51,7 @@ from nlop.propagator.session_transport import (
     SessionTransportError,
     map_rest_to_rpc,
 )
+from nlop.propagator.workflow_runner import WorkflowRunConfig
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_ROOT = REPO_ROOT / "src"
@@ -252,18 +255,28 @@ def test_secret_scrubbing_on_errors():
     assert secret not in msg
     assert "anothersecret12345" not in msg
 
-    # Provider token patterns MUST be redacted by scrub_secrets() AND rejected in JobSpec.env!
+    # Provider token patterns (N1: length- and boundary-accurate) MUST be redacted AND rejected!
     provider_tokens = [
-        "sk-proj-AbCdEf1234567890xyz",
-        "sk-ant-api03-AbCdEf1234567890",
+        "hf_" + "A" * 30,
+        "ghp_" + "B" * 36,
+        "ghs_" + "C" * 36,
+        "github_pat_" + "D" * 22,
+        "glpat-" + "E" * 20,
+        "sk-proj-" + "F" * 20,
+        "sk-ant-api03-" + "G" * 20,
+        "sk-" + "H" * 20,
+        "sk_live_" + "I" * 16,
+        "pk_live_" + "J" * 16,
         "xoxb-1234567890-abcdef",
         "xoxp-9876543210-zyxwvu",
-        "glpat-AbCdEf1234567890",
-        "ghp_AbCdEf123456789012345678",
-        "ghs_XyZ1234567890abcdef",
-        "hf_AbCdEf1234567890",
+        "xapp-1-A0123456789-abcdef",
         "AKIAIOSFODNN7EXAMPLE",
-        "sk-1234567890abcdef1234",
+        "ASIAIOSFODNN7EXAMPLE",
+        "AIza" + "K" * 35,
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig_0123456789abcdef",
+        "nlprop_leaked_token_12345",
+        "Bearer supersecretvalue999",
+        "-----BEGIN PRIVATE KEY-----MIIEvAIBADANBg==-----END PRIVATE KEY-----",
     ]
     for tok in provider_tokens:
         cleaned = scrub_secrets(f"leaked provider token={tok} in error")
@@ -272,21 +285,141 @@ def test_secret_scrubbing_on_errors():
         with pytest.raises(PropagatorPolicyError, match="secret"):
             validate_env_mapping({"NORMAL_VAR": tok})
 
-    # Secret-looking env keys (including HUGGING_FACE_HUB_TOKEN, HF_HUB_TOKEN, SLACK_TOKEN) rejected!
+    # Multi-line PEM private key block is scrubbed AND rejected by assert_no_secrets_in_env!
+    multiline_pem = "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBg==\n-----END PRIVATE KEY-----"
+    assert "MIIEvAIBADANBg==" not in scrub_secrets(f"pem:\n{multiline_pem}\nend")
+    with pytest.raises(PropagatorPolicyError, match="secret"):
+        assert_no_secrets_in_env({"NORMAL_VAR": multiline_pem})
+
+    # N1 negative value probes: benign paths/identifiers MUST NOT be falsely redacted or blocked!
+    benign_values = [
+        "/data/hf_cache",
+        "/data/hf_datasets",
+        "hf_transfer",
+        "s3://b/ghp_mirror",
+        "my-sk-0123456789abcdefghij",
+    ]
+    for benign in benign_values:
+        assert scrub_secrets(f"path={benign}") == f"path={benign}"
+        assert validate_env_mapping({"NORMAL_VAR": benign}) == {"NORMAL_VAR": benign}
+
+    # N1 positive key probes: suffix and exact secret env keys MUST be rejected!
     for secret_key in (
+        "HF_TOKEN",
         "HUGGING_FACE_HUB_TOKEN",
         "HF_HUB_TOKEN",
+        "GITHUB_TOKEN",
+        "GITLAB_TOKEN",
         "SLACK_TOKEN",
-        "MY_SERVICE_AUTH_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "WANDB_API_KEY",
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "API_KEY",
+        "AZURE_OPENAI_KEY",
+        "MY_SERVICE_API_KEY",
         "DB_PASSWORD",
         "CUSTOM_PRIVATE_KEY",
+        "APP_SIGNING_KEY",
+        "DATA_ENCRYPTION_KEY",
+        "SERVICE_CREDENTIALS",
     ):
         with pytest.raises(PropagatorPolicyError, match="secret-looking"):
             validate_env_mapping({secret_key: "harmless-placeholder"})
-    # Non-secret tokenizer flag remains permitted.
-    assert validate_env_mapping({"TOKENIZERS_PARALLELISM": "false"}) == {
-        "TOKENIZERS_PARALLELISM": "false"
+
+    # N1 negative key probes: benign tokenizer/git/path env keys MUST be allowed!
+    benign_keys = (
+        "PAD_TOKEN_ID",
+        "EOS_TOKEN_ID",
+        "BOS_TOKEN",
+        "EOS_TOKEN",
+        "PAD_TOKEN",
+        "MAX_TOKEN_LEN",
+        "TOKEN_BUDGET",
+        "HF_HUB_DISABLE_IMPLICIT_TOKEN",
+        "HF_TOKEN_PATH",
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "AUTHZ_MODE",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "PRIVATE_KEY_PATH",
+        "TOKENIZERS_PARALLELISM",
+    )
+    for ok_key in benign_keys:
+        assert validate_env_mapping({ok_key: "non-secret-val"}) == {ok_key: "non-secret-val"}
+
+    # N1 end-to-end allowed_env_keys wiring across PropagatorClient.create_job,
+    # WorkflowRunConfig, and PropagatorSessionConfig (while still rejecting secret values!).
+    submitted_specs: list[dict[str, Any]] = []
+
+    def ok_job_transport(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+        stream: bool,
+    ) -> HttpResponse:
+        if method == "POST" and url.endswith("/v1/jobs"):
+            spec = json.loads((body or b"{}").decode("utf-8"))
+            submitted_specs.append(spec)
+            return _json_resp(201, {"job_id": "job-allow-1", "state": "queued"})
+        return _json_resp(404, {})
+
+    allow_client = PropagatorClient(
+        "https://prop.example.test",
+        api_key="nlprop_allow_test_1234",
+        transport=ok_job_transport,
+    )
+    job_spec_base = {
+        "image": "nlop-train",
+        "command": ["echo", "hi"],
+        "trust_zone": "lab-vetted",
+        "backend_kind": "podman-local",
+        "data_classification": "mit_low_risk_research",
+        "env": {"CUSTOM_MODEL_TOKEN": "non-secret-label"},
     }
+    with pytest.raises(PropagatorPolicyError, match="secret-looking"):
+        allow_client.create_job(job_spec_base)
+
+    created = allow_client.create_job(
+        job_spec_base, allowed_env_keys=frozenset({"CUSTOM_MODEL_TOKEN"})
+    )
+    assert created["job_id"] == "job-allow-1"
+    assert submitted_specs[-1]["env"] == {"CUSTOM_MODEL_TOKEN": "non-secret-label"}
+
+    # Client-level PropagatorConfig.allowed_env_keys also works cleanly.
+    cfg_allow = PropagatorConfig(
+        base_url="https://prop.example.test",
+        api_key="nlprop_allow_test_1234",
+        allowed_env_keys=frozenset({"CUSTOM_MODEL_TOKEN"}),
+    )
+    allow_client2 = PropagatorClient(cfg_allow, transport=ok_job_transport)
+    assert allow_client2.create_job(job_spec_base)["job_id"] == "job-allow-1"
+
+    # Even with an allowlisted key, an actual secret VALUE is STILL rejected!
+    with pytest.raises(PropagatorPolicyError, match="secret/token value"):
+        allow_client.create_job(
+            {**job_spec_base, "env": {"CUSTOM_MODEL_TOKEN": "hf_" + "Z" * 32}},
+            allowed_env_keys=frozenset({"CUSTOM_MODEL_TOKEN"}),
+        )
+
+    # WorkflowRunConfig and PropagatorSessionConfig honor allowed_env_keys too.
+    wf_cfg = WorkflowRunConfig(
+        workflow_name="sft_lora",
+        model="demo/m",
+        env={"CUSTOM_MODEL_TOKEN": "non-secret-label"},
+        allowed_env_keys=frozenset({"CUSTOM_MODEL_TOKEN"}),
+    )
+    assert wf_cfg.allowed_env_keys == frozenset({"CUSTOM_MODEL_TOKEN"})
+    sess_cfg = PropagatorSessionConfig(
+        base_model="demo/m",
+        env={"CUSTOM_MODEL_TOKEN": "non-secret-label"},
+        allowed_env_keys=frozenset({"CUSTOM_MODEL_TOKEN"}),
+    )
+    assert sess_cfg.allowed_env_keys == frozenset({"CUSTOM_MODEL_TOKEN"})
 
 
 def test_tar_gz_deterministic_packing_and_security_guards(tmp_path: Path):
@@ -583,6 +716,12 @@ def test_fleet_discovery_mid_lease_artifacts_and_sse_reconnect():
 
 def test_rest_to_rpc_mapping_covers_all_service_routes():
     assert map_rest_to_rpc("GET", "/v1/capabilities") == ("capabilities", {})
+    assert map_rest_to_rpc("GET", "/v1/models/m1") == ("get_model", {"model_id": "m1"})
+    assert map_rest_to_rpc("GET", "/v1/samplers/s1") == ("get_sampler", {"sampler_id": "s1"})
+    assert map_rest_to_rpc("POST", "/v1/lease/fence", {"fencing_token": "2"}) == (
+        "fence_lease",
+        {"fencing_token": "2"},
+    )
     assert map_rest_to_rpc("POST", "/v1/models", {"base_model": "m"}) == (
         "create_model",
         {"base_model": "m"},
@@ -771,6 +910,11 @@ def test_session_transport_lifecycle_spill_result_ref_409_and_close():
                         "restored_artifact": "art-12",
                     },
                 )
+            if rpc_method == "save_weights_for_sampler":
+                return _json_resp(
+                    409,
+                    {"code": "lease_fenced", "message": "lease revoked by coordinator"},
+                )
             return _json_resp(200, {"status": 200, "result": {"ok": True}, "result_ref": None})
 
         if method == "POST" and url.endswith("/v1/sessions/sess-99/cancel"):
@@ -792,6 +936,7 @@ def test_session_transport_lifecycle_spill_result_ref_409_and_close():
         required_ro_caches=("models/demo",),
         blob_spill_threshold_bytes=280,
         poll_interval_s=0.001,
+        raise_on_409=True,
     )
     assert cfg.ro_cache_paths() == {"models/demo": "/models/models/demo"}
 
@@ -900,7 +1045,7 @@ def test_session_transport_lifecycle_spill_result_ref_409_and_close():
         assert please_exc.value.code == "conflict"
         assert transport.is_fenced is False
 
-        # 4. 409 session_epoch_changed surfaces BOTH PR #16 & propagator#29 fields and fences!
+        # 4. 409 session_epoch_changed surfaces BOTH PR #16 & propagator#29 fields without fencing lease!
         rpc_before = len(rpc_requests)
         with pytest.raises(SessionEpochChangedError) as ep_exc:
             transport.request(
@@ -917,9 +1062,19 @@ def test_session_transport_lifecycle_spill_result_ref_409_and_close():
         assert ep_exc.value.current_fencing_token == "fence-new"
         assert ep_exc.value.prior_fencing_token == "fence-xyz"
         assert ep_exc.value.restored_artifact == "art-12"
+        assert transport.is_fenced is False
+
+        # 5. Exact lease_fenced 409 marks transport fenced; further mutations fail closed (0 net calls).
+        with pytest.raises(SessionLeaseFencedError):
+            transport.request(
+                "POST",
+                "/v1/models/m1/save_weights_for_sampler",
+                payload=b'{"name": "w1"}',
+                headers={"X-Nlop-Idempotency-Key": "sw-1"},
+            )
         assert transport.is_fenced is True
 
-        # 5. Further mutating RPCs after fencing fail closed immediately (0 network calls).
+        rpc_before_blocked = len(rpc_requests)
         with pytest.raises(SessionLeaseFencedError):
             transport.request(
                 "POST",
@@ -927,6 +1082,7 @@ def test_session_transport_lifecycle_spill_result_ref_409_and_close():
                 payload=b'{"name": "s1"}',
                 headers={"X-Nlop-Idempotency-Key": "save-2"},
             )
+        assert len(rpc_requests) == rpc_before_blocked
 
     # 6. Context exit cleanly cancelled the session exactly once.
     assert cancelled == ["sess-99"]
@@ -1068,6 +1224,7 @@ def test_session_transport_nda_relay_guard_and_direct_loopback():
         direct_cfg2 = PropagatorSessionConfig(
             base_model="local/model",
             direct_url=f"http://127.0.0.1:{port2}",
+            raise_on_409=True,
         )
         with PropagatorSessionTransport(direct_cfg2) as tr2:
             with pytest.raises(SessionLeaseFencedError):
@@ -1322,6 +1479,7 @@ def test_session_transport_auto_seq_presend_failure_open_cleanup_timeouts_and_re
     cfg = PropagatorSessionConfig(
         base_model="demo/m",
         auto_sequence=True,
+        raise_on_409=True,
         http_timeout_margin_s=15.0,
         poll_interval_s=0.001,
     )
@@ -1351,10 +1509,11 @@ def test_session_transport_auto_seq_presend_failure_open_cleanup_timeouts_and_re
         assert "X-Nlop-Session-Epoch" not in seen_headers[0]
 
         # Strict relay envelope detection: {"status": 1, "healthy": true, "step": 4} returned intact!
+        # Read-only health MUST NOT assign or increment X-Nlop-Seq (N5)!
         h_st, h_raw = session.request("GET", "/v1/health")
         assert h_st == 200
         assert json.loads(h_raw.decode("utf-8")) == {"status": 1, "healthy": True, "step": 4}
-        assert seen_seqs == ["1", "2"]
+        assert seen_seqs == ["1"]
 
         # Relay-gap 409 (sequence_out_of_order without expected_seq) flagged with is_relay_gap=True!
         with pytest.raises(SessionSequenceError) as gap_exc:
@@ -1460,3 +1619,487 @@ def test_sse_503_reconnect_paginated_terminal_logs_and_lean_job_spec():
     assert "files" not in fitted["input_blob"]
     assert fitted["input_blob"]["digest"] == huge_manifest["digest"]
     assert fitted["input_blob"]["file_count"] == 2000
+
+
+def test_session_transport_fence_lease_exempt_and_deterministic_key():
+    """N2: POST /v1/lease/fence works without caller idempotency key with deterministic retry key."""
+    seen_rpcs: list[tuple[dict[str, str], dict[str, Any]]] = []
+
+    def tr(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+        stream: bool,
+    ) -> HttpResponse:
+        if method == "POST" and url.endswith("/v1/sessions/sess-f/rpc"):
+            env = json.loads((body or b"{}").decode("utf-8"))
+            seen_rpcs.append((dict(headers), env))
+            return _json_resp(200, {"status": 200, "result": {"fenced": True}})
+        return _json_resp(404, {})
+
+    client = PropagatorClient("https://prop.example.test", api_key="nlprop_k_1234", transport=tr)
+    cfg = PropagatorSessionConfig(
+        base_model="demo/m",
+        session_id="sess-f",
+        lease_id="lease-f",
+        fencing_token="fence-1",
+    )
+    transport = PropagatorSessionTransport(cfg, client=client, cancel_on_close=False)
+
+    payload = b'{"lease_id": "lease-f", "fencing_token": "2"}'
+    st1, raw1 = transport.request("POST", "/v1/lease/fence", payload=payload)
+    st2, raw2 = transport.request("POST", "/v1/lease/fence", payload=payload)
+    assert st1 == 200 and st2 == 200
+    assert json.loads(raw1.decode("utf-8")) == {"fenced": True}
+    assert json.loads(raw2.decode("utf-8")) == {"fenced": True}
+    assert len(seen_rpcs) == 2
+    assert seen_rpcs[0][1]["method"] == "fence_lease"
+    assert seen_rpcs[0][1]["idempotency_key"].startswith("fence-")
+    assert seen_rpcs[0][1]["idempotency_key"] == seen_rpcs[1][1]["idempotency_key"]
+    assert seen_rpcs[0][1]["request_id"] == seen_rpcs[1][1]["request_id"]
+    assert "X-Nlop-Seq" not in seen_rpcs[0][0]
+
+
+def test_session_transport_readonly_nonblocking_and_short_timeout_layering():
+    """N3/N8: Read-only health/sample finish promptly during a slow blocking mutation + short timeout."""
+    mutation_entered = threading.Event()
+    release_mutation = threading.Event()
+    recorded_calls: list[tuple[str, float, float, str | None]] = []
+    rec_lock = threading.Lock()
+
+    def tr(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+        stream: bool,
+    ) -> HttpResponse:
+        if method == "POST" and url.endswith("/v1/sessions/sess-conc/rpc"):
+            env = json.loads((body or b"{}").decode("utf-8"))
+            rpc_m = env["method"]
+            with rec_lock:
+                recorded_calls.append((rpc_m, env["timeout_s"], timeout, headers.get("X-Nlop-Seq")))
+            if rpc_m == "forward_backward" and env["payload"].get("model_id") == "m1":
+                mutation_entered.set()
+                release_mutation.wait(timeout=5.0)
+                return _json_resp(200, {"status": 200, "result": {"loss": 0.5}})
+            return _json_resp(200, {"status": 200, "result": {"ok": rpc_m}})
+        return _json_resp(404, {})
+
+    client = PropagatorClient("https://prop.example.test", api_key="nlprop_k_1234", transport=tr)
+    cfg = PropagatorSessionConfig(
+        base_model="demo/m",
+        session_id="sess-conc",
+        lease_id="lease-c",
+        fencing_token="fence-c",
+        auto_sequence=True,
+        http_timeout_margin_s=15.0,
+    )
+    transport = PropagatorSessionTransport(cfg, client=client, cancel_on_close=False)
+
+    mut_result: list[tuple[int, bytes]] = []
+    mut_errors: list[BaseException] = []
+
+    def _run_slow_mutation() -> None:
+        try:
+            mut_result.append(
+                transport.request(
+                    "POST",
+                    "/v1/models/m1/forward_backward",
+                    payload=b'{"datums": []}',
+                    headers={"X-Nlop-Idempotency-Key": "slow-fb-1"},
+                    timeout=30.0,
+                )
+            )
+        except BaseException as exc:  # noqa: BLE001
+            mut_errors.append(exc)
+
+    worker = threading.Thread(target=_run_slow_mutation, daemon=True)
+    worker.start()
+    try:
+        assert mutation_entered.wait(timeout=2.0), "slow mutation did not enter transport"
+
+        # 1. Read-only health & sample complete immediately while m1 mutation is blocked!
+        t0 = time.monotonic()
+        h_st, h_raw = transport.request("GET", "/v1/health", timeout=0.5)
+        s_st, s_raw = transport.request(
+            "POST", "/v1/samplers/s1/sample", payload=b'{"prompt": [1]}', timeout=0.5
+        )
+        # 2. A mutation on a DIFFERENT model m2 also runs without waiting for m1!
+        m2_st, m2_raw = transport.request(
+            "POST",
+            "/v1/models/m2/optim_step",
+            payload=b'{"lr": 0.001}',
+            headers={"X-Nlop-Idempotency-Key": "m2-opt-1"},
+            timeout=0.5,
+        )
+        elapsed = time.monotonic() - t0
+        assert h_st == 200 and json.loads(h_raw.decode("utf-8")) == {"ok": "health"}
+        assert s_st == 200 and json.loads(s_raw.decode("utf-8")) == {"ok": "sample"}
+        assert m2_st == 200 and json.loads(m2_raw.decode("utf-8")) == {"ok": "optim_step"}
+        assert elapsed < 0.4
+
+        # 3. Another mutation on the SAME model m1 with tiny timeout respects lock timeout!
+        with pytest.raises(SessionTransportError) as lock_exc:
+            transport.request(
+                "POST",
+                "/v1/models/m1/optim_step",
+                payload=b'{"lr": 0.001}',
+                headers={"X-Nlop-Idempotency-Key": "m1-opt-blocked"},
+                timeout=0.05,
+            )
+        assert lock_exc.value.code == "timeout"
+        assert lock_exc.value.http_status == 504
+    finally:
+        release_mutation.set()
+        worker.join(timeout=2.0)
+
+    assert not mut_errors
+    assert mut_result[0][0] == 200
+
+    # Verify short timeout layering (0.5s caller -> relay 1.0s, HTTP socket 2.0s, NOT 16.0s!)
+    by_method = {m: (rt, ht, seq) for m, rt, ht, seq in recorded_calls}
+    assert by_method["health"] == (1.0, 2.0, None)
+    assert by_method["sample"] == (1.0, 2.0, None)
+    assert by_method["optim_step"] == (1.0, 2.0, "1")
+
+
+def test_session_transport_default_409_return_and_timeout_resync_recovery():
+    """N4: Default raise_on_409=False returns (409, body) cleanly + timeout -> get_model -> retry."""
+    rpc_log: list[tuple[dict[str, str], dict[str, Any]]] = []
+    fb_attempts = 0
+
+    def tr(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+        stream: bool,
+    ) -> HttpResponse:
+        nonlocal fb_attempts
+        if method == "POST" and url.endswith("/v1/sessions/sess-r/rpc"):
+            env = json.loads((body or b"{}").decode("utf-8"))
+            rpc_log.append((dict(headers), env))
+            m = env["method"]
+            if m == "forward_backward":
+                fb_attempts += 1
+                if fb_attempts == 1:
+                    # Simulate ambiguous transport timeout on first attempt!
+                    raise PropagatorApiError("gateway read timeout", code="timeout", http_status=504)
+                return _json_resp(200, {"status": 200, "result": {"loss": 0.25, "step": 1}})
+            if m == "get_model":
+                return _json_resp(
+                    200,
+                    {
+                        "status": 200,
+                        "result": {"model_id": env["payload"]["model_id"], "next_seq": 1, "session_epoch": 5},
+                    },
+                )
+            if m == "forward":
+                return _json_resp(
+                    409,
+                    {"code": "sequence_out_of_order", "expected_seq": 2, "observed_seq": 4},
+                )
+            if m == "optim_step":
+                return _json_resp(
+                    409,
+                    {"code": "session_epoch_changed", "current_epoch": 6, "observed_epoch": 5},
+                )
+            if m == "save_state":
+                return _json_resp(409, {"code": "lease_fenced", "message": "stale lease"})
+            return _json_resp(200, {"status": 200, "result": {"ok": True}})
+        return _json_resp(404, {})
+
+    client = PropagatorClient("https://prop.example.test", api_key="nlprop_k_1234", transport=tr)
+    cfg = PropagatorSessionConfig(
+        base_model="demo/m",
+        session_id="sess-r",
+        lease_id="lease-r",
+        fencing_token="fence-r",
+    )
+    assert cfg.raise_on_409 is False  # Default ServiceTransport parity with HTTPServiceTransport!
+    transport = PropagatorSessionTransport(cfg, client=client, cancel_on_close=False)
+
+    # 1. Ambiguous timeout on keyed mutation -> resync via GET /v1/models/m1 -> retry with SAME key!
+    with pytest.raises(PropagatorApiError) as to_exc:
+        transport.request(
+            "POST",
+            "/v1/models/m1/forward_backward",
+            payload=b'{"datums": []}',
+            headers={"X-Nlop-Idempotency-Key": "fb-resync-1", "X-Nlop-Seq": "1"},
+        )
+    assert to_exc.value.code == "timeout"
+
+    gm_st, gm_raw = transport.request("GET", "/v1/models/m1")
+    assert gm_st == 200
+    gm_doc = json.loads(gm_raw.decode("utf-8"))
+    assert gm_doc == {"model_id": "m1", "next_seq": 1, "session_epoch": 5}
+    assert rpc_log[-1][1]["method"] == "get_model"
+
+    rt_st, rt_raw = transport.request(
+        "POST",
+        "/v1/models/m1/forward_backward",
+        payload=b'{"datums": []}',
+        headers={
+            "X-Nlop-Idempotency-Key": "fb-resync-1",
+            "X-Nlop-Seq": str(gm_doc["next_seq"]),
+            "X-Nlop-Session-Epoch": str(gm_doc["session_epoch"]),
+        },
+    )
+    assert rt_st == 200
+    assert json.loads(rt_raw.decode("utf-8")) == {"loss": 0.25, "step": 1}
+    assert rpc_log[0][1]["idempotency_key"] == rpc_log[2][1]["idempotency_key"] == "fb-resync-1"
+    assert rpc_log[0][1]["request_id"] == rpc_log[2][1]["request_id"] == "fb-resync-1"
+
+    # 2. 409 sequence_out_of_order & session_epoch_changed return (409, body) WITHOUT fencing!
+    s_st, s_body = transport.request("POST", "/v1/models/m1/forward", payload=b"{}")
+    assert s_st == 409
+    assert json.loads(s_body.decode("utf-8"))["code"] == "sequence_out_of_order"
+    assert transport.is_fenced is False
+
+    e_st, e_body = transport.request(
+        "POST",
+        "/v1/models/m1/optim_step",
+        payload=b"{}",
+        headers={"X-Nlop-Idempotency-Key": "opt-ep-1"},
+    )
+    assert e_st == 409
+    assert json.loads(e_body.decode("utf-8"))["code"] == "session_epoch_changed"
+    assert transport.is_fenced is False
+
+    # 3. Exact lease_fenced 409 returns (409, body) AND fences transport (0 net calls thereafter!).
+    f_st, f_body = transport.request(
+        "POST",
+        "/v1/models/m1/save_state",
+        payload=b'{"name": "s1"}',
+        headers={"X-Nlop-Idempotency-Key": "save-fence-1"},
+    )
+    assert f_st == 409
+    assert json.loads(f_body.decode("utf-8"))["code"] == "lease_fenced"
+    assert transport.is_fenced is True
+
+    calls_before = len(rpc_log)
+    f2_st, f2_body = transport.request(
+        "POST",
+        "/v1/models/m1/save_state",
+        payload=b'{"name": "s2"}',
+        headers={"X-Nlop-Idempotency-Key": "save-fence-2"},
+    )
+    assert f2_st == 409
+    assert json.loads(f2_body.decode("utf-8"))["code"] == "lease_fenced"
+    assert len(rpc_log) == calls_before  # ZERO network calls once fenced!
+
+
+def test_session_transport_per_model_auto_sequence_retry_reuse_and_load_state_reset():
+    """N5: auto_sequence is per-model, mutation-only, reuses seq on retry, and resets on load_state."""
+    sent: list[tuple[str, str | None, str | None, str]] = []
+    fail_once = {"done": False}
+
+    def tr(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+        stream: bool,
+    ) -> HttpResponse:
+        if method == "POST" and url.endswith("/v1/sessions/sess-mseq/rpc"):
+            env = json.loads((body or b"{}").decode("utf-8"))
+            m = env["method"]
+            mid = env["payload"].get("model_id")
+            sent.append((m, mid, headers.get("X-Nlop-Seq"), env["idempotency_key"]))
+            if m == "forward_backward" and mid == "m1" and not fail_once["done"]:
+                fail_once["done"] = True
+                raise PropagatorApiError("transient timeout", code="timeout", http_status=504)
+            return _json_resp(200, {"status": 200, "result": {"ok": True}})
+        return _json_resp(404, {})
+
+    client = PropagatorClient("https://prop.example.test", api_key="nlprop_k_1234", transport=tr)
+    cfg = PropagatorSessionConfig(
+        base_model="demo/m",
+        session_id="sess-mseq",
+        lease_id="lease-ms",
+        fencing_token="fence-ms",
+        auto_sequence=True,
+    )
+    transport = PropagatorSessionTransport(cfg, client=client, cancel_on_close=False)
+
+    # Read-only calls NEVER increment or attach X-Nlop-Seq.
+    transport.request("GET", "/v1/health")
+    transport.request("GET", "/v1/models/m1")
+    transport.request("POST", "/v1/models/m1/forward", payload=b"{}")
+    transport.request("POST", "/v1/samplers/s1/sample", payload=b'{"prompt": [1]}')
+    assert all(seq is None for _, _, seq, _ in sent)
+
+    # m1 mutation 1 fails with timeout -> gets seq=1.
+    with pytest.raises(PropagatorApiError):
+        transport.request(
+            "POST",
+            "/v1/models/m1/forward_backward",
+            payload=b"{}",
+            headers={"X-Nlop-Idempotency-Key": "m1-k1"},
+        )
+    # Retry with SAME key reuses seq=1!
+    transport.request(
+        "POST",
+        "/v1/models/m1/forward_backward",
+        payload=b"{}",
+        headers={"X-Nlop-Idempotency-Key": "m1-k1"},
+    )
+    # m1 mutation 2 gets seq=2; m2 mutation 1 gets independent seq=1!
+    transport.request(
+        "POST",
+        "/v1/models/m1/optim_step",
+        payload=b"{}",
+        headers={"X-Nlop-Idempotency-Key": "m1-k2"},
+    )
+    transport.request(
+        "POST",
+        "/v1/models/m2/forward_backward",
+        payload=b"{}",
+        headers={"X-Nlop-Idempotency-Key": "m2-k1"},
+    )
+    # load_state on m1 sends seq=3 and resets m1's seq counter (without affecting m2!).
+    transport.request(
+        "POST",
+        "/v1/models/m1/load_state",
+        payload=b'{"path": "ckpt-1"}',
+        headers={"X-Nlop-Idempotency-Key": "m1-load"},
+    )
+    transport.request(
+        "POST",
+        "/v1/models/m1/forward_backward",
+        payload=b"{}",
+        headers={"X-Nlop-Idempotency-Key": "m1-post-load"},
+    )
+    transport.request(
+        "POST",
+        "/v1/models/m2/optim_step",
+        payload=b"{}",
+        headers={"X-Nlop-Idempotency-Key": "m2-k2"},
+    )
+
+    mut_trace = [(m, mid, seq, k) for m, mid, seq, k in sent if seq is not None]
+    assert mut_trace == [
+        ("forward_backward", "m1", "1", "m1-k1"),
+        ("forward_backward", "m1", "1", "m1-k1"),
+        ("optim_step", "m1", "2", "m1-k2"),
+        ("forward_backward", "m2", "1", "m2-k1"),
+        ("load_state", "m1", "3", "m1-load"),
+        ("forward_backward", "m1", "1", "m1-post-load"),
+        ("optim_step", "m2", "2", "m2-k2"),
+    ]
+
+
+def test_sse_reconnect_counter_reset_on_progress_and_open_cancel_retry():
+    """N6/N7: SSE reconnect count resets after chunk progress; open() preserves ownership on cancel fail."""
+    sse_attempt = 0
+
+    def sse_prog_tr(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+        stream: bool,
+    ) -> HttpResponse:
+        nonlocal sse_attempt
+        if "/v1/jobs/job-long/logs" in url and stream:
+            sse_attempt += 1
+            if sse_attempt <= 4:
+                return HttpResponse(
+                    status=200,
+                    headers={},
+                    lines=[
+                        f"id: {sse_attempt - 1}",
+                        "event: log",
+                        f'data: {{"seq": {sse_attempt - 1}, "text": "chunk-{sse_attempt}"}}',
+                        "",
+                    ],
+                )
+            return HttpResponse(
+                status=200,
+                headers={},
+                lines=["event: done", 'data: {"state": "succeeded"}', ""],
+            )
+        if method == "GET" and url.endswith("/v1/jobs/job-long"):
+            return _json_resp(200, {"job_id": "job-long", "state": "running"})
+        return _json_resp(404, {})
+
+    # max_sse_reconnects=2 would fail after 4 drops UNLESS progress resets the counter!
+    client = PropagatorClient(
+        "https://prop.example.test",
+        api_key="nlprop_k_1234",
+        max_sse_reconnects=2,
+        sse_reconnect_delay_s=0.0,
+        transport=sse_prog_tr,
+    )
+    chunks = list(client.stream_logs("job-long"))
+    assert [c["text"] for c in chunks] == ["chunk-1", "chunk-2", "chunk-3", "chunk-4"]
+
+    # N6b: Terminal log pagination hitting safety cap raises PropagatorApiError instead of truncating!
+    def endless_pages_tr(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+        stream: bool,
+    ) -> HttpResponse:
+        if "/v1/jobs/job-cap/logs" in url and stream:
+            return HttpResponse(status=200, headers={}, lines=[])
+        if method == "GET" and url.endswith("/v1/jobs/job-cap"):
+            return _json_resp(200, {"job_id": "job-cap", "state": "succeeded"})
+        if "/v1/jobs/job-cap/logs" in url and not stream:
+            after = int(url.split("after_seq=")[1].split("&")[0])
+            return _json_resp(
+                200,
+                {"chunks": [{"seq": after, "text": f"line-{after}"}], "next_seq": after + 1},
+            )
+        return _json_resp(404, {})
+
+    cap_client = PropagatorClient(
+        "https://prop.example.test",
+        api_key="nlprop_k_1234",
+        sse_reconnect_delay_s=0.0,
+        transport=endless_pages_tr,
+    )
+    with pytest.raises(PropagatorApiError) as cap_exc:
+        list(cap_client.stream_logs("job-cap"))
+    assert cap_exc.value.code == "log_pagination_truncated"
+
+    # N7: If open() cancel fails with 503, _owns_session remains True so close() retries cancel!
+    cancel_attempts = 0
+
+    def fail_then_ok_cancel_tr(method: str, url: str, *_a: Any) -> HttpResponse:
+        nonlocal cancel_attempts
+        if method == "POST" and url.endswith("/v1/sessions"):
+            return _json_resp(201, {"session_id": "sess-retry-cancel"})
+        if method == "GET" and url.endswith("/v1/sessions/sess-retry-cancel"):
+            return _json_resp(500, {"error": "wait failed"})
+        if method == "POST" and url.endswith("/v1/sessions/sess-retry-cancel/cancel"):
+            cancel_attempts += 1
+            if cancel_attempts == 1:
+                return _json_resp(503, {"error": "transient cancel outage"})
+            return _json_resp(200, {"state": "cancelled"})
+        return _json_resp(404, {})
+
+    c2 = PropagatorClient(
+        "https://prop.example.test", api_key="nlprop_k_1234", transport=fail_then_ok_cancel_tr
+    )
+    tr = PropagatorSessionTransport(
+        PropagatorSessionConfig(base_model="demo/m", poll_interval_s=0.001),
+        client=c2,
+    )
+    with pytest.raises(PropagatorApiError):
+        tr.open()
+    assert cancel_attempts == 1
+    assert tr.close_error is not None
+    # Follow-up close() MUST retry cancellation because _owns_session was preserved!
+    tr.close()
+    assert cancel_attempts == 2
+    assert tr.close_error is None

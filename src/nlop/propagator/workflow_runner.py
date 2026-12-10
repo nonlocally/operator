@@ -51,6 +51,7 @@ class WorkflowRunConfig:
     extra_args: tuple[str, ...] = ()
     include_default_train_args: bool = True
     env: Mapping[str, str] = field(default_factory=dict)
+    allowed_env_keys: frozenset[str] = field(default_factory=frozenset)
     idempotency_key: str | None = None
     max_attempts: int = 1
     output_globs: tuple[str, ...] = ("**/*",)
@@ -67,13 +68,19 @@ class WorkflowRunConfig:
                 f"PropagatorWorkflowRunner supports training workflows {sorted(TRAINING_WORKFLOW_KINDS)}"
             )
 
+        if isinstance(self.allowed_env_keys, (str, bytes)):
+            raise PropagatorPolicyError("allowed_env_keys must be an iterable of env key names")
+        normalized_allow = frozenset(str(k) for k in self.allowed_env_keys)
+        object.__setattr__(self, "allowed_env_keys", normalized_allow)
         validate_data_classification(
             self.data_classification,
             self.trust_zone,
             self.backend_kind,
             allow_restricted=self.allow_restricted,
         )
-        validate_env_mapping(self.env, reject_secrets=True)
+        validate_env_mapping(
+            self.env, reject_secrets=True, allowed_env_keys=normalized_allow
+        )
 
         caches_list = list(self.required_ro_caches)
         if self.model_ro_cache is not None:
@@ -234,7 +241,9 @@ class PropagatorWorkflowRunner:
             config.backend_kind,
             allow_restricted=config.allow_restricted,
         )
-        env = validate_env_mapping(config.env, reject_secrets=True)
+        env = validate_env_mapping(
+            config.env, reject_secrets=True, allowed_env_keys=config.allowed_env_keys
+        )
         assert config.gpu_count is not None
 
         resources: dict[str, Any] = {
@@ -294,7 +303,11 @@ class PropagatorWorkflowRunner:
                 allow_restricted=config.allow_restricted,
             )
 
-        return self._client.create_job(spec, allow_restricted=config.allow_restricted)
+        return self._client.create_job(
+            spec,
+            allow_restricted=config.allow_restricted,
+            allowed_env_keys=config.allowed_env_keys,
+        )
 
     def _verify_pulled_adapters(
         self,

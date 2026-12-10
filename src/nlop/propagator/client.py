@@ -57,25 +57,58 @@ _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
-_NLPROP_TOKEN_RE = re.compile(r"\bnlprop_[A-Za-z0-9._-]+")
-_BEARER_TOKEN_RE = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
+_NLPROP_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])nlprop_[A-Za-z0-9_-]{8,}")
+_BEARER_TOKEN_RE = re.compile(r"(?i)(?<![A-Za-z0-9_-])(Bearer\s+)\S{8,}")
 _PROVIDER_TOKEN_RE = re.compile(
     r"(?:"
-    r"\bsk-proj-[A-Za-z0-9_-]+"
-    r"|\bsk-ant-[A-Za-z0-9_-]+"
-    r"|\bxox[baprs]-[A-Za-z0-9-]+"
-    r"|\bglpat-[A-Za-z0-9_-]+"
-    r"|\bgh[pousr]_[A-Za-z0-9]+"
-    r"|\bhf_[A-Za-z0-9]+"
-    r"|\bAKIA[0-9A-Z]{16}\b"
-    r"|\bsk-[A-Za-z0-9_-]{16,}"
+    r"(?<![A-Za-z0-9_-])hf_[A-Za-z0-9]{30,}"
+    r"|(?<![A-Za-z0-9_-])gh[pousr]_[A-Za-z0-9]{36,}"
+    r"|(?<![A-Za-z0-9_-])github_pat_[A-Za-z0-9_]{22,}"
+    r"|(?<![A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{20,}"
+    r"|(?<![A-Za-z0-9_-])sk-(?:proj-|ant-[A-Za-z0-9_-]*-)?[A-Za-z0-9_-]{20,}"
+    r"|(?<![A-Za-z0-9_-])(?:sk|pk)_live_[A-Za-z0-9]{16,}"
+    r"|(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|(?<![A-Za-z0-9_-])xapp-[A-Za-z0-9-]{10,}"
+    r"|(?<![A-Za-z0-9_-])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9_-])"
+    r"|(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}"
+    r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
     r"|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
     r"|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
     r")"
 )
-_SECRET_ENV_KEY_RE = re.compile(
-    r"(?i)(?:^|_)(?:[A-Z0-9]*TOKEN|SECRET[A-Z0-9]*|PASSWORD[A-Z0-9]*|PASSWD[A-Z0-9]*|"
-    r"PRIVATE_KEY|API_?KEY|CREDENTIAL[A-Z0-9]*|AUTH[A-Z0-9]*)(?:_|$)"
+_SAFE_NON_SECRET_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "BOS_TOKEN",
+        "EOS_TOKEN",
+        "PAD_TOKEN",
+        "UNK_TOKEN",
+        "SEP_TOKEN",
+        "CLS_TOKEN",
+        "MASK_TOKEN",
+        "HF_HUB_DISABLE_IMPLICIT_TOKEN",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+    }
+)
+_EXACT_SECRET_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "HF_TOKEN",
+        "HUGGING_FACE_HUB_TOKEN",
+        "GITHUB_TOKEN",
+        "GITLAB_TOKEN",
+        "SLACK_TOKEN",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "WANDB_API_KEY",
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "API_KEY",
+        "AZURE_OPENAI_KEY",
+    }
+)
+_SECRET_ENV_KEY_SUFFIX_RE = re.compile(
+    r"(?i)_(?:TOKEN|SECRET|PASSWORD|PASSWD|PWD|PASS|API_?KEY|"
+    r"PRIVATE_KEY|CREDENTIALS?|SIGNING_KEY|ENCRYPTION_KEY|OPENAI_KEY)$"
 )
 
 _RESERVED_ENV_EXACT: frozenset[str] = frozenset(
@@ -252,9 +285,12 @@ def assert_no_secrets_in_env(
     allowed_env_keys: Iterable[str] = (),
 ) -> None:
     """Reject secret-looking keys or token values in plaintext ``JobSpec.env``."""
-    allowlist = {str(k) for k in allowed_env_keys}
+    allowlist = {str(k).upper() for k in allowed_env_keys} | _SAFE_NON_SECRET_ENV_KEYS
     for key, val in env.items():
-        if key not in allowlist and _SECRET_ENV_KEY_RE.search(key):
+        upper_key = key.upper()
+        if upper_key not in allowlist and (
+            upper_key in _EXACT_SECRET_ENV_KEYS or _SECRET_ENV_KEY_SUFFIX_RE.search(key)
+        ):
             raise PropagatorPolicyError(
                 f"Refusing to place secret-looking env key {key!r} in plaintext JobSpec.env"
             )
@@ -600,6 +636,7 @@ class PropagatorConfig:
     max_sse_reconnects: int = 100
     sse_reconnect_delay_s: float = 0.25
     max_artifact_bytes: int = DEFAULT_MAX_ARTIFACT_BYTES
+    allowed_env_keys: frozenset[str] = field(default_factory=frozenset)
 
     def __post_init__(self) -> None:
         if not isinstance(self.base_url, str) or not self.base_url.strip():
@@ -649,6 +686,11 @@ class PropagatorConfig:
             or self.max_artifact_bytes <= 0
         ):
             raise PropagatorPolicyError("max_artifact_bytes must be a positive integer")
+        if isinstance(self.allowed_env_keys, (str, bytes)):
+            raise PropagatorPolicyError("allowed_env_keys must be an iterable of env key names")
+        object.__setattr__(
+            self, "allowed_env_keys", frozenset(str(k) for k in self.allowed_env_keys)
+        )
 
     def __repr__(self) -> str:
         masked_key = "***" if self.api_key else None
@@ -673,6 +715,7 @@ class PropagatorConfig:
         max_sse_reconnects: int = 100,
         sse_reconnect_delay_s: float = 0.25,
         max_artifact_bytes: int = DEFAULT_MAX_ARTIFACT_BYTES,
+        allowed_env_keys: Iterable[str] = (),
     ) -> PropagatorConfig:
         """Resolve Propagator URL and credentials from env vars and ``0600`` key file."""
         env = os.environ if environ is None else environ
@@ -722,6 +765,7 @@ class PropagatorConfig:
             max_sse_reconnects=max_sse_reconnects,
             sse_reconnect_delay_s=sse_reconnect_delay_s,
             max_artifact_bytes=max_artifact_bytes,
+            allowed_env_keys=frozenset(allowed_env_keys),
         )
 
 
@@ -1497,9 +1541,13 @@ class PropagatorClient:
         max_sse_reconnects: int = 100,
         sse_reconnect_delay_s: float = 0.25,
         max_artifact_bytes: int | None = None,
+        allowed_env_keys: Iterable[str] = (),
     ) -> None:
         if isinstance(config, PropagatorConfig):
             self.config = config
+            self._allowed_env_keys = config.allowed_env_keys | frozenset(
+                str(k) for k in allowed_env_keys
+            )
             if max_artifact_bytes is not None:
                 if (
                     isinstance(max_artifact_bytes, bool)
@@ -1523,8 +1571,10 @@ class PropagatorClient:
                 max_sse_reconnects=max_sse_reconnects,
                 sse_reconnect_delay_s=sse_reconnect_delay_s,
                 max_artifact_bytes=resolved_max_art,
+                allowed_env_keys=frozenset(allowed_env_keys),
             )
             self._max_artifact_bytes = self.config.max_artifact_bytes
+            self._allowed_env_keys = self.config.allowed_env_keys
         self._transport: HttpTransport = transport or _stdlib_http_transport
 
     @classmethod
@@ -1540,6 +1590,7 @@ class PropagatorClient:
         transport: HttpTransport | None = None,
         timeout_s: float = 30.0,
         max_artifact_bytes: int = DEFAULT_MAX_ARTIFACT_BYTES,
+        allowed_env_keys: Iterable[str] = (),
     ) -> PropagatorClient:
         cfg = PropagatorConfig.from_env_and_files(
             base_url=base_url,
@@ -1550,6 +1601,7 @@ class PropagatorClient:
             environ=environ,
             timeout_s=timeout_s,
             max_artifact_bytes=max_artifact_bytes,
+            allowed_env_keys=allowed_env_keys,
         )
         return cls(cfg, transport=transport)
 
@@ -2541,6 +2593,7 @@ class PropagatorClient:
         spec_dict: Mapping[str, Any],
         *,
         allow_restricted: bool = False,
+        allowed_env_keys: Iterable[str] = (),
     ) -> dict[str, Any]:
         """Validate placement/classification locally and submit ``POST /v1/jobs``."""
         if not isinstance(spec_dict, Mapping):
@@ -2560,8 +2613,9 @@ class PropagatorClient:
             backend_kind,
             allow_restricted=allow_restricted,
         )
+        effective_allow = self._allowed_env_keys | frozenset(str(k) for k in allowed_env_keys)
         if "env" in spec and spec["env"] is not None:
-            spec["env"] = validate_env_mapping(spec["env"])
+            spec["env"] = validate_env_mapping(spec["env"], allowed_env_keys=effective_allow)
         if "required_ro_caches" in spec and spec["required_ro_caches"] is not None:
             spec["required_ro_caches"] = [
                 validate_relative_posix_path(c, allow_glob=False)
@@ -2602,10 +2656,10 @@ class PropagatorClient:
             raise PropagatorApiError("Invalid /v1/jobs list response", http_status=502)
         return [dict(item) for item in raw_items if isinstance(item, Mapping)]
 
-    def cancel_job(self, job_id: str) -> dict[str, Any]:
+    def cancel_job(self, job_id: str, *, timeout_s: float | None = None) -> dict[str, Any]:
         if not isinstance(job_id, str) or not _SAFE_ID_RE.fullmatch(job_id):
             raise PropagatorPolicyError(f"Invalid job_id: {job_id!r}")
-        data = self._request_json("POST", f"/v1/jobs/{job_id}/cancel")
+        data = self._request_json("POST", f"/v1/jobs/{job_id}/cancel", timeout_s=timeout_s)
         if not isinstance(data, dict):
             raise PropagatorApiError("Invalid cancel_job response", http_status=502)
         return data
@@ -2686,6 +2740,7 @@ class PropagatorClient:
                 params["after_seq"] = (last_seen_seq + 1) if last_seen_seq is not None else after_seq
 
             stream_terminal = False
+            chunks_in_attempt = 0
             url = self._resolve_url(f"/v1/jobs/{job_id}/logs", params=params)
             try:
                 resp = self._send(
@@ -2712,6 +2767,7 @@ class PropagatorClient:
                             event_name = "message"
                             data_lines = []
                             if chunk is not None:
+                                chunks_in_attempt += 1
                                 yield chunk
                             if done:
                                 stream_terminal = True
@@ -2747,6 +2803,7 @@ class PropagatorClient:
                             event_name, data_lines, last_seen_seq
                         )
                         if chunk is not None:
+                            chunks_in_attempt += 1
                             yield chunk
                         if done:
                             stream_terminal = True
@@ -2758,15 +2815,21 @@ class PropagatorClient:
                 if exc.code != "transport_error" and exc.http_status not in (502, 503, 504):
                     raise
 
+            if chunks_in_attempt > 0:
+                reconnects = 0
+
             if stream_terminal:
                 return
 
             job = self.get_job(job_id)
             if job.get("state") in TERMINAL_JOB_STATES:
                 cursor = (last_seen_seq + 1) if last_seen_seq is not None else after_seq
-                for _page in range(1000):
+                max_pages = 1000
+                hit_page_cap = True
+                for _page in range(max_pages):
                     remaining, next_seq = self.get_logs(job_id, after_seq=cursor)
                     if not remaining:
+                        hit_page_cap = False
                         break
                     progressed = False
                     for chunk in remaining:
@@ -2777,10 +2840,22 @@ class PropagatorClient:
                             yield chunk
                     if next_seq is None or next_seq <= cursor:
                         if not progressed:
+                            hit_page_cap = False
                             break
-                        cursor = (last_seen_seq + 1) if last_seen_seq is not None else cursor + len(remaining)
+                        cursor = (
+                            (last_seen_seq + 1)
+                            if last_seen_seq is not None
+                            else cursor + len(remaining)
+                        )
                     else:
                         cursor = next_seq
+                if hit_page_cap:
+                    raise PropagatorApiError(
+                        f"Terminal log pagination for job {job_id!r} hit safety cap "
+                        f"({max_pages} pages) before draining",
+                        code="log_pagination_truncated",
+                        http_status=502,
+                    )
                 return
 
             reconnects += 1
@@ -2831,6 +2906,7 @@ class PropagatorClient:
         timeout_s: float = 3600.0,
         allow_restricted: bool = False,
         allow_overwrite: bool = False,
+        allowed_env_keys: Iterable[str] = (),
     ) -> dict[str, Any]:
         """Pack/upload optional input, submit job, follow/wait, and optionally unpack outputs."""
         spec = dict(spec_dict)
@@ -2859,7 +2935,11 @@ class PropagatorClient:
                 allow_restricted=allow_restricted,
             )
 
-        created = self.create_job(spec, allow_restricted=allow_restricted)
+        created = self.create_job(
+            spec,
+            allow_restricted=allow_restricted,
+            allowed_env_keys=allowed_env_keys,
+        )
         job_id = str(created["job_id"])
 
         if follow_logs or log_callback is not None:
@@ -2898,6 +2978,7 @@ class PropagatorClient:
         *,
         allow_restricted: bool = False,
         use_jobs_endpoint: bool = False,
+        allowed_env_keys: Iterable[str] = (),
     ) -> dict[str, Any]:
         """Validate placement/classification/env and create a Propagator session lease."""
         if not isinstance(spec_dict, Mapping):
@@ -2916,8 +2997,11 @@ class PropagatorClient:
             backend_kind,
             allow_restricted=allow_restricted,
         )
+        effective_allow = self._allowed_env_keys | frozenset(str(k) for k in allowed_env_keys)
         if "env" in spec and spec["env"] is not None:
-            spec["env"] = validate_env_mapping(spec["env"], reject_secrets=True)
+            spec["env"] = validate_env_mapping(
+                spec["env"], reject_secrets=True, allowed_env_keys=effective_allow
+            )
         if "required_ro_caches" in spec and spec["required_ro_caches"] is not None:
             spec["required_ro_caches"] = [
                 validate_relative_posix_path(c, allow_glob=False)

@@ -330,7 +330,7 @@ def _cmd_verify_reward(args: argparse.Namespace) -> int:
         batch_chunk_size=args.chunk_size,
         max_concurrency=args.max_concurrency,
         walltime_s=args.walltime,
-        timeout_s=float(args.walltime) + 60.0,
+        timeout_s=float(args.walltime) + 300.0,
     )
     with _build_client(args, require_auth=True) as client:
         backend = PropagatorRewardBackend(client, rew_cfg)

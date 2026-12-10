@@ -545,3 +545,114 @@ def test_reward_backend_cancels_orphaned_job_on_timeout():
         backend.score_batch([{"candidate_id": "c1", "completion": "42"}])
     assert exc_info.value.kind == "timeout"
     assert cancelled_jobs == ["job-orphan-1"]
+
+
+def test_reward_backend_cancels_running_siblings_and_skips_queued_chunks():
+    """N8: When one chunk fails, active siblings are cancelled with bounded timeout and queued skipped."""
+    lock = threading.Lock()
+    blobs: dict[str, bytes] = {}
+    submitted_cids: list[str] = []
+    job_states: dict[str, str] = {}
+    cancel_calls: list[tuple[str, float]] = []
+    c1_running = threading.Event()
+    c1_cancelled = threading.Event()
+    counter = 0
+
+    def sibling_transport(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+        stream: bool,
+    ) -> HttpResponse:
+        nonlocal counter
+        if method == "POST" and url.endswith("/v1/blobs/upload-urls"):
+            dig = json.loads((body or b"{}").decode("utf-8"))["digest"]
+            return _json_resp(
+                200,
+                {
+                    "digest": dig,
+                    "url": f"/v1/blobs/put/{dig}",
+                    "method": "PUT",
+                    "mode": "local-http",
+                    "requires_api_auth": True,
+                    "headers": {},
+                    "expires_at": "2030-01-01T00:00:00Z",
+                },
+            )
+        if method == "PUT" and "/v1/blobs/put/" in url:
+            dig = url.split("/v1/blobs/put/", 1)[1]
+            with lock:
+                blobs[dig] = body or b""
+            return HttpResponse(status=200, headers={}, body=b"")
+        if method == "POST" and url.endswith("/v1/jobs"):
+            spec = json.loads((body or b"{}").decode("utf-8"))
+            in_dig = spec["input_blob"]["digest"]
+            with lock:
+                counter += 1
+                jid = f"job-sib-{counter}"
+                raw = blobs[in_dig]
+            in_files = extract_tar_gz_to_dict(raw, expected_digest=in_dig)
+            req_doc = json.loads(in_files["reward_request.json"].decode("utf-8"))
+            cid = req_doc["candidates"][0]["candidate_id"]
+            with lock:
+                submitted_cids.append(cid)
+                if cid == "c0":
+                    job_states[jid] = "oom"
+                else:
+                    job_states[jid] = "running"
+            if cid == "c1":
+                c1_running.set()
+            return _json_resp(201, {"job_id": jid, "state": "queued"})
+        if method == "POST" and url.endswith("/cancel"):
+            jid = url.rsplit("/", 2)[1]
+            with lock:
+                cancel_calls.append((jid, timeout))
+                job_states[jid] = "cancelled"
+            c1_cancelled.set()
+            return _json_resp(200, {"job_id": jid, "state": "cancelled"})
+        if method == "GET" and "/v1/jobs/" in url:
+            jid = url.rsplit("/", 1)[1]
+            with lock:
+                st = job_states[jid]
+            if st == "oom":
+                # Wait briefly so sibling c1 is already registered in active_job_ids before failing!
+                c1_running.wait(timeout=2.0)
+                return _json_resp(
+                    200,
+                    {"job_id": jid, "state": "failed", "reason": "oom_killed", "exit_code": 137},
+                )
+            if st == "cancelled":
+                return _json_resp(
+                    200,
+                    {"job_id": jid, "state": "cancelled", "reason": "cancelled_by_user", "exit_code": 143},
+                )
+            # Still running: wait briefly for cancel signal so polling stays fast.
+            c1_cancelled.wait(timeout=0.05)
+            return _json_resp(200, {"job_id": jid, "state": "running"})
+        return _json_resp(404, {})
+
+    client = PropagatorClient(
+        "https://prop.example.test",
+        api_key="nlprop_rew_12345",
+        timeout_s=60.0,
+        transport=sibling_transport,
+    )
+    backend = PropagatorRewardBackend(
+        client,
+        _make_config(batch_chunk_size=1, max_concurrency=2, poll_interval_s=0.005),
+    )
+    items = [
+        {"candidate_id": "c0", "completion": "42"},
+        {"candidate_id": "c1", "completion": "42"},
+        {"candidate_id": "c2", "completion": "42"},
+    ]
+    with pytest.raises(RewardMeasurementFault) as exc_info:
+        backend.score_batch(items)
+    assert exc_info.value.kind == "oom_killed"
+    # Running sibling c1 MUST have been cancelled with bounded short timeout (5.0s, not 60.0s)!
+    assert len(cancel_calls) >= 1
+    assert all(t <= 5.0 for _, t in cancel_calls)
+    # Queued chunk c2 MUST have been skipped once abort_event was set!
+    assert "c2" not in submitted_cids

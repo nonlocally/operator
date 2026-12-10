@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import http.client
 import logging
 import math
@@ -42,6 +43,7 @@ DEFAULT_MAX_RPC_BODY_BYTES = 1_048_576  # 1 MiB
 MIN_RELAY_TIMEOUT_S = 1.0
 MAX_RELAY_TIMEOUT_S = 600.0
 DEFAULT_HTTP_TIMEOUT_MARGIN_S = 15.0
+_MAX_SEQ_CACHE_ENTRIES = 2048
 _BLOB_REF_RE = re.compile(r"^blob://(sha256:[0-9a-f]{64})$")
 _LOGGER = logging.getLogger(__name__)
 
@@ -66,13 +68,16 @@ MUTATING_RPC_METHODS: frozenset[str] = frozenset(
         "save_weights_for_sampler",
         "create_sampler",
         "close_sampler",
-        "fence_lease",
     }
 )
+# Monotonic fencing is naturally idempotent; caller key is optional and auto-derived if absent.
+EXEMPT_IDEMPOTENCY_RPC_METHODS: frozenset[str] = frozenset({"fence_lease"})
 READ_ONLY_RPC_METHODS: frozenset[str] = frozenset(
     {
         "capabilities",
         "health",
+        "get_model",
+        "get_sampler",
         "forward",
         "sample",
         "compute_logprobs",
@@ -102,9 +107,9 @@ _RELAY_ENVELOPE_KEYS: frozenset[str] = frozenset(
 _MODEL_ACTION_RE = re.compile(
     r"^/v1/models/([^/]+)/(forward|forward_backward|optim_step|save_state|load_state|save_weights_for_sampler)$"
 )
-_MODEL_DELETE_RE = re.compile(r"^/v1/models/([^/]+)$")
+_MODEL_ITEM_RE = re.compile(r"^/v1/models/([^/]+)$")
 _SAMPLER_ACTION_RE = re.compile(r"^/v1/samplers/([^/]+)/(sample|compute_logprobs)$")
-_SAMPLER_DELETE_RE = re.compile(r"^/v1/samplers/([^/]+)$")
+_SAMPLER_ITEM_RE = re.compile(r"^/v1/samplers/([^/]+)$")
 _CHECKPOINT_GET_RE = re.compile(r"^/v1/checkpoints/([^/]+)$")
 
 
@@ -250,15 +255,23 @@ def map_rest_to_rpc(
             body.setdefault("sampler_id", urllib.parse.unquote(m_sampler.group(1)))
             return m_sampler.group(2), body
     elif method == "DELETE":
-        m_model_del = _MODEL_DELETE_RE.fullmatch(route)
+        m_model_del = _MODEL_ITEM_RE.fullmatch(route)
         if m_model_del:
             body.setdefault("model_id", urllib.parse.unquote(m_model_del.group(1)))
             return "close_model", body
-        m_sampler_del = _SAMPLER_DELETE_RE.fullmatch(route)
+        m_sampler_del = _SAMPLER_ITEM_RE.fullmatch(route)
         if m_sampler_del:
             body.setdefault("sampler_id", urllib.parse.unquote(m_sampler_del.group(1)))
             return "close_sampler", body
     elif method == "GET":
+        m_model_get = _MODEL_ITEM_RE.fullmatch(route)
+        if m_model_get:
+            body.setdefault("model_id", urllib.parse.unquote(m_model_get.group(1)))
+            return "get_model", body
+        m_sampler_get = _SAMPLER_ITEM_RE.fullmatch(route)
+        if m_sampler_get:
+            body.setdefault("sampler_id", urllib.parse.unquote(m_sampler_get.group(1)))
+            return "get_sampler", body
         m_ckpt = _CHECKPOINT_GET_RE.fullmatch(route)
         if m_ckpt:
             body.setdefault("checkpoint_id", urllib.parse.unquote(m_ckpt.group(1)))
@@ -406,6 +419,7 @@ class PropagatorSessionConfig:
     service_socket: str = "/run/nlprop/service.sock"
     require_safetensors_adapters: bool = True
     env: Mapping[str, str] = field(default_factory=dict)
+    allowed_env_keys: frozenset[str] = field(default_factory=frozenset)
     allow_restricted: bool = False
     use_jobs_endpoint: bool = False
     lab_relay_url: str | None = None
@@ -415,7 +429,7 @@ class PropagatorSessionConfig:
     session_epoch: int | None = None
     direct_uds_path: str | None = None
     direct_url: str | None = None
-    raise_on_409: bool = True
+    raise_on_409: bool = False
     auto_sequence: bool = False
     http_timeout_margin_s: float = DEFAULT_HTTP_TIMEOUT_MARGIN_S
 
@@ -424,13 +438,19 @@ class PropagatorSessionConfig:
             raise PropagatorPolicyError("base_model must be a non-empty string")
         if not isinstance(self.image, str) or not self.image.strip():
             raise PropagatorPolicyError("image must be a non-empty string")
+        if isinstance(self.allowed_env_keys, (str, bytes)):
+            raise PropagatorPolicyError("allowed_env_keys must be an iterable of env key names")
+        normalized_allow = frozenset(str(k) for k in self.allowed_env_keys)
+        object.__setattr__(self, "allowed_env_keys", normalized_allow)
         validate_data_classification(
             self.data_classification,
             self.trust_zone,
             self.backend_kind,
             allow_restricted=self.allow_restricted,
         )
-        validate_env_mapping(self.env, reject_secrets=True)
+        validate_env_mapping(
+            self.env, reject_secrets=True, allowed_env_keys=normalized_allow
+        )
         for cache_name in self.required_ro_caches:
             validate_relative_posix_path(cache_name, allow_glob=False)
         if self.shm_size_gib > self.memory_gib:
@@ -558,14 +578,15 @@ class PropagatorSessionTransport:
         self._cancel_on_close = cancel_on_close
 
         self._lock = threading.Lock()
-        self._send_lock = threading.Lock()
+        self._model_locks: dict[str, threading.Lock] = {}
+        self._seq_by_model: dict[str, int] = {}
+        self._seq_cache: dict[tuple[str, str], int] = {}
         self._lease: PropagatorSessionLease | None = None
         self._created_session_id: str | None = None
         self._owns_session = False
         self._closed = False
         self._fenced = False
         self._last_conflict_code: str | None = None
-        self._seq_counter = 0
         self.close_error: BaseException | None = None
 
         if config.session_id and config.lease_id and config.fencing_token:
@@ -624,6 +645,7 @@ class PropagatorSessionTransport:
                 "NLOP_BASE_MODEL": cfg.base_model,
             },
             reject_secrets=True,
+            allowed_env_keys=cfg.allowed_env_keys,
         )
         resources: dict[str, Any] = {
             "cpu_cores": cfg.cpu_cores,
@@ -731,6 +753,7 @@ class PropagatorSessionTransport:
                     spec,
                     allow_restricted=self.config.allow_restricted,
                     use_jobs_endpoint=self.config.use_jobs_endpoint,
+                    allowed_env_keys=self.config.allowed_env_keys,
                 )
                 sid = str(created.get("session_id") or created.get("job_id") or "")
                 if not sid:
@@ -754,7 +777,8 @@ class PropagatorSessionTransport:
                             sid,
                             scrub_secrets(str(cancel_exc)),
                         )
-                    self._owns_session = False
+                    else:
+                        self._owns_session = False
                 raise
             self._lease = lease
             return lease
@@ -943,9 +967,8 @@ class PropagatorSessionTransport:
                 details=parsed,
             )
 
-        # 2. Exact structured fencing / epoch conflicts (NEVER match substrings in message text!).
+        # 2. Per-model session_epoch_changed conflict (never marks the whole session lease fenced!).
         if "session_epoch_changed" in structured_codes:
-            self._fenced = True
             self._last_conflict_code = "session_epoch_changed"
             current_epoch = _parse_optional_int(_get_field("current_epoch"))
             expected_epoch = _parse_optional_int(_get_field("expected_epoch"))
@@ -967,6 +990,7 @@ class PropagatorSessionTransport:
                 details=parsed,
             )
 
+        # 3. Exact structured lease-fencing conflicts (NEVER match substrings in message text!).
         fence_codes = {
             "lease_fenced",
             "fencing_conflict",
@@ -1142,6 +1166,74 @@ class PropagatorSessionTransport:
         finally:
             conn.close()
 
+    def _get_model_lock(self, model_id: str) -> threading.Lock:
+        with self._lock:
+            lock = self._model_locks.get(model_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._model_locks[model_id] = lock
+            return lock
+
+    def _assign_model_seq(self, model_id: str, idempotency_key: str) -> tuple[int, bool]:
+        """Assign or reuse a per-model monotonic sequence number (caller holds model lock)."""
+        cache_key = (model_id, idempotency_key)
+        cached = self._seq_cache.get(cache_key)
+        if cached is not None:
+            return cached, False
+        seq_val = self._seq_by_model.get(model_id, 0) + 1
+        self._seq_by_model[model_id] = seq_val
+        if len(self._seq_cache) >= _MAX_SEQ_CACHE_ENTRIES:
+            self._seq_cache.pop(next(iter(self._seq_cache)))
+        self._seq_cache[cache_key] = seq_val
+        return seq_val, True
+
+    def _rollback_model_seq(self, model_id: str, idempotency_key: str) -> None:
+        """Roll back a freshly allocated per-model seq on local pre-send failure."""
+        self._seq_cache.pop((model_id, idempotency_key), None)
+        cur = self._seq_by_model.get(model_id, 0)
+        if cur > 0:
+            self._seq_by_model[model_id] = cur - 1
+
+    def _reset_model_seq(self, model_id: str, next_seq: int | None = None) -> None:
+        """Reset per-model auto_sequence state after ``load_state`` or ``close_model``."""
+        if next_seq is not None and next_seq >= 1:
+            self._seq_by_model[model_id] = next_seq - 1
+        else:
+            self._seq_by_model[model_id] = 0
+        for key in [k for k in self._seq_cache if k[0] == model_id]:
+            del self._seq_cache[key]
+
+    @staticmethod
+    def _extract_next_seq_from_body(raw_body: bytes) -> int | None:
+        if not raw_body:
+            return None
+        try:
+            parsed = _loads_strict_json(raw_body)
+        except (ValueError, UnicodeDecodeError):
+            return None
+        if isinstance(parsed, Mapping):
+            val = _parse_optional_int(parsed.get("next_seq"))
+            if val is not None and val >= 1:
+                return val
+        return None
+
+    @staticmethod
+    def _extract_model_id(
+        mapped_payload: Mapping[str, Any],
+        path: str,
+    ) -> str | None:
+        mid = mapped_payload.get("model_id")
+        if isinstance(mid, str) and mid.strip():
+            return mid
+        route = urllib.parse.urlsplit(path).path
+        m_act = _MODEL_ACTION_RE.fullmatch(route)
+        if m_act:
+            return urllib.parse.unquote(m_act.group(1))
+        m_item = _MODEL_ITEM_RE.fullmatch(route)
+        if m_item:
+            return urllib.parse.unquote(m_item.group(1))
+        return None
+
     def request(
         self,
         method: str,
@@ -1154,10 +1246,6 @@ class PropagatorSessionTransport:
         if self._closed:
             raise SessionTransportError("PropagatorSessionTransport is closed")
         http_method = method.upper().strip()
-        if self._fenced and http_method in ("POST", "PUT", "PATCH", "DELETE"):
-            raise SessionLeaseFencedError(
-                "Refusing mutating RPC on a fenced/stale Propagator session lease"
-            )
 
         if self._lease is None:
             if not self._auto_open:
@@ -1173,10 +1261,12 @@ class PropagatorSessionTransport:
             or float(timeout) <= 0
         ):
             raise SessionTransportError("timeout must be finite and positive", http_status=400)
-        relay_timeout_s = max(MIN_RELAY_TIMEOUT_S, min(MAX_RELAY_TIMEOUT_S, float(timeout)))
-        http_timeout_s = relay_timeout_s + self.config.http_timeout_margin_s
+        caller_timeout_s = float(timeout)
+        relay_timeout_s = max(MIN_RELAY_TIMEOUT_S, min(MAX_RELAY_TIMEOUT_S, caller_timeout_s))
+        effective_margin_s = min(self.config.http_timeout_margin_s, max(1.0, relay_timeout_s))
+        http_timeout_s = relay_timeout_s + effective_margin_s
 
-        # Determine RPC method early for strict mutating-key validation (B3).
+        # Determine RPC method early for strict mutating-key & fencing validation (B3/N2).
         is_direct = bool(self.config.direct_uds_path or self.config.direct_url)
         rpc_method: str | None = None
         mapped_payload: dict[str, Any] = {}
@@ -1184,9 +1274,10 @@ class PropagatorSessionTransport:
 
         if is_direct:
             try:
-                rpc_method, _ = map_rest_to_rpc(http_method, path, None)
+                rpc_method, mapped_payload = map_rest_to_rpc(http_method, path, None)
             except SessionTransportError:
                 rpc_method = None
+                mapped_payload = {}
             is_mutating = (
                 rpc_method in MUTATING_RPC_METHODS
                 if rpc_method is not None
@@ -1231,14 +1322,26 @@ class PropagatorSessionTransport:
             rpc_method, mapped_payload = map_rest_to_rpc(http_method, path, payload_dict)
             is_mutating = rpc_method in MUTATING_RPC_METHODS
 
+        if self._fenced and is_mutating:
+            if self.config.raise_on_409:
+                raise SessionLeaseFencedError(
+                    "Refusing mutating RPC on a fenced/stale Propagator session lease"
+                )
+            return 409, _dumps_strict_json(
+                {
+                    "error": "lease_fenced",
+                    "code": "lease_fenced",
+                    "message": "Refusing mutating RPC on a fenced/stale Propagator session lease",
+                }
+            )
+
         req_headers = dict(headers or {})
         if not _header_has_ci(req_headers, "X-Nlop-Lease-Id"):
             req_headers["X-Nlop-Lease-Id"] = lease.lease_id
         if not _header_has_ci(req_headers, "X-Nlop-Fencing-Token"):
             req_headers["X-Nlop-Fencing-Token"] = lease.fencing_token
 
-        # B3: Mutating RPCs REQUIRE a caller-supplied key; derive request_id & idempotency_key
-        # deterministically so retries with the same caller key send identical identifiers.
+        # B3/N2: Mutating RPCs REQUIRE a caller-supplied key; fence_lease is exempt (deterministic).
         caller_idem = (
             _header_get_ci(req_headers, "X-Nlop-Idempotency-Key")
             or _header_get_ci(req_headers, "Idempotency-Key")
@@ -1253,6 +1356,13 @@ class PropagatorSessionTransport:
             idempotency_key = caller_idem or caller_req_id
             request_id = caller_req_id or caller_idem
             assert idempotency_key is not None and request_id is not None
+        elif rpc_method in EXEMPT_IDEMPOTENCY_RPC_METHODS:
+            canonical_bytes = (
+                (raw_direct_body or b"{}") if is_direct else _dumps_strict_json(mapped_payload)
+            )
+            derived_key = f"fence-{hashlib.sha256(canonical_bytes).hexdigest()[:24]}"
+            idempotency_key = caller_idem or caller_req_id or derived_key
+            request_id = caller_req_id or caller_idem or derived_key
         else:
             auto_key = uuid.uuid4().hex
             idempotency_key = caller_idem or caller_req_id or auto_key
@@ -1267,30 +1377,71 @@ class PropagatorSessionTransport:
 
         # IMPORTANT: Never auto-fill X-Nlop-Session-Epoch from Propagator's fencing_token or
         # session metadata — only forward X-Nlop-Session-Epoch when explicitly supplied by caller.
+        model_id = self._extract_model_id(mapped_payload, path)
+        use_auto_seq = (
+            self.config.auto_sequence
+            and is_mutating
+            and model_id is not None
+            and not _header_has_ci(req_headers, "X-Nlop-Seq")
+        )
 
         # Direct UDS or direct loopback fallback path.
         if is_direct:
             if raw_direct_body is not None and isinstance(payload, Mapping):
                 req_headers.setdefault("Content-Type", "application/json; charset=utf-8")
-            with self._send_lock:
-                assigned_seq = False
-                if not _header_has_ci(req_headers, "X-Nlop-Seq") and self.config.auto_sequence:
-                    self._seq_counter += 1
-                    req_headers["X-Nlop-Seq"] = str(self._seq_counter)
-                    assigned_seq = True
+
+            def _do_direct_send() -> tuple[int, dict[str, str], bytes]:
+                if self.config.direct_uds_path:
+                    return self._send_direct_uds(
+                        http_method, path, raw_direct_body, req_headers, caller_timeout_s
+                    )
+                return self._send_direct_loopback(
+                    http_method, path, raw_direct_body, req_headers, caller_timeout_s
+                )
+
+            if use_auto_seq:
+                assert model_id is not None
+                model_lock = self._get_model_lock(model_id)
+                if not model_lock.acquire(timeout=caller_timeout_s):
+                    raise SessionTransportError(
+                        f"Timed out after {caller_timeout_s}s waiting for per-model lock on {model_id!r}",
+                        code="timeout",
+                        http_status=504,
+                    )
                 try:
-                    if self.config.direct_uds_path:
-                        status, resp_hdrs, resp_body = self._send_direct_uds(
-                            http_method, path, raw_direct_body, req_headers, http_timeout_s
-                        )
-                    else:
-                        status, resp_hdrs, resp_body = self._send_direct_loopback(
-                            http_method, path, raw_direct_body, req_headers, http_timeout_s
-                        )
-                except (PropagatorPolicyError, ValueError, TypeError):
-                    if assigned_seq:
-                        self._seq_counter -= 1
-                    raise
+                    seq_val, assigned_new = self._assign_model_seq(model_id, idempotency_key)
+                    req_headers["X-Nlop-Seq"] = str(seq_val)
+                    try:
+                        status, resp_hdrs, resp_body = _do_direct_send()
+                    except (PropagatorPolicyError, ValueError, TypeError):
+                        if assigned_new:
+                            self._rollback_model_seq(model_id, idempotency_key)
+                        raise
+                    if 200 <= status < 300:
+                        if rpc_method == "load_state":
+                            self._reset_model_seq(
+                                model_id, self._extract_next_seq_from_body(resp_body)
+                            )
+                        elif rpc_method == "close_model":
+                            self._reset_model_seq(model_id)
+                finally:
+                    model_lock.release()
+            else:
+                status, resp_hdrs, resp_body = _do_direct_send()
+                if (
+                    self.config.auto_sequence
+                    and model_id is not None
+                    and 200 <= status < 300
+                    and rpc_method in ("load_state", "close_model")
+                ):
+                    with self._get_model_lock(model_id):
+                        if rpc_method == "load_state":
+                            self._reset_model_seq(
+                                model_id, self._extract_next_seq_from_body(resp_body)
+                            )
+                        else:
+                            self._reset_model_seq(model_id)
+
             if status == 409:
                 conflict = self._classify_409(resp_body, resp_hdrs)
                 if self.config.raise_on_409:
@@ -1302,7 +1453,7 @@ class PropagatorSessionTransport:
         assert self._client is not None
         assert rpc_method is not None
 
-        # Pre-send checks & blob spilling run BEFORE assigning auto_sequence seq (B4)!
+        # Pre-send checks & blob spilling run BEFORE acquiring any lock or assigning seq (B4)!
         relay_base = self._resolve_relay_base_url(lease.relay_url)
         spilled_payload, blob_refs = _spill_payload_fields(
             mapped_payload,
@@ -1316,30 +1467,64 @@ class PropagatorSessionTransport:
         if blob_refs:
             req_headers["X-Nlop-Blob-Refs"] = ",".join(sorted(blob_refs.values()))
 
-        # Serialize sends under _send_lock and assign auto_sequence immediately before wire send!
-        with self._send_lock:
-            assigned_seq = False
-            if not _header_has_ci(req_headers, "X-Nlop-Seq") and self.config.auto_sequence:
-                self._seq_counter += 1
-                req_headers["X-Nlop-Seq"] = str(self._seq_counter)
-                assigned_seq = True
-            try:
-                resp = self._client.session_rpc(
-                    lease.session_id,
-                    rpc_method=rpc_method,
-                    payload=spilled_payload,
-                    request_id=request_id,
-                    idempotency_key=idempotency_key,
-                    blob_refs=blob_refs or None,
-                    headers=req_headers,
-                    timeout_s=relay_timeout_s,
-                    http_timeout_s=http_timeout_s,
-                    relay_base_url=relay_base,
+        def _do_relay_send() -> Any:
+            return self._client.session_rpc(  # type: ignore[union-attr]
+                lease.session_id,
+                rpc_method=rpc_method,
+                payload=spilled_payload,
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                blob_refs=blob_refs or None,
+                headers=req_headers,
+                timeout_s=relay_timeout_s,
+                http_timeout_s=http_timeout_s,
+                relay_base_url=relay_base,
+            )
+
+        # N3/N5: Never lock read-only calls or auto_sequence=False; lock per-model_id only!
+        if use_auto_seq:
+            assert model_id is not None
+            model_lock = self._get_model_lock(model_id)
+            if not model_lock.acquire(timeout=caller_timeout_s):
+                raise SessionTransportError(
+                    f"Timed out after {caller_timeout_s}s waiting for per-model lock on {model_id!r}",
+                    code="timeout",
+                    http_status=504,
                 )
-            except (PropagatorPolicyError, PropagatorAuthError, ValueError, TypeError):
-                if assigned_seq:
-                    self._seq_counter -= 1
-                raise
+            try:
+                seq_val, assigned_new = self._assign_model_seq(model_id, idempotency_key)
+                req_headers["X-Nlop-Seq"] = str(seq_val)
+                try:
+                    resp = _do_relay_send()
+                except (PropagatorPolicyError, PropagatorAuthError, ValueError, TypeError):
+                    if assigned_new:
+                        self._rollback_model_seq(model_id, idempotency_key)
+                    raise
+                if resp.status == 409:
+                    conflict = self._classify_409(resp.body, resp.headers)
+                    if self.config.raise_on_409:
+                        raise conflict
+                    return 409, resp.body
+                final_status, final_body = self._resolve_result_ref_if_present(
+                    resp.status, resp.body, lease.session_id
+                )
+                if final_status == 409:
+                    conflict = self._classify_409(final_body, resp.headers)
+                    if self.config.raise_on_409:
+                        raise conflict
+                    return 409, final_body
+                if 200 <= final_status < 300:
+                    if rpc_method == "load_state":
+                        self._reset_model_seq(
+                            model_id, self._extract_next_seq_from_body(final_body)
+                        )
+                    elif rpc_method == "close_model":
+                        self._reset_model_seq(model_id)
+                return final_status, final_body
+            finally:
+                model_lock.release()
+
+        resp = _do_relay_send()
 
         # Detect HTTP 409 from either the relay/gateway OR unwrapped inner status.
         if resp.status == 409:
@@ -1356,4 +1541,17 @@ class PropagatorSessionTransport:
             if self.config.raise_on_409:
                 raise conflict
             return 409, final_body
+        if (
+            self.config.auto_sequence
+            and model_id is not None
+            and 200 <= final_status < 300
+            and rpc_method in ("load_state", "close_model")
+        ):
+            with self._get_model_lock(model_id):
+                if rpc_method == "load_state":
+                    self._reset_model_seq(
+                        model_id, self._extract_next_seq_from_body(final_body)
+                    )
+                else:
+                    self._reset_model_seq(model_id)
         return final_status, final_body
