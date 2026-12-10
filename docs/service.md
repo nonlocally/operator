@@ -239,25 +239,24 @@ For closed-loop serving updates, `nlop.propagator.MuxAdapterPublisher` verifies 
 
 ### Curated `nlop-train` Image (`deploy/nlop-train.Dockerfile`)
 
-Build a reproducible, non-root, digest-pinned GPU service image:
+Build a reproducible, non-root, digest-pinned GPU service image compatible with Propagator's `--read-only` rootfs (defaulting to CUDA 12.8 for Blackwell `sm_120` GPUs):
 
 ```bash
-# CUDA 12.4 default (replace @sha256:<digest> with your pinned base digest)
-docker build -f deploy/nlop-train.Dockerfile \
-  --build-arg BASE_IMAGE=pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime@sha256:<digest> \
-  -t nlop-train:cu124 .
-
-# CUDA 12.8 override
+# CUDA 12.8 default (replace @sha256:<digest> with your pinned base digest)
 docker build -f deploy/nlop-train.Dockerfile \
   --build-arg BASE_IMAGE=pytorch/pytorch:2.7.0-cuda12.8-cudnn9-runtime@sha256:<digest> \
   -t nlop-train:cu128 .
+
+# CUDA 12.4 override
+docker build -f deploy/nlop-train.Dockerfile \
+  --build-arg BASE_IMAGE=pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime@sha256:<digest> \
+  -t nlop-train:cu124 .
 ```
 
-The image runs as non-root user `nlop` (`UID/GID 10001`), pre-creates `/run/nlprop` with mode `0700`, installs `nonlocally-operator[train]`, and defaults to:
+The image runs as non-root user `nlop` (`UID/GID 10001`), pre-creates Propagator's writable mountpoints (`/workspace`, `/workspace/checkpoints`, `/output`, `/run/nlprop` at mode `0700`), redirects ML caches to `/tmp` (`XDG_CACHE_HOME=/tmp/.cache`, `HF_HOME=/tmp/hf`, `TORCH_HOME=/tmp/torch`, `TRITON_CACHE_DIR=/tmp/triton`), installs `nonlocally-operator[train]`, and avoids a hard `ENTRYPOINT` so Propagator can invoke either the default session server or batch workflows (`nlop-sft`, `nlop-rl`, `nlop-node-grpo`):
 
 ```text
-ENTRYPOINT ["nlop-service"]
-CMD ["--uds-path", "/run/nlprop/service.sock", "--checkpoint-dir", "/var/lib/nlop/checkpoints", "--engine", "torch"]
+CMD ["nlop-service", "--uds-path", "/run/nlprop/service.sock", "--checkpoint-dir", "/workspace/checkpoints", "--engine", "torch"]
 ```
 
 ### Propagator P1 Session Lease & UDS Relay Contract
