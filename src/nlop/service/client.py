@@ -184,6 +184,7 @@ class HTTPServiceTransport:
             self._base_path = parsed.path.rstrip("/")
 
         self._auth_token = auth_token
+        self._admin_token = admin_token
         self.timeout_seconds = float(timeout_seconds)
         self.max_retries = max_retries
         self.retry_backoff_seconds = float(retry_backoff_seconds)
@@ -335,6 +336,9 @@ def _coerce_model_input(prompt: ModelInput | Sequence[int]) -> ModelInput:
     return ModelInput.from_ints(prompt)
 
 
+_RETRYABLE_BLOB_GET_STATUS_CODES = frozenset({401, 403, 408, 429, 500, 502, 503, 504})
+
+
 @dataclass
 class _PendingAmbiguousOp:
     path: str
@@ -360,6 +364,7 @@ class TrainingClient:
         self._session_epoch: int = metadata.session_epoch
         self._next_seq: int = metadata.next_seq
         self._pending_ambiguous: _PendingAmbiguousOp | None = None
+        self._pending_moved_on: bool = False
         self._executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix=f"nlop-train-{self.model_id[:8]}",
@@ -385,6 +390,7 @@ class TrainingClient:
         if isinstance(info.get("next_seq"), int):
             self._next_seq = int(info["next_seq"])
         self._pending_ambiguous = None
+        self._pending_moved_on = False
         return info
 
     def sync_session(self) -> APIFuture[dict[str, Any]]:
@@ -401,36 +407,49 @@ class TrainingClient:
         try:
             resolved = self._client._resolve_result_ref(pending.result_ref_envelope)
         except ServiceError as exc:
-            if exc.status_code == 404:
-                # Permanently evicted spilled blob: advance seq & signal committed loss (R3-1).
-                self._pending_ambiguous = None
-                if pending.is_load_state:
-                    self._next_seq = 1
-                else:
-                    self._next_seq = pending.seq + 1
-                raise AmbiguousCommitError(
-                    f"Mutation at seq {pending.seq} committed (HTTP 200), but its spilled "
-                    "result_ref blob returned HTTP 404",
-                    committed=True,
-                    seq=pending.seq,
-                    expected_seq=pending.seq + 1,
-                ) from exc
-            if isinstance(exc, ServiceUnavailableError) or exc.status_code >= 500:
-                # Transient blob fetch error: preserve pending with result_ref_envelope so
-                # retry re-fetches the blob directly without double-applying the mutation!
+            if (
+                isinstance(exc, ServiceUnavailableError)
+                or exc.status_code in _RETRYABLE_BLOB_GET_STATUS_CODES
+                or exc.status_code >= 500
+            ):
+                # I1: Retryable blob GET error (auth refresh 401/403, timeout 408,
+                # rate-limit 429, or 5xx): keep _pending_ambiguous (with result_ref_envelope)
+                # intact and do NOT advance _next_seq so exact retry re-fetches the blob
+                # directly without re-executing the already-committed mutation!
                 self._pending_ambiguous = pending
+                self._pending_moved_on = False
                 raise
-            # Non-retryable client/integrity failure on committed op (e.g. tampered blob).
+            # I1: Permanent or corrupt blob GET failure (404, 410, SHA-256/size integrity
+            # mismatch, JSON parse error, or other non-retryable 4xx): the mutation already
+            # committed (HTTP 200), so advance _next_seq, clear pending, and raise
+            # AmbiguousCommitError(committed=True) so the caller never double-applies!
             self._pending_ambiguous = None
-            if not pending.is_load_state:
+            self._pending_moved_on = False
+            if pending.is_load_state:
+                self._next_seq = 1
+            else:
                 self._next_seq = pending.seq + 1
-            raise
+            raise AmbiguousCommitError(
+                f"Mutation at seq {pending.seq} committed (HTTP 200), but fetching/verifying "
+                f"its spilled result_ref blob failed permanently: {exc}",
+                committed=True,
+                current_op_sent=True,
+                seq=pending.seq,
+                expected_seq=self._next_seq,
+                details={
+                    "blob_error_code": exc.error_code,
+                    "blob_status_code": exc.status_code,
+                },
+            ) from exc
         except Exception:
-            # Transient transport error on blob GET: keep pending so retry re-fetches blob!
+            # Transient transport error on blob GET (TimeoutError, OSError, custom transport):
+            # keep pending intact so exact retry re-fetches the blob directly!
             self._pending_ambiguous = pending
+            self._pending_moved_on = False
             raise
 
         self._pending_ambiguous = None
+        self._pending_moved_on = False
         if pending.is_load_state:
             self._session_epoch = int(resolved.get("session_epoch", self._session_epoch + 1))
             self._next_seq = int(resolved.get("next_seq", 1))
@@ -448,33 +467,35 @@ class TrainingClient:
     ) -> dict[str, Any]:
         payload_digest = canonical_digest(payload)
         is_exact_retry = False
-        was_ambiguous_move = False
         pending = self._pending_ambiguous
         if pending is not None:
             if pending.path == path and pending.payload_digest == payload_digest:
                 # Exact retry of a timed-out/5xx/blob-error op!
+                self._pending_moved_on = False
                 if pending.result_ref_envelope is not None:
-                    # R3-1: POST already returned 200 with result_ref; re-fetch blob ONLY!
+                    # R3-1 / I1: POST already returned 200 with result_ref; re-fetch blob ONLY!
                     return self._resolve_committed_blob(pending)
                 is_exact_retry = True
                 idem_key = pending.idem_key
                 self._next_seq = pending.seq
                 self._session_epoch = pending.epoch
             else:
-                # Moving on to a DIFFERENT op after an ambiguous outcome (R3-2).
+                # Moving on to a DIFFERENT op after an ambiguous outcome (R3-2 / B2).
                 if pending.result_ref_envelope is not None:
                     self._pending_ambiguous = None
+                    self._pending_moved_on = False
                     if not pending.is_load_state:
                         self._next_seq = pending.seq + 1
                     raise AmbiguousCommitError(
                         f"Previously spilled mutation at seq {pending.seq} already committed "
                         "(HTTP 200), but its result was not delivered",
                         committed=True,
+                        current_op_sent=False,
                         seq=pending.seq,
                         expected_seq=pending.seq + 1,
                     )
 
-                was_ambiguous_move = True
+                self._pending_moved_on = True
                 try:
                     info = self._client._request_json(
                         "GET",
@@ -496,6 +517,7 @@ class TrainingClient:
                     ):
                         # R3-2: NEVER silently adopt a restored epoch!
                         self._pending_ambiguous = None
+                        self._pending_moved_on = False
                         restored_val = (
                             srv_restored
                             if isinstance(srv_restored, int)
@@ -515,24 +537,27 @@ class TrainingClient:
                         # R3-2: Timed-out op committed on server -> advance _next_seq & inform once!
                         self._next_seq = srv_next_seq
                         self._pending_ambiguous = None
+                        self._pending_moved_on = False
                         raise AmbiguousCommitError(
                             f"Previously timed-out mutation at seq {pending.seq} committed on "
                             f"server (next_seq={srv_next_seq})",
                             committed=True,
+                            current_op_sent=False,
                             seq=pending.seq,
                             expected_seq=srv_next_seq,
                         )
-                    if (
-                        isinstance(srv_next_seq, int)
-                        and not isinstance(srv_next_seq, bool)
-                        and srv_next_seq == pending.seq
-                    ):
-                        # Confirmed timed-out op NEVER committed on server -> proceed cleanly!
-                        self._pending_ambiguous = None
-                        was_ambiguous_move = False
+                    # B2: When srv_next_seq == pending.seq, the timed-out op may STILL be
+                    # executing behind the server's per-model lock! Do NOT clear
+                    # _pending_ambiguous or _pending_moved_on here:
+                    # - If the in-flight op finishes first, our POST gets 409 expected_seq=S+1
+                    #   and the SequenceOrderError handler advances _next_seq, clears pending,
+                    #   and raises ONE AmbiguousCommitError(committed=True, current_op_sent=False).
+                    # - If the timed-out op never arrived / aborted, our POST succeeds 200 at S,
+                    #   advances _next_seq, and clears pending + moved_on cleanly!
 
                 idem_key = uuid.uuid4().hex
         else:
+            self._pending_moved_on = False
             idem_key = uuid.uuid4().hex
 
         def _send_once(cur_key: str) -> tuple[dict[str, Any], int, int]:
@@ -577,6 +602,7 @@ class TrainingClient:
                 and exp_epoch != self._session_epoch
             ):
                 self._pending_ambiguous = None
+                self._pending_moved_on = False
                 raise SessionEpochChangedError(
                     f"Server session_epoch changed from {self._session_epoch} to {exp_epoch}",
                     current_epoch=exp_epoch,
@@ -584,33 +610,42 @@ class TrainingClient:
             if is_exact_retry and has_valid_expected and expected_seq == cur_seq + 1:
                 self._next_seq = expected_seq
                 self._pending_ambiguous = None
+                self._pending_moved_on = False
                 raise AmbiguousCommitError(
                     f"Mutation at seq {cur_seq} committed on server (expected_seq={expected_seq}), "
                     "but its cached response was evicted before retry",
                     committed=True,
+                    current_op_sent=True,
                     seq=cur_seq,
                     expected_seq=expected_seq,
                 ) from exc
             if (
-                was_ambiguous_move
+                self._pending_moved_on
                 and pending is not None
                 and has_valid_expected
                 and expected_seq == pending.seq + 1
             ):
                 self._next_seq = expected_seq
                 self._pending_ambiguous = None
+                self._pending_moved_on = False
                 raise AmbiguousCommitError(
                     f"Previously timed-out mutation at seq {pending.seq} committed on server "
                     f"(expected_seq={expected_seq})",
                     committed=True,
+                    current_op_sent=False,
                     seq=pending.seq,
                     expected_seq=expected_seq,
                 ) from exc
             if self._pending_ambiguous is not None and self._pending_ambiguous.idem_key == idem_key:
                 self._pending_ambiguous = None
+            self._pending_moved_on = False
             raise
         except ServiceError as exc:
-            if isinstance(exc, ServiceUnavailableError) or exc.status_code >= 500:
+            if isinstance(exc, SessionEpochChangedError):
+                self._pending_ambiguous = None
+                self._pending_moved_on = False
+            elif isinstance(exc, ServiceUnavailableError) or exc.status_code >= 500:
+                self._pending_moved_on = False
                 self._pending_ambiguous = _PendingAmbiguousOp(
                     path=path,
                     payload_digest=payload_digest,
@@ -624,10 +659,14 @@ class TrainingClient:
                 and self._pending_ambiguous.idem_key == idem_key
             ):
                 self._pending_ambiguous = None
+                self._pending_moved_on = False
+            else:
+                self._pending_moved_on = False
             raise
         except Exception:
             # Treat ANY non-ServiceError transport exception (TimeoutError, OSError, custom
             # relay error) as ambiguous so the next retry reuses identical (key, seq).
+            self._pending_moved_on = False
             self._pending_ambiguous = _PendingAmbiguousOp(
                 path=path,
                 payload_digest=payload_digest,
@@ -638,9 +677,10 @@ class TrainingClient:
             )
             raise
 
-        # R3-1: For spilled responses, preserve _pending_ambiguous with result_ref_envelope
-        # until _resolve_committed_blob finishes (so transient blob GET failures NEVER double-apply!).
+        # R3-1 / I1: For spilled responses, preserve _pending_ambiguous with result_ref_envelope
+        # until _resolve_committed_blob finishes (so retryable blob GET failures NEVER double-apply!).
         if raw_data.get("result_ref") is not None:
+            self._pending_moved_on = False
             pending_with_ref = _PendingAmbiguousOp(
                 path=path,
                 payload_digest=payload_digest,
@@ -653,6 +693,7 @@ class TrainingClient:
             return self._resolve_committed_blob(pending_with_ref)
 
         self._pending_ambiguous = None
+        self._pending_moved_on = False
         if is_load_state:
             self._session_epoch = int(raw_data.get("session_epoch", self._session_epoch + 1))
             self._next_seq = int(raw_data.get("next_seq", 1))
@@ -1027,6 +1068,7 @@ class ServiceClient:
                 base_url=base_url,
                 uds_path=uds_path,
                 auth_token=auth_token,
+                admin_token=admin_token,
                 allow_non_loopback=allow_non_loopback,
                 timeout_seconds=timeout_seconds,
                 max_retries=max_retries,

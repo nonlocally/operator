@@ -5,7 +5,6 @@ from __future__ import annotations
 import collections
 import datetime
 import errno
-import fcntl
 import hmac
 import inspect
 import ipaddress
@@ -25,6 +24,11 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Literal
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
 
 from nlop.service.checkpoints import (
     CheckpointStore,
@@ -94,6 +98,24 @@ _UMASK_LOCK = threading.Lock()
 DEFAULT_STAGED_BLOBS_DIR = "/workspace/.nlprop_blobs"
 DEFAULT_MAX_STAGED_BLOB_BYTES = 64 * 1024 * 1024
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_PG_INT32_MAX = (1 << 31) - 1
+_EPOCH_RANDOM_STRIDE = 1 << 24
+
+
+def _next_session_epoch(base_epoch: int, *, avoid: tuple[int, ...] = ()) -> int:
+    """Return a collision-free session_epoch > base_epoch (clamped within signed INT32)."""
+    base = max(1, int(base_epoch))
+    if base + _EPOCH_RANDOM_STRIDE <= _PG_INT32_MAX:
+        return base + 1 + secrets.randbelow(_EPOCH_RANDOM_STRIDE)
+    if base < _PG_INT32_MAX:
+        headroom = _PG_INT32_MAX - base
+        if headroom >= (1 << 16):
+            return base + 1 + secrets.randbelow(headroom)
+    forbidden = {base, *avoid}
+    while True:
+        candidate = secrets.randbelow(_PG_INT32_MAX - 1) + 1
+        if candidate not in forbidden:
+            return candidate
 
 
 def _safe_compare_digest(left: str, right: str) -> bool:
@@ -1058,6 +1080,8 @@ class OperatorServiceServer:
         """Sweep stale pre-existing spilled blobs only when holding exclusive flock (R3-4)."""
         if not self._blob_dir.is_dir() or self._blob_dir.is_symlink():
             return
+        if fcntl is None:
+            return
         lock_path = self._blob_dir / ".sweep.lock"
         if lock_path.is_symlink():
             raise CheckpointIntegrityError("Blob sweep lockfile cannot be a symlink")
@@ -1067,11 +1091,9 @@ class OperatorServiceServer:
         try:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            # Another live server instance owns this checkpoint_dir: skip sweep and hold LOCK_SH!
-            try:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
-            except OSError:
-                pass
+            # Another live server instance owns this checkpoint_dir: wait for any in-progress
+            # sweep to downgrade to LOCK_SH and acquire a blocking LOCK_SH for our lifetime!
+            fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
             return
 
         # Exclusive lock acquired: we are the sole live instance -> sweep crash leftovers.
@@ -1082,7 +1104,7 @@ class OperatorServiceServer:
                 child.unlink(missing_ok=True)
         # Downgrade to shared lock and hold open for the server's lifetime so newer instances
         # see us as live and skip sweeping our active blobs!
-        fcntl.flock(fh.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
 
     def _evict_spilled_blobs_locked(
         self,
@@ -1404,10 +1426,9 @@ class OperatorServiceServer:
                                 and saved_epoch_raw >= 0
                                 else 0
                             )
-                            session.session_epoch = (
-                                max(session.session_epoch, saved_epoch)
-                                + 1
-                                + secrets.randbelow(2**24)
+                            session.session_epoch = _next_session_epoch(
+                                max(session.session_epoch, saved_epoch),
+                                avoid=(session.session_epoch, saved_epoch),
                             )
                             session.next_seq = 1
                             session.restored_step = int(result_dict.get("step", 0))
@@ -1571,14 +1592,15 @@ class OperatorServiceServer:
                 self.engine.close_model(model_id)
                 raise
 
-        # N11: Seed initial per-model session_epoch with a random positive nonce so a
-        # post-crash retry with a reused caller-chosen model_id never collides with epoch 1.
+        # N11 / I2: Seed initial per-model session_epoch with a random positive nonce so a
+        # post-crash retry with a reused caller-chosen model_id never collides, and use the
+        # collision-free random stride formula when initializing from a checkpoint.
         initial_epoch = secrets.randbelow(10**9) + 1
         restored_step = 0
         if init_manifest is not None:
             saved_epoch = init_manifest.get("metadata", {}).get("session_epoch")
             if isinstance(saved_epoch, int) and not isinstance(saved_epoch, bool) and saved_epoch >= 1:
-                initial_epoch = max(saved_epoch + 1, secrets.randbelow(10**9) + 1)
+                initial_epoch = _next_session_epoch(saved_epoch)
             restored_step = meta.step
 
         session = _ModelSession(
@@ -1999,6 +2021,10 @@ class OperatorServiceServer:
         norm_headers: Mapping[str, str],
         raw_body: bytes,
     ) -> tuple[int, dict[str, str], bytes]:
+        # Authenticate BEFORE parsing untrusted JSON request bodies.
+        if self._auth_token and not self._check_admin_auth(norm_headers):
+            self._check_auth(norm_headers)
+
         envelope = parse_strict_json(raw_body)
         if not isinstance(envelope, Mapping):
             raise ServiceValidationError("/rpc body must be a JSON object")
@@ -2351,6 +2377,14 @@ class OperatorServiceServer:
 
             # Admin/control lease revocation & fencing endpoint (B2, N1).
             if method == "POST" and route == "/v1/lease/fence":
+                if self._admin_token is not None:
+                    if not self._check_admin_auth(norm_headers):
+                        raise ServiceAuthError(
+                            "POST /v1/lease/fence requires valid admin_token",
+                            status_code=403,
+                        )
+                else:
+                    self._check_auth(norm_headers)
                 payload = parse_strict_json(raw_body)
                 if not isinstance(payload, Mapping):
                     raise ServiceValidationError("Request body must be a JSON object")
@@ -2821,10 +2855,11 @@ class OperatorServiceServer:
                 self._uds_inode = None
 
         if self._blob_sweep_lock_fh is not None:
-            try:
-                fcntl.flock(self._blob_sweep_lock_fh.fileno(), fcntl.LOCK_UN)
-            except OSError:
-                pass
+            if fcntl is not None:
+                try:
+                    fcntl.flock(self._blob_sweep_lock_fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
             try:
                 self._blob_sweep_lock_fh.close()
             except OSError:

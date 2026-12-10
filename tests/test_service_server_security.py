@@ -2008,5 +2008,402 @@ def test_r3_rpc_fence_lease_and_get_sampler(tmp_path: Path):
         assert parse_strict_json(raw_after)["error"] == "lease_fenced"
 
 
+def test_r4_b2_move_on_while_timed_out_op_still_running_never_wedges_client(tmp_path: Path):
+    """Required Test 1 (B2): Moving on while timed-out op still executes behind lock recovers."""
+    opt_entered = threading.Event()
+    opt_release = threading.Event()
+    block_first_opt = {"flag": True}
+    fb_calls = 0
+
+    class _BlockingOptEngine(ReferenceCPUEngine):
+        def forward_backward(self, model_id, datums, loss_fn, loss_fn_config=None):
+            nonlocal fb_calls
+            fb_calls += 1
+            return super().forward_backward(model_id, datums, loss_fn, loss_fn_config)
+
+        def optim_step(self, model_id, adam_params):
+            if block_first_opt["flag"]:
+                block_first_opt["flag"] = False
+                opt_entered.set()
+                assert opt_release.wait(timeout=5.0), "test deadlock waiting for opt_release"
+            return super().optim_step(model_id, adam_params)
+
+    engine = _BlockingOptEngine(vocab_size=32, hidden_dim=8)
+    with OperatorServiceServer(engine=engine, checkpoint_dir=tmp_path / "ckpts_b2") as srv:
+        real_t = HTTPServiceTransport(base_url=srv.url, max_retries=0, timeout_seconds=10.0)
+        post_fb_entered = threading.Event()
+        get_model_seqs: list[int] = []
+        script = {"short_timeout_next_opt": False, "signal_next_fb": False, "drop_next_opt": False}
+
+        class _RaceTransport:
+            def request(self, method, path, payload=None, headers=None, timeout=None):
+                if method == "POST" and path.endswith("/optim_step") and script["short_timeout_next_opt"]:
+                    script["short_timeout_next_opt"] = False
+                    return real_t.request(method, path, payload, headers, timeout=0.15)
+                if method == "POST" and path.endswith("/optim_step") and script["drop_next_opt"]:
+                    script["drop_next_opt"] = False
+                    raise TimeoutError("simulated pre-send drop (never reached server)")
+                if method == "GET" and "/v1/models/" in path:
+                    st, raw = real_t.request(method, path, payload, headers, timeout)
+                    if st == 200:
+                        get_model_seqs.append(parse_strict_json(raw)["next_seq"])
+                    return st, raw
+                if method == "POST" and path.endswith("/forward_backward") and script["signal_next_fb"]:
+                    script["signal_next_fb"] = False
+                    post_fb_entered.set()
+                return real_t.request(method, path, payload, headers, timeout)
+
+            def close(self) -> None:
+                real_t.close()
+
+        with ServiceClient(transport=_RaceTransport()) as client:
+            with client.create_lora_training_client("ref-small", rank=4) as tc:
+                datum = _sample_datum()
+                adam = AdamParams(learning_rate=0.02)
+                tc.forward_backward([datum], "cross_entropy").result()
+                assert fb_calls == 1
+                assert tc.next_seq == 2
+
+                # 1) Start optim_step at seq=2; engine blocks inside session.lock so client times out.
+                script["short_timeout_next_opt"] = True
+                with pytest.raises(ServiceUnavailableError):
+                    tc.optim_step(adam).result(timeout=5.0)
+                assert opt_entered.wait(timeout=5.0)
+                # Server has NOT finished optim_step yet!
+                assert engine._models[tc.model_id].step == 0
+
+                # 2) Move on to a different op while optim_step is STILL RUNNING on the server.
+                script["signal_next_fb"] = True
+                fut_move = tc.forward_backward([datum], "cross_entropy")
+                # Wait until GET /v1/models/{id} returned next_seq==2 and POST /forward_backward starts.
+                assert post_fb_entered.wait(timeout=5.0)
+                assert get_model_seqs == [2]
+
+                # 3) Release the in-flight optim_step -> optim_step commits (next_seq=3), then
+                #    forward_backward gets 409 expected_seq=3 -> client raises ONE
+                #    AmbiguousCommitError(committed=True, current_op_sent=False) & advances next_seq!
+                opt_release.set()
+                with pytest.raises(AmbiguousCommitError) as amb_exc:
+                    fut_move.result(timeout=5.0)
+                assert amb_exc.value.committed is True
+                assert amb_exc.value.current_op_sent is False
+                assert amb_exc.value.seq == 2
+                assert amb_exc.value.expected_seq == 3
+                assert engine._models[tc.model_id].step == 1
+                assert fb_calls == 1  # Moved-on op was NOT executed!
+                assert tc.next_seq == 3
+                assert tc._pending_ambiguous is None
+                assert tc._pending_moved_on is False
+
+                # 4) Subsequent call succeeds immediately with NO manual sync_session()!
+                fb_ok = tc.forward_backward([datum], "cross_entropy").result(timeout=5.0)
+                assert "loss" in fb_ok.metrics
+                assert fb_calls == 2
+                opt2 = tc.optim_step(adam).result(timeout=5.0)
+                assert opt2.step == 2
+
+                # 5) Complementary B2 branch: timed-out op never reached server -> moving on
+                #    succeeds 200 at pending.seq and clears pending + moved_on cleanly!
+                seq_before_drop = tc.next_seq
+                script["drop_next_opt"] = True
+                with pytest.raises(TimeoutError):
+                    tc.optim_step(adam).result(timeout=5.0)
+                assert tc.next_seq == seq_before_drop
+                assert tc._pending_ambiguous is not None
+
+                fb_clean = tc.forward_backward([datum], "cross_entropy").result(timeout=5.0)
+                assert "loss" in fb_clean.metrics
+                assert fb_calls == 3
+                assert tc.next_seq == seq_before_drop + 1
+                assert tc._pending_ambiguous is None
+                assert tc._pending_moved_on is False
+
+
+def test_r4_i1_blob_get_retryable_401_429_and_permanent_integrity_mismatch(tmp_path: Path):
+    """Required Test 2 (I1): 401/403/429/408 blob GET retries without double-apply; corrupt raises AmbiguousCommitError."""
+    fb_calls = 0
+
+    class _CountFBEngine(ReferenceCPUEngine):
+        def forward_backward(self, model_id, datums, loss_fn, loss_fn_config=None):
+            nonlocal fb_calls
+            fb_calls += 1
+            return super().forward_backward(model_id, datums, loss_fn, loss_fn_config)
+
+    engine = _CountFBEngine(vocab_size=32, hidden_dim=8)
+    with OperatorServiceServer(
+        engine=engine,
+        checkpoint_dir=tmp_path / "ckpts_i1",
+        max_inline_response_bytes=64,
+    ) as srv:
+        real_t = HTTPServiceTransport(base_url=srv.url, max_retries=0)
+        blob_faults = ["401", "403", "429", "408"]
+        permanent_mode = {"mode": None}
+
+        class _BlobFaultTransport:
+            def request(self, method, path, payload=None, headers=None, timeout=None):
+                if method == "GET" and path.startswith("/v1/blobs/"):
+                    if blob_faults:
+                        code = blob_faults.pop(0)
+                        if code == "401":
+                            return 401, dump_strict_json(
+                                {"ok": False, "error": "auth_error", "message": "token expired"}
+                            )
+                        if code == "403":
+                            return 403, dump_strict_json(
+                                {"ok": False, "error": "auth_error", "message": "refresh pending"}
+                            )
+                        if code == "429":
+                            return 429, dump_strict_json(
+                                {"ok": False, "error": "rate_limited", "message": "slow down"}
+                            )
+                        if code == "408":
+                            return 408, dump_strict_json(
+                                {"ok": False, "error": "request_timeout", "message": "blob timeout"}
+                            )
+                    if permanent_mode["mode"] == "tamper":
+                        permanent_mode["mode"] = None
+                        return 200, b'{"tampered": true}\n'
+                    if permanent_mode["mode"] == "410":
+                        permanent_mode["mode"] = None
+                        return 410, dump_strict_json(
+                            {"ok": False, "error": "gone", "message": "blob expired"}
+                        )
+                return real_t.request(method, path, payload, headers, timeout)
+
+            def close(self) -> None:
+                real_t.close()
+
+        with ServiceClient(transport=_BlobFaultTransport()) as client:
+            with client.create_lora_training_client("ref-small", rank=4) as tc:
+                datum1 = _sample_datum()
+                datum2 = Datum(
+                    model_input=ModelInput.from_ints([5, 6, 7, 8]),
+                    loss_fn_inputs={
+                        "target_tokens": TensorData.from_ints([6, 7, 8, 9]),
+                        "weights": TensorData.from_floats([0.0, 1.0, 1.0, 1.0]),
+                    },
+                )
+
+                # 1) Retryable 401 / 403 / 429 / 408 on blob GET after HTTP 200 commit preserve
+                #    _pending_ambiguous (with result_ref_envelope) and NEVER double-apply!
+                with pytest.raises(ServiceAuthError) as e401:
+                    tc.forward_backward([datum1], "cross_entropy").result()
+                assert e401.value.status_code == 401
+                assert fb_calls == 1
+                assert tc.next_seq == 1
+
+                with pytest.raises(ServiceAuthError) as e403:
+                    tc.forward_backward([datum1], "cross_entropy").result()
+                assert e403.value.status_code == 403
+                assert fb_calls == 1
+                assert tc.next_seq == 1
+
+                with pytest.raises(ServiceError) as e429:
+                    tc.forward_backward([datum1], "cross_entropy").result()
+                assert e429.value.status_code == 429
+                assert fb_calls == 1
+                assert tc.next_seq == 1
+
+                with pytest.raises(ServiceError) as e408:
+                    tc.forward_backward([datum1], "cross_entropy").result()
+                assert e408.value.status_code == 408
+                assert fb_calls == 1
+                assert tc.next_seq == 1
+
+                # Retry after backoff/auth refresh re-fetches blob cleanly -> engine called ONCE!
+                fb1 = tc.forward_backward([datum1], "cross_entropy").result()
+                assert "loss" in fb1.metrics
+                assert fb_calls == 1
+                assert tc.next_seq == 2
+                assert tc._pending_ambiguous is None
+
+                # 2) Digest/integrity mismatch on blob GET after commit advances next_seq, clears
+                #    pending, and raises AmbiguousCommitError(committed=True) (never double-applies!).
+                permanent_mode["mode"] = "tamper"
+                with pytest.raises(AmbiguousCommitError) as tamper_exc:
+                    tc.forward_backward([datum2], "cross_entropy").result()
+                assert tamper_exc.value.committed is True
+                assert tamper_exc.value.current_op_sent is True
+                assert tamper_exc.value.seq == 2
+                assert tamper_exc.value.expected_seq == 3
+                assert isinstance(tamper_exc.value.__cause__, CheckpointIntegrityError)
+                assert fb_calls == 2
+                assert tc.next_seq == 3
+                assert tc._pending_ambiguous is None
+
+                # Next call proceeds cleanly at seq=3 with NO manual sync_session().
+                opt = tc.optim_step(AdamParams(learning_rate=0.02)).result()
+                assert opt.step == 1
+                assert tc.next_seq == 4
+
+                # 3) Permanent 410 Gone on blob GET also raises AmbiguousCommitError(committed=True).
+                permanent_mode["mode"] = "410"
+                with pytest.raises(AmbiguousCommitError) as gone_exc:
+                    tc.forward_backward([datum1], "cross_entropy").result()
+                assert gone_exc.value.committed is True
+                assert gone_exc.value.seq == 4
+                assert gone_exc.value.expected_seq == 5
+                assert fb_calls == 3
+                assert tc.next_seq == 5
+
+
+def test_r4_i2_create_model_from_checkpoint_distinct_session_epochs_and_stale_reject(
+    tmp_path: Path,
+):
+    """Required Test 3 (I2): Creating models from checkpoint yields collision-free epochs."""
+    from nlop.service.server import _PG_INT32_MAX, _next_session_epoch
+
+    ckpt_dir = tmp_path / "ckpts_i2"
+    with OperatorServiceServer(checkpoint_dir=ckpt_dir) as srv0:
+        with ServiceClient(srv0.url) as client0:
+            with client0.create_lora_training_client("ref-small", rank=4) as tc0:
+                tc0.forward_backward([_sample_datum()], "cross_entropy").result()
+                tc0.optim_step(AdamParams(learning_rate=0.02)).result()
+                ckpt = tc0.save_state("i2-snap").result()
+                saved_epoch = tc0.session_epoch
+
+    # Across 20 restores (10 fresh server instances + 10 on one server) from the EXACT same
+    # checkpoint with the SAME saved_epoch, every session_epoch must be strictly unique & int32-safe.
+    epochs: list[int] = []
+    for i in range(10):
+        with OperatorServiceServer(checkpoint_dir=ckpt_dir) as srv_i:
+            with ServiceClient(srv_i.url) as client_i:
+                with client_i.create_training_client_from_state(
+                    ckpt.uri, model_id="reused-model-id"
+                ) as tc_i:
+                    assert tc_i.session_epoch > saved_epoch
+                    assert 1 <= tc_i.session_epoch <= _PG_INT32_MAX
+                    epochs.append(tc_i.session_epoch)
+
+    with OperatorServiceServer(checkpoint_dir=ckpt_dir) as srv_batch:
+        with ServiceClient(srv_batch.url) as client_b:
+            for j in range(10):
+                with client_b.create_training_client_from_state(
+                    ckpt.uri, model_id=f"batch-mdl-{j}"
+                ) as tc_j:
+                    assert tc_j.session_epoch > saved_epoch
+                    assert 1 <= tc_j.session_epoch <= _PG_INT32_MAX
+                    epochs.append(tc_j.session_epoch)
+
+            # Verify a stale client using saved_epoch or an earlier server's epoch gets
+            # 409 SessionEpochChangedError!
+            with client_b.create_training_client_from_state(
+                ckpt.uri, model_id="stale-check-mdl"
+            ) as tc_fresh:
+                fresh_epoch = tc_fresh.session_epoch
+                assert fresh_epoch != saved_epoch
+                assert fresh_epoch != epochs[0]
+                t_raw = HTTPServiceTransport(base_url=srv_batch.url, max_retries=0)
+                for stale_ep in (saved_epoch, epochs[0]):
+                    st, raw = t_raw.request(
+                        "POST",
+                        f"/v1/models/{tc_fresh.model_id}/optim_step",
+                        {"adam_params": {"learning_rate": 0.01}},
+                        {
+                            HEADER_IDEMPOTENCY_KEY: f"stale-{stale_ep}",
+                            HEADER_SEQ: "1",
+                            HEADER_SESSION_EPOCH: str(stale_ep),
+                        },
+                    )
+                    assert st == 409
+                    doc = parse_strict_json(raw)
+                    assert doc["error"] == "session_epoch_changed"
+                    assert doc["current_epoch"] == fresh_epoch
+                    assert doc["restored_step"] == 1
+
+    assert len(set(epochs)) == 20
+
+    # Clamping near PG_INT32_MAX stays positive, within INT32, and distinct from base.
+    for near_max in (_PG_INT32_MAX - 10, _PG_INT32_MAX - 1, _PG_INT32_MAX):
+        nxt = _next_session_epoch(near_max)
+        assert 1 <= nxt <= _PG_INT32_MAX
+        assert nxt != near_max
+
+
+def test_r4_nits_rpc_auth_before_json_parse_and_flock_mid_sweep(tmp_path: Path):
+    """Nits: /rpc authenticates before parsing JSON; mid-sweep startup holds blocking LOCK_SH."""
+    auth_tok = "rpc-user-secret-token-2026"
+    admin_tok = "rpc-admin-secret-token-2026"
+    with OperatorServiceServer(
+        checkpoint_dir=tmp_path / "ckpts_rpc_auth_order",
+        auth_token=auth_tok,
+        admin_token=admin_tok,
+    ) as srv:
+        t_noauth = HTTPServiceTransport(base_url=srv.url, max_retries=0)
+        # Malformed JSON WITHOUT auth MUST fail with 401 (auth checked BEFORE JSON parse!).
+        st_unauth, _ = t_noauth.request("POST", "/rpc", b"{not valid json!!!")
+        assert st_unauth == 401
+
+        # Malformed JSON WITH valid user Bearer auth reaches JSON parser -> 400.
+        st_badjson, _ = t_noauth.request(
+            "POST",
+            "/rpc",
+            b"{not valid json!!!",
+            {"Authorization": f"Bearer {auth_tok}"},
+        )
+        assert st_badjson == 400
+
+        # Admin token alone can call /rpc fence_lease (200), but NOT general methods (401).
+        st_admin_cap, _ = t_noauth.request(
+            "POST",
+            "/rpc",
+            {"method": "capabilities", "payload": {}},
+            {"X-Nlop-Admin-Token": admin_tok},
+        )
+        assert st_admin_cap == 401
+
+        st_admin_fence, raw_fence = t_noauth.request(
+            "POST",
+            "/rpc",
+            {"method": "fence_lease", "payload": {"revoke": True, "reason": "admin-only"}},
+            {"X-Nlop-Admin-Token": admin_tok},
+        )
+        assert st_admin_fence == 200
+        assert parse_strict_json(raw_fence)["result"]["lease"]["revoked"] is True
+
+    # Blocking LOCK_SH fallback when a second instance starts while another holds LOCK_EX!
+    fcntl = pytest.importorskip("fcntl")
+    shared_dir = tmp_path / "ckpts_mid_sweep"
+    blob_dir = shared_dir / "_blobs"
+    blob_dir.mkdir(parents=True, mode=0o700)
+    active_blob = blob_dir / f"{'a' * 64}.bin"
+    active_blob.write_bytes(b'{"active": true}\n')
+
+    lock_file = blob_dir / ".sweep.lock"
+    ext_fh = lock_file.open("a+b")
+    fcntl.flock(ext_fh.fileno(), fcntl.LOCK_EX)
+
+    srv2_holder: list[OperatorServiceServer] = []
+    srv2_err: list[BaseException] = []
+
+    def _start_srv2() -> None:
+        try:
+            srv2_holder.append(OperatorServiceServer(checkpoint_dir=shared_dir))
+        except BaseException as exc:
+            srv2_err.append(exc)
+
+    th = threading.Thread(target=_start_srv2, daemon=True)
+    th.start()
+    time.sleep(0.05)
+    # Downgrade external lock to LOCK_SH then release completely (simulating instance 1 exit).
+    fcntl.flock(ext_fh.fileno(), fcntl.LOCK_SH)
+    time.sleep(0.05)
+    fcntl.flock(ext_fh.fileno(), fcntl.LOCK_UN)
+    ext_fh.close()
+    th.join(timeout=5.0)
+    assert not srv2_err
+    assert len(srv2_holder) == 1
+    srv2 = srv2_holder[0]
+    try:
+        assert active_blob.exists()
+        # Because srv2 acquired blocking LOCK_SH after LOCK_EX released, a 3rd instance
+        # starting now MUST see srv2's shared lock and MUST NOT sweep active_blob!
+        with OperatorServiceServer(checkpoint_dir=shared_dir):
+            assert active_blob.exists()
+    finally:
+        srv2.close()
+
+
+
 
 

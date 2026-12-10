@@ -132,6 +132,7 @@ class AmbiguousCommitError(ServiceError):
         message: str,
         *,
         committed: bool = True,
+        current_op_sent: bool = True,
         seq: int | None = None,
         expected_seq: int | None = None,
         status_code: int | None = 409,
@@ -139,11 +140,13 @@ class AmbiguousCommitError(ServiceError):
     ) -> None:
         merged = dict(details or {})
         merged["committed"] = bool(committed)
+        merged["current_op_sent"] = bool(current_op_sent)
         if seq is not None:
             merged["seq"] = int(seq)
         if expected_seq is not None:
             merged["expected_seq"] = int(expected_seq)
         self.committed: bool = bool(committed)
+        self.current_op_sent: bool = bool(current_op_sent)
         self.seq: int | None = int(seq) if seq is not None else None
         self.expected_seq: int | None = (
             int(expected_seq) if expected_seq is not None else None
