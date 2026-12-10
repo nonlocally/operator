@@ -81,6 +81,32 @@ def build_parser() -> argparse.ArgumentParser:
         help="Training/sampling backend engine ('reference' pure-Python CPU or 'torch').",
     )
     parser.add_argument(
+        "--device",
+        default=None,
+        help="Optional torch device for --engine torch (e.g. 'cuda:0' or 'cpu'; defaults to auto).",
+    )
+    parser.add_argument(
+        "--dtype",
+        choices=("auto", "bfloat16", "float32", "float16"),
+        default="auto",
+        help="Model weight dtype for --engine torch (default: auto).",
+    )
+    parser.add_argument(
+        "--vllm-url",
+        default=None,
+        help="Optional loopback vLLM worker base URL for --engine torch split-GPU sampling.",
+    )
+    parser.add_argument(
+        "--allow-non-loopback-vllm",
+        action="store_true",
+        help="Allow a non-loopback --vllm-url for --engine torch.",
+    )
+    parser.add_argument(
+        "--vllm-api-key-env",
+        default=None,
+        help="Environment variable holding optional vLLM worker API key (never pass on argv).",
+    )
+    parser.add_argument(
         "--lease-id",
         default=None,
         help="Active lease identifier (defaults to $NLPROP_LEASE_ID if set).",
@@ -146,7 +172,15 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _build_engine(engine_name: str) -> TrainingBackendEngine:
+def _build_engine(
+    engine_name: str,
+    *,
+    device: str | None = None,
+    dtype: str = "auto",
+    vllm_url: str | None = None,
+    allow_non_loopback_vllm: bool = False,
+    vllm_api_key: str | None = None,
+) -> TrainingBackendEngine:
     if engine_name == "reference":
         return ReferenceCPUEngine()
     if engine_name == "torch":
@@ -159,7 +193,13 @@ def _build_engine(engine_name: str) -> TrainingBackendEngine:
         engine_cls: Any = getattr(mod, "TorchLoRAEngine", None)
         if engine_cls is None:
             raise ServiceError("nlop.service.torch_engine does not define TorchLoRAEngine")
-        return engine_cls()
+        return engine_cls(
+            device=device,
+            dtype=dtype,
+            default_vllm_url=vllm_url,
+            allow_non_loopback_vllm=allow_non_loopback_vllm,
+            vllm_api_key=vllm_api_key,
+        )
     raise ServiceValidationError(f"Unsupported engine: {engine_name!r}")
 
 
@@ -198,7 +238,23 @@ def build_server_from_args(args: argparse.Namespace) -> OperatorServiceServer:
                 f"Admin token environment variable {args.admin_token_env!r} is unset or empty"
             )
 
-    engine = _build_engine(args.engine)
+    vllm_api_key: str | None = None
+    vllm_api_key_env = getattr(args, "vllm_api_key_env", None)
+    if vllm_api_key_env:
+        vllm_api_key = os.environ.get(vllm_api_key_env)
+        if not vllm_api_key:
+            raise ServiceValidationError(
+                f"vLLM API key environment variable {vllm_api_key_env!r} is unset or empty"
+            )
+
+    engine = _build_engine(
+        args.engine,
+        device=getattr(args, "device", None),
+        dtype=getattr(args, "dtype", "auto"),
+        vllm_url=getattr(args, "vllm_url", None),
+        allow_non_loopback_vllm=bool(getattr(args, "allow_non_loopback_vllm", False)),
+        vllm_api_key=vllm_api_key,
+    )
     return OperatorServiceServer(
         engine=engine,
         checkpoint_dir=args.checkpoint_dir,
