@@ -22,7 +22,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-MAX_BLOB_BYTES = 268_435_456  # 256 MiB
+MAX_INPUT_BLOB_BYTES = 268_435_456  # 256 MiB
+MAX_BLOB_BYTES = MAX_INPUT_BLOB_BYTES
+DEFAULT_MAX_ARTIFACT_BYTES = 8 * 1024 * 1024 * 1024  # 8 GiB
 MAX_BLOB_FILES = 4096
 MAX_ENV_ENTRIES = 64
 MAX_ENV_TOTAL_BYTES = 32_768
@@ -553,6 +555,7 @@ class PropagatorConfig:
     sse_timeout_s: float = 300.0
     max_sse_reconnects: int = 100
     sse_reconnect_delay_s: float = 0.25
+    max_artifact_bytes: int = DEFAULT_MAX_ARTIFACT_BYTES
 
     def __post_init__(self) -> None:
         if not isinstance(self.base_url, str) or not self.base_url.strip():
@@ -596,6 +599,12 @@ class PropagatorConfig:
             or self.max_sse_reconnects < 0
         ):
             raise PropagatorPolicyError("max_sse_reconnects must be a non-negative integer")
+        if (
+            isinstance(self.max_artifact_bytes, bool)
+            or not isinstance(self.max_artifact_bytes, int)
+            or self.max_artifact_bytes <= 0
+        ):
+            raise PropagatorPolicyError("max_artifact_bytes must be a positive integer")
 
     def __repr__(self) -> str:
         masked_key = "***" if self.api_key else None
@@ -619,6 +628,7 @@ class PropagatorConfig:
         sse_timeout_s: float = 300.0,
         max_sse_reconnects: int = 100,
         sse_reconnect_delay_s: float = 0.25,
+        max_artifact_bytes: int = DEFAULT_MAX_ARTIFACT_BYTES,
     ) -> PropagatorConfig:
         """Resolve Propagator URL and credentials from env vars and ``0600`` key file."""
         env = os.environ if environ is None else environ
@@ -667,6 +677,7 @@ class PropagatorConfig:
             sse_timeout_s=sse_timeout_s,
             max_sse_reconnects=max_sse_reconnects,
             sse_reconnect_delay_s=sse_reconnect_delay_s,
+            max_artifact_bytes=max_artifact_bytes,
         )
 
 
@@ -1342,6 +1353,70 @@ def _stdlib_http_transport(
     return HttpResponse(status=status, headers=resp_headers, body=raw)
 
 
+def _stdlib_stream_file_upload(
+    method: str,
+    url: str,
+    headers: Mapping[str, str],
+    fd: int,
+    file_size: int,
+    timeout_s: float,
+    chunk_size: int = _CHUNK_SIZE,
+) -> HttpResponse:
+    """Stream an open file descriptor over HTTP(S) without buffering the file in RAM."""
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        raise PropagatorPolicyError(f"Invalid upload URL: {url!r}")
+    host = parsed.hostname
+    port = parsed.port or (443 if scheme == "https" else 80)
+    target_path = parsed.path or "/"
+    if parsed.query:
+        target_path = f"{target_path}?{parsed.query}"
+
+    conn_cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+    conn = conn_cls(host, port, timeout=timeout_s)
+    try:
+        conn.putrequest(method, target_path)
+        has_cl = any(k.lower() == "content-length" for k in headers)
+        for k, v in headers.items():
+            conn.putheader(k, v)
+        if not has_cl:
+            conn.putheader("Content-Length", str(file_size))
+        conn.endheaders()
+
+        sent = 0
+        while True:
+            chunk = os.read(fd, chunk_size)
+            if not chunk:
+                break
+            sent += len(chunk)
+            if sent > file_size:
+                raise BlobArchiveError(
+                    f"File grew during streaming upload (expected {file_size} bytes)"
+                )
+            conn.send(chunk)
+        if sent != file_size:
+            raise BlobArchiveError(
+                f"File truncated during streaming upload (expected {file_size}, sent {sent})"
+            )
+
+        resp = conn.getresponse()
+        status = int(resp.status)
+        resp_headers = {k: v for k, v in resp.getheaders()}
+        raw = resp.read()
+        return HttpResponse(status=status, headers=resp_headers, body=raw)
+    except PropagatorError:
+        raise
+    except (TimeoutError, http.client.HTTPException, OSError) as exc:
+        raise PropagatorApiError(
+            f"Propagator streaming upload transport error: {exc}",
+            code="transport_error",
+            http_status=503,
+        ) from exc
+    finally:
+        conn.close()
+
+
 def _coerce_response(raw: Any) -> HttpResponse:
     if isinstance(raw, HttpResponse):
         return raw
@@ -1377,10 +1452,24 @@ class PropagatorClient:
         sse_timeout_s: float = 300.0,
         max_sse_reconnects: int = 100,
         sse_reconnect_delay_s: float = 0.25,
+        max_artifact_bytes: int | None = None,
     ) -> None:
         if isinstance(config, PropagatorConfig):
             self.config = config
+            if max_artifact_bytes is not None:
+                if (
+                    isinstance(max_artifact_bytes, bool)
+                    or not isinstance(max_artifact_bytes, int)
+                    or max_artifact_bytes <= 0
+                ):
+                    raise PropagatorPolicyError("max_artifact_bytes must be a positive integer")
+                self._max_artifact_bytes = max_artifact_bytes
+            else:
+                self._max_artifact_bytes = config.max_artifact_bytes
         else:
+            resolved_max_art = (
+                DEFAULT_MAX_ARTIFACT_BYTES if max_artifact_bytes is None else max_artifact_bytes
+            )
             self.config = PropagatorConfig(
                 base_url=config,
                 api_key=api_key,
@@ -1389,7 +1478,9 @@ class PropagatorClient:
                 sse_timeout_s=sse_timeout_s,
                 max_sse_reconnects=max_sse_reconnects,
                 sse_reconnect_delay_s=sse_reconnect_delay_s,
+                max_artifact_bytes=resolved_max_art,
             )
+            self._max_artifact_bytes = self.config.max_artifact_bytes
         self._transport: HttpTransport = transport or _stdlib_http_transport
 
     @classmethod
@@ -1404,6 +1495,7 @@ class PropagatorClient:
         environ: Mapping[str, str] | None = None,
         transport: HttpTransport | None = None,
         timeout_s: float = 30.0,
+        max_artifact_bytes: int = DEFAULT_MAX_ARTIFACT_BYTES,
     ) -> PropagatorClient:
         cfg = PropagatorConfig.from_env_and_files(
             base_url=base_url,
@@ -1413,12 +1505,17 @@ class PropagatorClient:
             require_auth=require_auth,
             environ=environ,
             timeout_s=timeout_s,
+            max_artifact_bytes=max_artifact_bytes,
         )
         return cls(cfg, transport=transport)
 
     @property
     def base_url(self) -> str:
         return self.config.base_url
+
+    @property
+    def max_artifact_bytes(self) -> int:
+        return self._max_artifact_bytes
 
     def __repr__(self) -> str:
         return f"PropagatorClient(config={self.config!r})"
@@ -1701,11 +1798,14 @@ class PropagatorClient:
         digest: str,
         size_bytes: int,
         data_classification: str,
+        *,
+        max_bytes: int | None = None,
     ) -> dict[str, Any]:
+        effective_max = MAX_INPUT_BLOB_BYTES if max_bytes is None else max_bytes
         if not _DIGEST_RE.fullmatch(digest):
             raise BlobArchiveError(f"Invalid sha256 digest: {digest!r}")
-        if size_bytes < 0 or size_bytes > MAX_BLOB_BYTES:
-            raise BlobArchiveError(f"Blob size {size_bytes} out of bounds (0..{MAX_BLOB_BYTES})")
+        if size_bytes < 0 or size_bytes > effective_max:
+            raise BlobArchiveError(f"Blob size {size_bytes} out of bounds (0..{effective_max})")
         if data_classification not in DATA_CLASSIFICATIONS:
             raise PropagatorPolicyError(f"Unsupported data_classification: {data_classification!r}")
         data = self._request_json(
@@ -1779,6 +1879,92 @@ class PropagatorClient:
                 )
         return headers
 
+    @staticmethod
+    def _extract_upload_receipt(resp: HttpResponse) -> str | None:
+        hdr_receipt = resp.header("x-lab-blob-receipt")
+        if isinstance(hdr_receipt, str) and hdr_receipt.strip():
+            return hdr_receipt.strip()
+        if resp.body:
+            try:
+                parsed = _loads_strict_json(resp.body)
+                if isinstance(parsed, dict) and isinstance(parsed.get("receipt"), str):
+                    candidate = parsed["receipt"].strip()
+                    if candidate:
+                        return candidate
+            except (ValueError, UnicodeDecodeError):
+                pass
+        return None
+
+    def _send_stream_file(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str],
+        fd: int,
+        file_size: int,
+        timeout_s: float | None = None,
+        chunk_size: int = _CHUNK_SIZE,
+        require_same_origin_auth: bool = False,
+    ) -> HttpResponse:
+        if require_same_origin_auth:
+            _assert_same_origin_for_api_auth(self.base_url, url)
+        if not is_same_origin(self.base_url, url):
+            for k in list(headers):
+                if k.lower() in ("authorization", "x-serverless-authorization"):
+                    raise PropagatorAuthError(
+                        f"Refusing to send {k!r} to cross-origin URL: {url!r}",
+                        code="forbidden",
+                        http_status=403,
+                    )
+
+        timeout = self.config.timeout_s if timeout_s is None else float(timeout_s)
+        if self._transport is _stdlib_http_transport:
+            resp = _stdlib_stream_file_upload(
+                method,
+                url,
+                headers,
+                fd,
+                file_size,
+                timeout,
+                chunk_size=chunk_size,
+            )
+            if 300 <= resp.status < 400:
+                location = resp.header("location") or ""
+                raise PropagatorPolicyError(
+                    scrub_secrets(
+                        f"HTTP {resp.status} redirect blocked (location={location!r})",
+                        self._configured_secrets(),
+                    ),
+                    code="redirect_blocked",
+                    http_status=resp.status,
+                )
+            return resp
+
+        # Injectable test transport path: read chunks from already-opened fd.
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, chunk_size)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > file_size:
+                raise BlobArchiveError(f"File grew during upload (expected {file_size} bytes)")
+            chunks.append(chunk)
+        if total != file_size:
+            raise BlobArchiveError(
+                f"File truncated during upload (expected {file_size}, read {total})"
+            )
+        return self._send(
+            method,
+            url,
+            headers=headers,
+            body=b"".join(chunks),
+            timeout_s=timeout,
+            require_same_origin_auth=require_same_origin_auth,
+        )
+
     def upload_blob(
         self,
         data: bytes,
@@ -1787,23 +1973,32 @@ class PropagatorClient:
         digest: str | None = None,
         confirm: bool = True,
         allow_restricted: bool = False,
+        max_bytes: int | None = None,
     ) -> dict[str, Any]:
-        """Upload content-addressed bytes with classification and same-origin auth enforcement."""
+        """Upload content-addressed bytes with classification and same-origin auth enforcement.
+
+        Note: Propagator's ``local-http`` PUT auto-confirms and rejects ``/v1/blobs/confirm``
+        with HTTP 403, so confirmation is skipped when ``target["mode"] == "local-http"`` and
+        called for ``"gcs-v4"`` and ``"lab-http"``.
+        """
+        effective_max = MAX_INPUT_BLOB_BYTES if max_bytes is None else max_bytes
         if classification not in DATA_CLASSIFICATIONS:
             raise PropagatorPolicyError(f"Unsupported data_classification: {classification!r}")
         if classification == "restricted" and not allow_restricted:
             raise PropagatorPolicyError(
                 "data_classification='restricted' blob upload refused by default"
             )
-        if len(data) > MAX_BLOB_BYTES:
-            raise BlobArchiveError(f"Blob exceeds max size ({MAX_BLOB_BYTES} bytes)")
+        if len(data) > effective_max:
+            raise BlobArchiveError(f"Blob exceeds max size ({effective_max} bytes)")
         actual_digest = f"sha256:{hashlib.sha256(data).hexdigest()}"
         if digest is not None and digest != actual_digest:
             raise BlobArchiveError(
                 f"Blob digest mismatch before upload: expected {digest}, computed {actual_digest}"
             )
 
-        target = self.request_upload_url(actual_digest, len(data), classification)
+        target = self.request_upload_url(
+            actual_digest, len(data), classification, max_bytes=effective_max
+        )
         headers = self._build_transfer_headers(target)
         transfer_url = self._resolve_url(target["url"])
         resp = self._send(
@@ -1815,22 +2010,10 @@ class PropagatorClient:
         )
         self._raise_for_error(resp)
 
-        receipt: str | None = None
-        hdr_receipt = resp.header("x-lab-blob-receipt")
-        if isinstance(hdr_receipt, str) and hdr_receipt.strip():
-            receipt = hdr_receipt.strip()
-        if receipt is None and resp.body:
-            try:
-                parsed = _loads_strict_json(resp.body)
-                if isinstance(parsed, dict) and isinstance(parsed.get("receipt"), str):
-                    candidate = parsed["receipt"].strip()
-                    if candidate:
-                        receipt = candidate
-            except (ValueError, UnicodeDecodeError):
-                pass
-
+        receipt = self._extract_upload_receipt(resp)
         confirm_resp: dict[str, Any] | None = None
-        if confirm:
+        should_confirm = confirm and target["mode"] != "local-http"
+        if should_confirm:
             confirm_resp = self.confirm_blob_upload(
                 actual_digest, classification, receipt=receipt
             )
@@ -1839,7 +2022,105 @@ class PropagatorClient:
             "size_bytes": len(data),
             "mode": target["mode"],
             "receipt": receipt,
-            "confirmed": confirm,
+            "confirmed": bool(confirm),
+            "confirm_response": confirm_resp,
+        }
+
+    def upload_blob_file(
+        self,
+        path: Path | str,
+        classification: str = "mit_low_risk_research",
+        *,
+        digest: str | None = None,
+        confirm: bool = True,
+        allow_restricted: bool = False,
+        max_bytes: int | None = None,
+        chunk_size: int = _CHUNK_SIZE,
+    ) -> dict[str, Any]:
+        """Stream a regular file from disk without buffering into RAM (defaults to 8 GiB cap)."""
+        effective_max = self._max_artifact_bytes if max_bytes is None else max_bytes
+        if classification not in DATA_CLASSIFICATIONS:
+            raise PropagatorPolicyError(f"Unsupported data_classification: {classification!r}")
+        if classification == "restricted" and not allow_restricted:
+            raise PropagatorPolicyError(
+                "data_classification='restricted' blob upload refused by default"
+            )
+        if chunk_size <= 0:
+            raise BlobArchiveError("chunk_size must be positive")
+
+        file_path = Path(path)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(file_path, flags)
+        except OSError as exc:
+            raise BlobArchiveError(f"Cannot safely open blob file {file_path}: {exc}") from exc
+
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise BlobArchiveError(f"Blob file must be a regular file: {file_path}")
+            file_size = st.st_size
+            if file_size > effective_max:
+                raise BlobArchiveError(
+                    f"Blob file ({file_size} bytes) exceeds max size ({effective_max} bytes)"
+                )
+
+            hasher = hashlib.sha256()
+            hashed_bytes = 0
+            while True:
+                chunk = os.read(fd, chunk_size)
+                if not chunk:
+                    break
+                hashed_bytes += len(chunk)
+                if hashed_bytes > effective_max:
+                    raise BlobArchiveError(
+                        f"Blob file grew past max size ({effective_max} bytes)"
+                    )
+                hasher.update(chunk)
+            if hashed_bytes != file_size:
+                raise BlobArchiveError(
+                    f"Blob file size changed while hashing (stat={file_size}, read={hashed_bytes})"
+                )
+
+            actual_digest = f"sha256:{hasher.hexdigest()}"
+            if digest is not None and digest != actual_digest:
+                raise BlobArchiveError(
+                    f"Blob digest mismatch before upload: expected {digest}, computed {actual_digest}"
+                )
+
+            target = self.request_upload_url(
+                actual_digest, file_size, classification, max_bytes=effective_max
+            )
+            headers = self._build_transfer_headers(target)
+            transfer_url = self._resolve_url(target["url"])
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            resp = self._send_stream_file(
+                target["method"],
+                transfer_url,
+                headers=headers,
+                fd=fd,
+                file_size=file_size,
+                chunk_size=chunk_size,
+                require_same_origin_auth=bool(target["requires_api_auth"]),
+            )
+            self._raise_for_error(resp)
+        finally:
+            os.close(fd)
+
+        receipt = self._extract_upload_receipt(resp)
+        confirm_resp: dict[str, Any] | None = None
+        should_confirm = confirm and target["mode"] != "local-http"
+        if should_confirm:
+            confirm_resp = self.confirm_blob_upload(
+                actual_digest, classification, receipt=receipt
+            )
+        return {
+            "digest": actual_digest,
+            "size_bytes": file_size,
+            "mode": target["mode"],
+            "receipt": receipt,
+            "confirmed": bool(confirm),
             "confirm_response": confirm_resp,
         }
 
@@ -1849,8 +2130,10 @@ class PropagatorClient:
         *,
         job_id: str | None = None,
         classification: str | None = None,
+        max_bytes: int | None = None,
     ) -> bytes:
         """Download content-addressed bytes and verify SHA-256 integrity."""
+        effective_max = self._max_artifact_bytes if max_bytes is None else max_bytes
         target = self.request_download_url(digest, job_id=job_id, classification=classification)
         headers = self._build_transfer_headers(target)
         transfer_url = self._resolve_url(target["url"])
@@ -1863,8 +2146,8 @@ class PropagatorClient:
         )
         self._raise_for_error(resp)
         data = resp.body
-        if len(data) > MAX_BLOB_BYTES:
-            raise BlobArchiveError(f"Downloaded blob exceeds {MAX_BLOB_BYTES} bytes")
+        if len(data) > effective_max:
+            raise BlobArchiveError(f"Downloaded blob exceeds {effective_max} bytes")
         actual_digest = f"sha256:{hashlib.sha256(data).hexdigest()}"
         if actual_digest != digest:
             raise BlobArchiveError(
@@ -1965,12 +2248,14 @@ class PropagatorClient:
         classification: str | None = None,
         artifact_name: str | None = None,
         metadata: Mapping[str, Any] | None = None,
+        max_bytes: int | None = None,
     ) -> dict[str, Any]:
-        """Upload & commit a mid-lease artifact (upload-url -> PUT -> commit)."""
+        """Upload & commit a mid-lease artifact (defaults to ``max_artifact_bytes`` = 8 GiB)."""
+        effective_max = self._max_artifact_bytes if max_bytes is None else max_bytes
         if not isinstance(lease_id, str) or not _SAFE_ID_RE.fullmatch(lease_id):
             raise PropagatorPolicyError(f"Invalid lease_id: {lease_id!r}")
-        if len(data) > MAX_BLOB_BYTES:
-            raise BlobArchiveError(f"Artifact exceeds max blob size ({MAX_BLOB_BYTES} bytes)")
+        if len(data) > effective_max:
+            raise BlobArchiveError(f"Artifact exceeds max artifact size ({effective_max} bytes)")
         actual_digest = f"sha256:{hashlib.sha256(data).hexdigest()}"
         manifest_digest = manifest.get("digest")
         if manifest_digest is not None and manifest_digest != actual_digest:
@@ -2003,20 +2288,7 @@ class PropagatorClient:
             require_same_origin_auth=bool(target["requires_api_auth"]),
         )
         self._raise_for_error(put_resp)
-
-        receipt: str | None = None
-        hdr_receipt = put_resp.header("x-lab-blob-receipt")
-        if isinstance(hdr_receipt, str) and hdr_receipt.strip():
-            receipt = hdr_receipt.strip()
-        if receipt is None and put_resp.body:
-            try:
-                parsed = _loads_strict_json(put_resp.body)
-                if isinstance(parsed, dict) and isinstance(parsed.get("receipt"), str):
-                    cand = parsed["receipt"].strip()
-                    if cand:
-                        receipt = cand
-            except (ValueError, UnicodeDecodeError):
-                pass
+        receipt = self._extract_upload_receipt(put_resp)
 
         committed = self.register_lease_artifact(
             lease_id,
@@ -2032,6 +2304,117 @@ class PropagatorClient:
             "lease_id": lease_id,
             "digest": actual_digest,
             "size_bytes": len(data),
+            "mode": target["mode"],
+            "receipt": receipt,
+            "artifact": committed,
+        }
+
+    def upload_lease_artifact_file(
+        self,
+        lease_id: str,
+        path: Path | str,
+        manifest: Mapping[str, Any],
+        *,
+        worker_instance_id: str | None = None,
+        classification: str | None = None,
+        artifact_name: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        max_bytes: int | None = None,
+        chunk_size: int = _CHUNK_SIZE,
+    ) -> dict[str, Any]:
+        """Stream a large mid-lease artifact file from disk without buffering into RAM."""
+        effective_max = self._max_artifact_bytes if max_bytes is None else max_bytes
+        if not isinstance(lease_id, str) or not _SAFE_ID_RE.fullmatch(lease_id):
+            raise PropagatorPolicyError(f"Invalid lease_id: {lease_id!r}")
+        if chunk_size <= 0:
+            raise BlobArchiveError("chunk_size must be positive")
+
+        file_path = Path(path)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(file_path, flags)
+        except OSError as exc:
+            raise BlobArchiveError(f"Cannot safely open artifact file {file_path}: {exc}") from exc
+
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise BlobArchiveError(f"Artifact file must be a regular file: {file_path}")
+            file_size = st.st_size
+            if file_size > effective_max:
+                raise BlobArchiveError(
+                    f"Artifact file ({file_size} bytes) exceeds max artifact size ({effective_max} bytes)"
+                )
+
+            hasher = hashlib.sha256()
+            hashed_bytes = 0
+            while True:
+                chunk = os.read(fd, chunk_size)
+                if not chunk:
+                    break
+                hashed_bytes += len(chunk)
+                if hashed_bytes > effective_max:
+                    raise BlobArchiveError(
+                        f"Artifact file grew past max size ({effective_max} bytes)"
+                    )
+                hasher.update(chunk)
+            if hashed_bytes != file_size:
+                raise BlobArchiveError("Artifact file size changed while hashing")
+
+            actual_digest = f"sha256:{hasher.hexdigest()}"
+            manifest_digest = manifest.get("digest")
+            if manifest_digest is not None and manifest_digest != actual_digest:
+                raise BlobArchiveError(
+                    f"Lease artifact digest mismatch: manifest={manifest_digest}, actual={actual_digest}"
+                )
+            normalized_manifest = {
+                "digest": actual_digest,
+                "total_bytes": int(manifest.get("total_bytes", file_size)),
+                "file_count": int(manifest.get("file_count", len(manifest.get("files", [])))),
+                "archive_format": str(manifest.get("archive_format", "tar.gz")),
+                "files": list(manifest.get("files", [])),
+            }
+
+            target = self.request_lease_artifact_upload_url(
+                lease_id,
+                normalized_manifest,
+                archive_bytes=file_size,
+                worker_instance_id=worker_instance_id,
+                classification=classification,
+                artifact_name=artifact_name,
+            )
+            headers = self._build_transfer_headers(target)
+            transfer_url = self._resolve_url(target["url"])
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            put_resp = self._send_stream_file(
+                target["method"],
+                transfer_url,
+                headers=headers,
+                fd=fd,
+                file_size=file_size,
+                chunk_size=chunk_size,
+                require_same_origin_auth=bool(target["requires_api_auth"]),
+            )
+            self._raise_for_error(put_resp)
+        finally:
+            os.close(fd)
+
+        receipt = self._extract_upload_receipt(put_resp)
+        committed = self.register_lease_artifact(
+            lease_id,
+            normalized_manifest,
+            archive_bytes=file_size,
+            worker_instance_id=worker_instance_id,
+            artifact_name=artifact_name,
+            receipt=receipt,
+            metadata=metadata,
+        )
+        return {
+            "ok": True,
+            "lease_id": lease_id,
+            "digest": actual_digest,
+            "size_bytes": file_size,
             "mode": target["mode"],
             "receipt": receipt,
             "artifact": committed,
@@ -2079,8 +2462,10 @@ class PropagatorClient:
         artifact_id: str,
         *,
         classification: str | None = None,
+        max_bytes: int | None = None,
     ) -> bytes:
         """Download a session mid-lease artifact and verify SHA-256 digest."""
+        effective_max = self._max_artifact_bytes if max_bytes is None else max_bytes
         target = self.request_session_artifact_download_url(
             session_id, artifact_id, classification=classification
         )
@@ -2095,8 +2480,8 @@ class PropagatorClient:
         )
         self._raise_for_error(resp)
         data = resp.body
-        if len(data) > MAX_BLOB_BYTES:
-            raise BlobArchiveError(f"Downloaded session artifact exceeds {MAX_BLOB_BYTES} bytes")
+        if len(data) > effective_max:
+            raise BlobArchiveError(f"Downloaded session artifact exceeds {effective_max} bytes")
         actual_digest = f"sha256:{hashlib.sha256(data).hexdigest()}"
         if actual_digest != target["digest"]:
             raise BlobArchiveError(

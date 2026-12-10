@@ -7,7 +7,9 @@ from typing import Any
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # Client, config, security, and archive helpers
+    "MAX_INPUT_BLOB_BYTES": ("nlop.propagator.client", "MAX_INPUT_BLOB_BYTES"),
     "MAX_BLOB_BYTES": ("nlop.propagator.client", "MAX_BLOB_BYTES"),
+    "DEFAULT_MAX_ARTIFACT_BYTES": ("nlop.propagator.client", "DEFAULT_MAX_ARTIFACT_BYTES"),
     "MAX_BLOB_FILES": ("nlop.propagator.client", "MAX_BLOB_FILES"),
     "DATA_CLASSIFICATIONS": ("nlop.propagator.client", "DATA_CLASSIFICATIONS"),
     "LAB_LOCAL_BACKENDS": ("nlop.propagator.client", "LAB_LOCAL_BACKENDS"),

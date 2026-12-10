@@ -18,6 +18,8 @@ from typing import Any
 import pytest
 
 from nlop.propagator.client import (
+    DEFAULT_MAX_ARTIFACT_BYTES,
+    MAX_INPUT_BLOB_BYTES,
     BlobArchiveError,
     HttpResponse,
     PropagatorApiError,
@@ -710,7 +712,7 @@ def test_session_transport_lifecycle_spill_result_ref_409_and_close():
                         "observed_epoch": 7,
                     },
                 )
-            return _json_resp(200, {"status": 200, "result": {"ok": True}})
+            return _json_resp(200, {"status": 200, "result": {"ok": True}, "result_ref": None})
 
         if method == "POST" and url.endswith("/v1/sessions/sess-99/cancel"):
             cancelled.append("sess-99")
@@ -729,7 +731,7 @@ def test_session_transport_lifecycle_spill_result_ref_409_and_close():
         trust_zone="lab-vetted",
         data_classification="mit_low_risk_research",
         required_ro_caches=("models/demo",),
-        blob_spill_threshold_bytes=128,
+        blob_spill_threshold_bytes=280,
         poll_interval_s=0.001,
     )
     assert cfg.ro_cache_paths() == {"models/demo": "/models/models/demo"}
@@ -740,8 +742,8 @@ def test_session_transport_lifecycle_spill_result_ref_409_and_close():
         assert transport.fencing_token == "fence-xyz"
         assert transport.session_epoch == 7
 
-        # 1. Oversized payload spills to blob://sha256:... AND transparent result_ref fetch works!
-        big_payload = {"datums": [{"text": "X" * 300}]}
+        # 1. Oversized payload spills to canonical $blob_ref envelope AND transparent result_ref works!
+        big_payload = {"datums": [{"text": "X" * 400}]}
         st, resp_bytes = transport.request(
             "POST",
             "/v1/models/m1/forward_backward",
@@ -759,10 +761,23 @@ def test_session_transport_lifecycle_spill_result_ref_409_and_close():
         assert hdrs0["Idempotency-Key"] == env0["idempotency_key"]
         assert hdrs0["X-Request-Id"] == env0["request_id"]
         assert env0["method"] == "forward_backward"
-        assert env0["blob_refs"]
-        ref_uri = next(iter(env0["blob_refs"].values()))
-        assert ref_uri.startswith("blob://sha256:")
-        assert ref_uri.removeprefix("blob://") in stored_blobs
+        spilled_field = env0["payload"]["datums"][0]["text"]
+        assert isinstance(spilled_field, dict)
+        expected_blob_raw = json.dumps("X" * 400).encode("utf-8")
+        expected_hex = hashlib.sha256(expected_blob_raw).hexdigest()
+        assert spilled_field == {
+            "$blob_ref": f"blob://sha256:{expected_hex}",
+            "sha256": expected_hex,
+            "size_bytes": len(expected_blob_raw),
+            "content_type": "application/json",
+        }
+        assert env0["blob_refs"] == {"datums[0].text": f"blob://sha256:{expected_hex}"}
+        assert json.loads(stored_blobs[f"sha256:{expected_hex}"].decode("utf-8")) == "X" * 400
+
+        # 1b. Explicit JSON "result_ref": null unwraps "result" cleanly without blob fetch!
+        cap_st, cap_bytes = transport.request("GET", "/v1/capabilities")
+        assert cap_st == 200
+        assert json.loads(cap_bytes.decode("utf-8")) == {"ok": True}
 
         # 2. result_ref SHA-256 mismatch MUST fail closed with BlobArchiveError!
         with pytest.raises(BlobArchiveError, match="digest mismatch"):
@@ -948,3 +963,186 @@ def test_session_transport_nda_relay_guard_and_direct_loopback():
     # Closed transport rejects new requests.
     with pytest.raises(SessionTransportError, match="closed"):
         tr2.request("GET", "/v1/health")
+
+
+def test_upload_blob_confirm_mode_rules_and_artifact_size_limits():
+    assert MAX_INPUT_BLOB_BYTES == 256 * 1024 * 1024
+    assert DEFAULT_MAX_ARTIFACT_BYTES == 8 * 1024 * 1024 * 1024
+
+    payload = b"mode confirm check payload"
+    digest = f"sha256:{hashlib.sha256(payload).hexdigest()}"
+
+    for mode, target_url, req_auth, expect_confirm in (
+        ("local-http", "/v1/blobs/local-put", True, False),
+        ("gcs-v4", "https://storage.googleapis.com/b/obj?sig=1", False, True),
+        ("lab-http", "https://prop.example.test/lab-blobs/put", True, True),
+    ):
+        confirm_calls: list[dict[str, Any]] = []
+
+        def _transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+            stream: bool,
+            *,
+            _mode: str = mode,
+            _turl: str = target_url,
+            _auth: bool = req_auth,
+            _cc: list[dict[str, Any]] = confirm_calls,
+        ) -> HttpResponse:
+            if method == "POST" and url.endswith("/v1/blobs/upload-urls"):
+                return _json_resp(
+                    200,
+                    {
+                        "digest": digest,
+                        "url": _turl,
+                        "method": "PUT",
+                        "mode": _mode,
+                        "requires_api_auth": _auth,
+                        "headers": {},
+                        "expires_at": "2030-01-01T00:00:00Z",
+                    },
+                )
+            if method == "PUT":
+                hdrs = {"x-lab-blob-receipt": "lab-rcpt-1"} if _mode == "lab-http" else {}
+                return HttpResponse(status=200, headers=hdrs, body=b"")
+            if method == "POST" and url.endswith("/v1/blobs/confirm"):
+                if _mode == "local-http":
+                    return _json_resp(403, {"error": "local-http auto-confirms"})
+                parsed = json.loads((body or b"{}").decode("utf-8"))
+                _cc.append(parsed)
+                return _json_resp(200, {"ok": True, "digest": parsed["digest"]})
+            return _json_resp(404, {"error": "not_found"})
+
+        client = PropagatorClient(
+            "https://prop.example.test",
+            api_key="nlprop_mode_test_1234",
+            transport=_transport,
+        )
+        assert client.max_artifact_bytes == DEFAULT_MAX_ARTIFACT_BYTES
+        res = client.upload_blob(payload, classification="mit_low_risk_research")
+        assert res["mode"] == mode
+        if expect_confirm:
+            assert len(confirm_calls) == 1
+            assert confirm_calls[0]["digest"] == digest
+            if mode == "lab-http":
+                assert confirm_calls[0]["receipt"] == "lab-rcpt-1"
+        else:
+            assert confirm_calls == []
+            assert res["confirm_response"] is None
+
+        # Explicit max_bytes override enforces custom limit cleanly.
+        with pytest.raises(BlobArchiveError, match="exceeds max size"):
+            client.upload_blob(payload, classification="mit_low_risk_research", max_bytes=8)
+
+
+def test_upload_blob_file_streaming_over_real_http_and_security_guards(tmp_path: Path):
+    file_data = (b"checkpoint-chunk-" * 400)  # ~6.8 KiB across multiple 1 KiB chunks
+    file_digest = f"sha256:{hashlib.sha256(file_data).hexdigest()}"
+    ckpt_file = tmp_path / "ckpt.tar.gz"
+    ckpt_file.write_bytes(file_data)
+
+    received: dict[str, Any] = {"puts": [], "confirms": [], "mode": "local-http"}
+
+    class _StreamHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_a: Any) -> None:
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            cl = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(cl).decode("utf-8")) if cl else {}
+            if self.path == "/v1/blobs/upload-urls":
+                resp = json.dumps(
+                    {
+                        "digest": req["digest"],
+                        "url": "/v1/blobs/stream-target",
+                        "method": "PUT",
+                        "mode": received["mode"],
+                        "requires_api_auth": True,
+                        "headers": {},
+                        "expires_at": "2030-01-01T00:00:00Z",
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+                return
+            if self.path == "/v1/blobs/confirm":
+                if received["mode"] == "local-http":
+                    body = b'{"error":"forbidden on local-http"}'
+                    self.send_response(403)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                received["confirms"].append(req)
+                resp = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_PUT(self) -> None:  # noqa: N802
+            cl = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(cl)
+            received["puts"].append(body)
+            self.send_response(200)
+            if received["mode"] == "lab-http":
+                self.send_header("x-lab-blob-receipt", "stream-rcpt-99")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _StreamHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        port = srv.server_address[1]
+        client = PropagatorClient(
+            f"http://127.0.0.1:{port}",
+            api_key="nlprop_stream_test_key",
+            max_artifact_bytes=DEFAULT_MAX_ARTIFACT_BYTES,
+        )
+
+        # 1. local-http streaming PUT succeeds in 1 KiB chunks and SKIPS /v1/blobs/confirm!
+        res_local = client.upload_blob_file(
+            ckpt_file,
+            classification="mit_low_risk_research",
+            chunk_size=1024,
+        )
+        assert res_local["digest"] == file_digest
+        assert res_local["size_bytes"] == len(file_data)
+        assert received["puts"][-1] == file_data
+        assert received["confirms"] == []
+
+        # 2. lab-http streaming PUT succeeds AND calls /v1/blobs/confirm with receipt!
+        received["mode"] = "lab-http"
+        res_lab = client.upload_blob_file(
+            ckpt_file,
+            classification="lab_private_nda",
+            chunk_size=1024,
+        )
+        assert res_lab["digest"] == file_digest
+        assert res_lab["receipt"] == "stream-rcpt-99"
+        assert len(received["confirms"]) == 1
+        assert received["confirms"][0]["receipt"] == "stream-rcpt-99"
+
+        # 3. Symlink file rejected (O_NOFOLLOW) and size > max_bytes rejected.
+        sym_ckpt = tmp_path / "sym-ckpt.tar.gz"
+        sym_ckpt.symlink_to(ckpt_file)
+        with pytest.raises(BlobArchiveError):
+            client.upload_blob_file(sym_ckpt)
+
+        with pytest.raises(BlobArchiveError, match="exceeds max size"):
+            client.upload_blob_file(ckpt_file, max_bytes=1024)
+    finally:
+        srv.shutdown()
+        srv.server_close()

@@ -227,33 +227,50 @@ def _parse_optional_int(value: Any) -> int | None:
     return None
 
 
+_BLOB_REF_ENVELOPE_OVERHEAD_BYTES = 220
+
+
 def _spill_payload_fields(
     payload: dict[str, Any],
     *,
     threshold_bytes: int,
     upload_fn: Any,
 ) -> tuple[dict[str, Any], dict[str, str]]:
-    """Spill oversized JSON fields (> threshold_bytes) to ``blob://sha256:...`` references."""
+    """Spill oversized JSON fields (> threshold_bytes) to canonical ``$blob_ref`` envelopes."""
     encoded = _dumps_strict_json(payload)
     if len(encoded) <= threshold_bytes:
         return payload, {}
 
     blob_refs: dict[str, str] = {}
 
-    def _upload_value(raw_bytes: bytes, path_key: str) -> str:
+    def _upload_value(raw_bytes: bytes, path_key: str) -> dict[str, Any]:
         res = upload_fn(raw_bytes)
         digest = str(res["digest"])
-        ref = f"blob://{digest}"
+        digest_hex = digest.removeprefix("sha256:")
+        ref = f"blob://sha256:{digest_hex}"
         blob_refs[path_key] = ref
-        return ref
+        return {
+            "$blob_ref": ref,
+            "sha256": digest_hex,
+            "size_bytes": len(raw_bytes),
+            "content_type": "application/json",
+        }
+
+    def _should_collapse(container_bytes: bytes) -> bool:
+        return (
+            len(container_bytes) > threshold_bytes
+            and len(container_bytes) > _BLOB_REF_ENVELOPE_OVERHEAD_BYTES
+        )
 
     def _walk(node: Any, path_key: str) -> Any:
         if isinstance(node, str):
-            raw = node.encode("utf-8")
+            raw = _dumps_strict_json(node)
             if len(raw) > threshold_bytes:
                 return _upload_value(raw, path_key)
             return node
         if isinstance(node, dict):
+            if "$blob_ref" in node:
+                return node
             node_bytes = _dumps_strict_json(node)
             if len(node_bytes) <= threshold_bytes:
                 return node
@@ -261,8 +278,10 @@ def _spill_payload_fields(
             for k, v in node.items():
                 child_path = f"{path_key}.{k}" if path_key else str(k)
                 out_dict[k] = _walk(v, child_path)
-            if path_key and len(_dumps_strict_json(out_dict)) > threshold_bytes:
-                return _upload_value(_dumps_strict_json(out_dict), path_key)
+            if path_key:
+                out_bytes = _dumps_strict_json(out_dict)
+                if _should_collapse(out_bytes):
+                    return _upload_value(out_bytes, path_key)
             return out_dict
         if isinstance(node, list):
             node_bytes = _dumps_strict_json(node)
@@ -272,18 +291,20 @@ def _spill_payload_fields(
             if all(not isinstance(item, (dict, list)) for item in node):
                 return _upload_value(node_bytes, path_key or "$")
             out_list = [_walk(item, f"{path_key}[{i}]") for i, item in enumerate(node)]
-            if path_key and len(_dumps_strict_json(out_list)) > threshold_bytes:
-                return _upload_value(_dumps_strict_json(out_list), path_key)
+            if path_key:
+                out_bytes = _dumps_strict_json(out_list)
+                if _should_collapse(out_bytes):
+                    return _upload_value(out_bytes, path_key)
             return out_list
         return node
 
     spilled = _walk(payload, "")
     if not isinstance(spilled, dict):
-        spilled = {"$blob_ref": spilled}
+        spilled = _upload_value(_dumps_strict_json(spilled), "$")
     # Final size check: if combined remaining envelope still exceeds threshold, spill root payload.
-    if len(_dumps_strict_json(spilled)) > threshold_bytes:
-        ref = _upload_value(_dumps_strict_json(spilled), "$")
-        spilled = {"$blob_ref": ref}
+    spilled_bytes = _dumps_strict_json(spilled)
+    if "$blob_ref" not in spilled and _should_collapse(spilled_bytes):
+        spilled = _upload_value(spilled_bytes, "$")
     return spilled, blob_refs
 
 
@@ -838,7 +859,7 @@ class PropagatorSessionTransport:
             parsed["status"], bool
         ):
             inner_status = int(parsed["status"])
-            if "result_ref" in parsed:
+            if parsed.get("result_ref") is not None:
                 inner_obj = parsed
             elif "result" in parsed:
                 inner_obj = parsed["result"]
@@ -849,7 +870,7 @@ class PropagatorSessionTransport:
                 return inner_status, decoded
 
         result_ref: Any = None
-        if isinstance(inner_obj, dict) and "result_ref" in inner_obj:
+        if isinstance(inner_obj, dict) and inner_obj.get("result_ref") is not None:
             result_ref = inner_obj["result_ref"]
 
         if result_ref is not None:
