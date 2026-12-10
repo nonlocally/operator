@@ -65,7 +65,7 @@ _PROVIDER_TOKEN_RE = re.compile(
     r"|(?<![A-Za-z0-9_-])gh[pousr]_[A-Za-z0-9]{36,}"
     r"|(?<![A-Za-z0-9_-])github_pat_[A-Za-z0-9_]{22,}"
     r"|(?<![A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{20,}"
-    r"|(?<![A-Za-z0-9_-])sk-(?:proj-|ant-[A-Za-z0-9_-]*-)[A-Za-z0-9_-]{20,}"
+    r"|(?<![A-Za-z0-9_-])sk-(?:proj-|svcacct-|admin-|None-|live-|test-|ant-[A-Za-z0-9_-]*-)[A-Za-z0-9_-]{20,}"
     r"|(?<![A-Za-z0-9_-])sk-[A-Za-z0-9]{32,}"
     r"|(?<![A-Za-z0-9_-])(?:sk|pk)_live_[A-Za-z0-9]{16,}"
     r"|(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{10,}"
@@ -200,6 +200,33 @@ class BlobArchiveError(PropagatorError):
         details: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(message, code=code, http_status=http_status, details=details)
+
+
+_PG_INT32_MAX = 2_147_483_647
+_MIN_SESSION_RPC_TIMEOUT_S = 1.0
+_MAX_SESSION_RPC_TIMEOUT_S = 600.0
+
+
+def _parse_int32_positive(value: Any, field_name: str) -> int:
+    """Validate an integer (or decimal string) strictly in ``[1, 2_147_483_647]``."""
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be an integer in [1, {_PG_INT32_MAX}], got bool")
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str):
+        stripped = value.strip()
+        if not stripped or not stripped.isascii() or not stripped.isdigit():
+            raise ValueError(
+                f"{field_name} must be an integer in [1, {_PG_INT32_MAX}], got {value!r}"
+            )
+        parsed = int(stripped)
+    else:
+        raise ValueError(
+            f"{field_name} must be an integer in [1, {_PG_INT32_MAX}], got {type(value).__name__}"
+        )
+    if parsed < 1 or parsed > _PG_INT32_MAX:
+        raise ValueError(f"{field_name} must be in [1, {_PG_INT32_MAX}], got {parsed}")
+    return parsed
 
 
 def scrub_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
@@ -3040,18 +3067,32 @@ class PropagatorClient:
         request_id: str,
         idempotency_key: str,
         lease_id: str | None = None,
-        fencing_token: str | None = None,
+        fencing_token: int | str | None = None,
+        expected_fencing_token: int | str | None = None,
         blob_refs: Mapping[str, str] | None = None,
         headers: Mapping[str, str] | None = None,
         timeout_s: float | None = None,
         http_timeout_s: float | None = None,
         relay_base_url: str | None = None,
     ) -> HttpResponse:
-        """Relay one structured RPC through ``POST /v1/sessions/{session_id}/rpc``."""
+        """Relay one structured RPC through ``POST /v1/sessions/{session_id}/rpc``.
+
+        Strictly conforms to Propagator's ``SessionRpcRequest`` (``extra="forbid"``):
+        only the 9 schema fields (``method``, ``payload``, ``request_id``,
+        ``idempotency_key``, ``expected_fencing_token``, ``session_epoch``, ``seq``,
+        ``blob_refs``, ``timeout_s``) are ever emitted in the JSON body.
+        """
         if not isinstance(session_id, str) or not _SAFE_ID_RE.fullmatch(session_id):
             raise PropagatorPolicyError(f"Invalid session_id: {session_id!r}")
         if not isinstance(rpc_method, str) or not rpc_method.strip():
             raise PropagatorPolicyError("rpc_method must be a non-empty string")
+
+        eff_token = expected_fencing_token if expected_fencing_token is not None else fencing_token
+        token_int = (
+            _parse_int32_positive(eff_token, "expected_fencing_token")
+            if eff_token is not None
+            else None
+        )
 
         envelope: dict[str, Any] = {
             "method": rpc_method,
@@ -3059,14 +3100,22 @@ class PropagatorClient:
             "request_id": request_id,
             "idempotency_key": idempotency_key,
         }
-        if lease_id is not None:
-            envelope["lease_id"] = lease_id
-        if fencing_token is not None:
-            envelope["fencing_token"] = fencing_token
+        if token_int is not None:
+            envelope["expected_fencing_token"] = token_int
         if blob_refs:
             envelope["blob_refs"] = dict(blob_refs)
         if timeout_s is not None:
-            envelope["timeout_s"] = float(timeout_s)
+            if (
+                isinstance(timeout_s, bool)
+                or not isinstance(timeout_s, (int, float))
+                or not math.isfinite(float(timeout_s))
+                or float(timeout_s) <= 0
+            ):
+                raise ValueError(f"timeout_s must be finite and positive, got {timeout_s!r}")
+            clamped_timeout = max(
+                _MIN_SESSION_RPC_TIMEOUT_S, min(_MAX_SESSION_RPC_TIMEOUT_S, float(timeout_s))
+            )
+            envelope["timeout_s"] = clamped_timeout
 
         outer_headers: dict[str, str] = {
             "Content-Type": "application/json; charset=utf-8",
@@ -3074,32 +3123,32 @@ class PropagatorClient:
             "X-Nlop-Idempotency-Key": idempotency_key,
             "X-Request-Id": request_id,
         }
-        if lease_id is not None:
-            outer_headers["X-NLProp-Lease-Id"] = lease_id
-        if fencing_token is not None:
-            outer_headers["X-NLProp-Fencing-Token"] = fencing_token
+        # Strip any caller-supplied lease/fencing headers; only forward seq/epoch/blob_refs,
+        # then attach Propagator's active lease headers matching v1_router.py:729-775.
         for k, v in (headers or {}).items():
             lower = k.lower()
             if lower in (
-                "x-nlprop-lease-id",
-                "x-nlprop-fencing-token",
                 "x-nlop-lease-id",
                 "x-nlop-fencing-token",
-                "x-nlop-seq",
-                "x-nlop-session-epoch",
-                "x-nlop-blob-refs",
+                "x-nlprop-lease-id",
+                "x-nlprop-fencing-token",
             ):
-                outer_headers[k] = v
-                if lower == "x-nlop-seq":
-                    try:
-                        envelope["seq"] = int(v)
-                    except ValueError:
-                        envelope["seq"] = v
-                elif lower == "x-nlop-session-epoch":
-                    try:
-                        envelope["session_epoch"] = int(v)
-                    except ValueError:
-                        envelope["session_epoch"] = v
+                continue
+            if lower == "x-nlop-seq":
+                seq_int = _parse_int32_positive(v, "seq")
+                envelope["seq"] = seq_int
+                outer_headers["X-Nlop-Seq"] = str(seq_int)
+            elif lower == "x-nlop-session-epoch":
+                epoch_int = _parse_int32_positive(v, "session_epoch")
+                envelope["session_epoch"] = epoch_int
+                outer_headers["X-Nlop-Session-Epoch"] = str(epoch_int)
+            elif lower == "x-nlop-blob-refs":
+                outer_headers["X-Nlop-Blob-Refs"] = str(v)
+
+        if lease_id is not None:
+            outer_headers["X-Nlop-Lease-Id"] = str(lease_id)
+        if token_int is not None:
+            outer_headers["X-NLProp-Fencing-Token"] = str(token_int)
 
         # Use explicit trusted lab_relay_url when configured; else control-plane base_url.
         effective_base = relay_base_url.rstrip("/") if relay_base_url else self.base_url

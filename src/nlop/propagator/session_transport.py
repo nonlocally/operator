@@ -29,6 +29,7 @@ from nlop.propagator.client import (
     PropagatorPolicyError,
     _dumps_strict_json,
     _loads_strict_json,
+    _parse_int32_positive,
     is_same_origin,
     ro_cache_mount_path,
     scrub_secrets,
@@ -438,7 +439,7 @@ class PropagatorSessionConfig:
     lab_relay_url: str | None = None
     session_id: str | None = None
     lease_id: str | None = None
-    fencing_token: str | None = None
+    fencing_token: int | str | None = None
     session_epoch: int | None = None
     direct_uds_path: str | None = None
     direct_url: str | None = None
@@ -508,6 +509,16 @@ class PropagatorSessionConfig:
                 raise PropagatorPolicyError(
                     f"lab_relay_url must be a valid http(s) URL, got {self.lab_relay_url!r}"
                 )
+        # In relay mode, fencing_token MUST be a positive int32 matching propagator#29.
+        if (
+            self.fencing_token is not None
+            and self.direct_uds_path is None
+            and self.direct_url is None
+        ):
+            tok_int = _parse_int32_positive(self.fencing_token, "fencing_token")
+            object.__setattr__(self, "fencing_token", str(tok_int))
+        elif self.fencing_token is not None and not isinstance(self.fencing_token, str):
+            object.__setattr__(self, "fencing_token", str(self.fencing_token))
         # Fail closed when NDA/restricted session would be forced through cloud relay.
         if (
             self.data_classification in ("lab_private_nda", "restricted")
@@ -606,12 +617,18 @@ class PropagatorSessionTransport:
         self._last_conflict_code: str | None = None
         self.close_error: BaseException | None = None
 
-        if config.session_id and config.lease_id and config.fencing_token:
+        if config.session_id and config.lease_id and config.fencing_token is not None:
+            is_direct = bool(config.direct_uds_path or config.direct_url)
+            norm_tok = (
+                str(config.fencing_token)
+                if is_direct
+                else str(_parse_int32_positive(config.fencing_token, "fencing_token"))
+            )
             self._lease = PropagatorSessionLease(
                 session_id=config.session_id,
                 job_id=config.session_id,
                 lease_id=config.lease_id,
-                fencing_token=config.fencing_token,
+                fencing_token=norm_tok,
                 session_epoch=config.session_epoch,
                 relay_url=config.lab_relay_url,
             )
@@ -621,7 +638,9 @@ class PropagatorSessionTransport:
                 session_id=config.session_id or "direct-local",
                 job_id=None,
                 lease_id=config.lease_id,
-                fencing_token=config.fencing_token,
+                fencing_token=(
+                    str(config.fencing_token) if config.fencing_token is not None else None
+                ),
                 session_epoch=config.session_epoch,
                 relay_url=None,
             )
@@ -663,7 +682,7 @@ class PropagatorSessionTransport:
     def update_lease(
         self,
         lease_id: str,
-        fencing_token: str,
+        fencing_token: int | str,
         *,
         lease_epoch: int | None = None,
         session_epoch: int | None = None,
@@ -672,8 +691,7 @@ class PropagatorSessionTransport:
         """Advance to a new ``(lease_id, fencing_token)`` and clear fencing on the prior pair."""
         if not isinstance(lease_id, str) or not lease_id.strip():
             raise PropagatorPolicyError("lease_id must be a non-empty string")
-        if not isinstance(fencing_token, str) or not fencing_token.strip():
-            raise PropagatorPolicyError("fencing_token must be a non-empty string")
+        tok_str = str(_parse_int32_positive(fencing_token, "fencing_token"))
         with self._lock:
             prev = self._lease
             eff_epoch = (
@@ -698,12 +716,12 @@ class PropagatorSessionTransport:
                 ),
                 job_id=prev.job_id if prev is not None else self._created_session_id,
                 lease_id=lease_id,
-                fencing_token=fencing_token,
+                fencing_token=tok_str,
                 session_epoch=eff_epoch,
                 relay_url=eff_relay,
                 state="running",
             )
-            if self._fenced_lease_pair != (lease_id, fencing_token):
+            if self._fenced_lease_pair != (lease_id, tok_str):
                 self._fenced_lease_pair = None
             self._lease = new_lease
             return new_lease
@@ -894,7 +912,8 @@ class PropagatorSessionTransport:
                 raw_epoch = status.get("epoch", sess_meta.get("session_epoch"))
             epoch = _parse_optional_int(raw_epoch)
 
-            if state in ("running", "ready") and active_lease_id and fencing_token:
+            if state in ("running", "ready") and active_lease_id and fencing_token is not None:
+                tok_int = _parse_int32_positive(fencing_token, "fencing_token")
                 resolved_relay = self._resolve_relay_base_url(
                     str(relay_url) if isinstance(relay_url, str) and relay_url.strip() else None
                 )
@@ -902,7 +921,7 @@ class PropagatorSessionTransport:
                     session_id=session_id,
                     job_id=str(status.get("job_id") or session_id),
                     lease_id=str(active_lease_id),
-                    fencing_token=str(fencing_token),
+                    fencing_token=str(tok_int),
                     session_epoch=epoch if epoch is not None else self.config.session_epoch,
                     relay_url=resolved_relay,
                     state=state,
@@ -1103,7 +1122,12 @@ class PropagatorSessionTransport:
             }
             reported_tokens = {
                 str(v)
-                for k in ("fencing_token", "rejected_fencing_token", "prior_fencing_token")
+                for k in (
+                    "fencing_token",
+                    "expected_fencing_token",
+                    "rejected_fencing_token",
+                    "prior_fencing_token",
+                )
                 if (v := _get_field(k)) is not None and str(v).strip()
             }
             matches_active_lease = active_lease is not None and (
@@ -1507,14 +1531,17 @@ class PropagatorSessionTransport:
             ):
                 req_headers["X-Nlop-Fencing-Token"] = lease.fencing_token
         else:
-            # F1: Relay mode carries Propagator's lease/fencing token in X-NLProp-* headers and
-            # the relay envelope; NEVER overwrites or injects caller X-Nlop-* lease headers!
-            if lease.lease_id is not None and not _header_has_ci(req_headers, "X-NLProp-Lease-Id"):
-                req_headers["X-NLProp-Lease-Id"] = lease.lease_id
-            if lease.fencing_token is not None and not _header_has_ci(
-                req_headers, "X-NLProp-Fencing-Token"
-            ):
-                req_headers["X-NLProp-Fencing-Token"] = lease.fencing_token
+            # B1: In relay mode, strip any caller-supplied lease/fencing headers (case-insensitive)
+            # so conflicting local headers never cause 400/409 on the relay. PropagatorClient
+            # attaches X-Nlop-Lease-Id + X-NLProp-Fencing-Token + body expected_fencing_token.
+            for k in list(req_headers):
+                if k.lower() in (
+                    "x-nlop-lease-id",
+                    "x-nlop-fencing-token",
+                    "x-nlprop-lease-id",
+                    "x-nlprop-fencing-token",
+                ):
+                    del req_headers[k]
 
         # B3/N2/F5: Mutating RPCs REQUIRE a caller-supplied key; fence_lease auto-mints a fresh
         # uuid4 key when caller omits one so repeated revokes after un-revoke are never deduped.
