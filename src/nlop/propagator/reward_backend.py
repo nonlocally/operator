@@ -149,6 +149,8 @@ class PropagatorRewardConfig:
             or self.batch_chunk_size < 1
         ):
             raise RewardConfigError("batch_chunk_size must be a positive integer when provided")
+        if isinstance(self.walltime_s, bool) or not isinstance(self.walltime_s, int) or self.walltime_s < 10:
+            raise RewardConfigError("walltime_s must be an integer >= 10")
         for fname in ("timeout_s", "poll_interval_s"):
             val = getattr(self, fname)
             if (
@@ -158,6 +160,10 @@ class PropagatorRewardConfig:
                 or float(val) <= 0
             ):
                 raise RewardConfigError(f"{fname} must be finite and positive")
+        if float(self.timeout_s) < float(self.walltime_s):
+            raise RewardConfigError(
+                f"timeout_s ({self.timeout_s}) must be >= walltime_s ({self.walltime_s})"
+            )
         if self.expected_evaluator_identity is not None and not is_sha256_hex(
             self.expected_evaluator_identity
         ):
@@ -620,14 +626,30 @@ class PropagatorRewardBackend:
             spec["reservation_id"] = cfg.reservation_id
         return spec
 
+    def _cancel_job_best_effort(self, job_id: str) -> None:
+        try:
+            self._client.cancel_job(job_id)
+        except Exception:  # noqa: BLE001
+            pass
+
     def _execute_chunk(
         self,
         chunk_candidates: list[dict[str, Any]],
         *,
         parent_request: Mapping[str, Any],
         chunk_index: int,
+        active_job_ids: set[str] | None = None,
+        active_lock: threading.Lock | None = None,
+        abort_event: threading.Event | None = None,
     ) -> tuple[tuple[RewardCandidateResult, ...], dict[str, dict[str, Any]], dict[str, Any]]:
         cfg = self.config
+        if abort_event is not None and abort_event.is_set():
+            raise RewardMeasurementFault(
+                "cancelled_by_user",
+                "Verifier chunk skipped after sibling chunk failure",
+                http_status=503,
+            )
+
         chunk_req_id = (
             f"{parent_request['request_id']}-c{chunk_index}"
             if chunk_index >= 0
@@ -649,6 +671,7 @@ class PropagatorRewardBackend:
         input_files: dict[str, bytes] = dict(cfg.extra_input_files)
         input_files[cfg.request_filename] = dump_strict_json(chunk_payload)
 
+        job_id = ""
         try:
             archive_bytes, input_manifest = pack_bytes_mapping_tar_gz(input_files)
             self._client.upload_blob(
@@ -657,6 +680,12 @@ class PropagatorRewardBackend:
                 digest=input_manifest["digest"],
                 allow_restricted=cfg.allow_restricted,
             )
+            if abort_event is not None and abort_event.is_set():
+                raise RewardMeasurementFault(
+                    "cancelled_by_user",
+                    "Verifier chunk aborted before submit after sibling chunk failure",
+                    http_status=503,
+                )
             spec = self._build_chunk_job_spec(
                 input_manifest,
                 idempotency_key=f"reward-{chunk_payload['request_sha256'][:32]}",
@@ -669,11 +698,32 @@ class PropagatorRewardBackend:
                     "Propagator /v1/jobs response missing job_id",
                     http_status=503,
                 )
-            final_job = self._client.wait_for_job(
-                job_id,
-                poll_interval_s=cfg.poll_interval_s,
-                timeout_s=cfg.timeout_s,
-            )
+            if active_job_ids is not None and active_lock is not None:
+                with active_lock:
+                    active_job_ids.add(job_id)
+            if abort_event is not None and abort_event.is_set():
+                self._cancel_job_best_effort(job_id)
+                raise RewardMeasurementFault(
+                    "cancelled_by_user",
+                    "Verifier chunk cancelled immediately after sibling chunk failure",
+                    details={"job_id": job_id},
+                    http_status=503,
+                )
+            try:
+                final_job = self._client.wait_for_job(
+                    job_id,
+                    poll_interval_s=cfg.poll_interval_s,
+                    timeout_s=cfg.timeout_s,
+                )
+            except BaseException:
+                self._cancel_job_best_effort(job_id)
+                raise
+            finally:
+                if active_job_ids is not None and active_lock is not None and job_id:
+                    with active_lock:
+                        active_job_ids.discard(job_id)
+        except RewardMeasurementFault:
+            raise
         except PropagatorAuthError as exc:
             raise RewardSourceError(f"Propagator authentication failed: {exc}") from exc
         except PropagatorApiError as exc:
@@ -681,13 +731,14 @@ class PropagatorRewardBackend:
             raise RewardMeasurementFault(
                 kind,
                 f"Propagator reward job error ({exc.code}): {exc}",
-                details={"code": exc.code, "http_status": exc.http_status},
+                details={"code": exc.code, "http_status": exc.http_status, "job_id": job_id or None},
                 http_status=503,
             ) from exc
         except (BlobArchiveError, PropagatorPolicyError, PropagatorError, OSError, TimeoutError) as exc:
             raise RewardMeasurementFault(
                 "propagator_infra",
                 f"Propagator reward dispatch failed: {scrub_secrets(str(exc))}",
+                details={"job_id": job_id or None},
                 http_status=503,
             ) from exc
 
@@ -829,6 +880,9 @@ class PropagatorRewardBackend:
             ordered_outputs: list[
                 tuple[tuple[RewardCandidateResult, ...], dict[str, dict[str, Any]], dict[str, Any]] | None
             ] = [None] * len(chunks)
+            active_job_ids: set[str] = set()
+            active_lock = threading.Lock()
+            abort_event = threading.Event()
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
                 future_to_idx = {
                     pool.submit(
@@ -836,6 +890,9 @@ class PropagatorRewardBackend:
                         chunk,
                         parent_request=normalized,
                         chunk_index=idx,
+                        active_job_ids=active_job_ids,
+                        active_lock=active_lock,
+                        abort_event=abort_event,
                     ): idx
                     for idx, chunk in enumerate(chunks)
                 }
@@ -847,8 +904,13 @@ class PropagatorRewardBackend:
                     except BaseException as exc:  # noqa: BLE001
                         if first_error is None:
                             first_error = exc
+                        abort_event.set()
                         for other in future_to_idx:
                             other.cancel()
+                        with active_lock:
+                            to_cancel = list(active_job_ids)
+                        for jid in to_cancel:
+                            self._cancel_job_best_effort(jid)
                 if first_error is not None:
                     raise first_error
 

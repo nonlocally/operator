@@ -314,6 +314,10 @@ def test_control_probe_failure_corrupt_json_missing_id_and_non_model_attribution
     with pytest.raises(RewardConfigError, match="network_mode='none'"):
         _make_config(network_mode="bridge")
 
+    # 7. timeout_s < walltime_s rejected at config time.
+    with pytest.raises(RewardConfigError, match="timeout_s"):
+        _make_config(walltime_s=300, timeout_s=100.0)
+
 
 def test_identity_drift_raises_reward_source_error():
     call_num = 0
@@ -487,3 +491,57 @@ def test_build_verifier_entrypoint_script_runs_cleanly_in_subprocess(tmp_path: P
     )
     assert [c.reward for c in parsed_cands] == [1.0, 0.0]
     assert "pos" in parsed_ctrls
+
+
+def test_reward_backend_cancels_orphaned_job_on_timeout():
+    cancelled_jobs: list[str] = []
+
+    def hanging_transport(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+        stream: bool,
+    ) -> HttpResponse:
+        if method == "POST" and url.endswith("/v1/blobs/upload-urls"):
+            dig = json.loads((body or b"{}").decode("utf-8"))["digest"]
+            return _json_resp(
+                200,
+                {
+                    "digest": dig,
+                    "url": "/v1/blobs/put",
+                    "method": "PUT",
+                    "mode": "local-http",
+                    "requires_api_auth": True,
+                    "headers": {},
+                    "expires_at": "2030-01-01T00:00:00Z",
+                },
+            )
+        if method == "PUT" and url.endswith("/v1/blobs/put"):
+            return HttpResponse(status=200, headers={}, body=b"")
+        if method == "POST" and url.endswith("/v1/jobs"):
+            return _json_resp(201, {"job_id": "job-orphan-1", "state": "queued"})
+        if method == "GET" and url.endswith("/v1/jobs/job-orphan-1"):
+            return _json_resp(200, {"job_id": "job-orphan-1", "state": "running"})
+        if method == "POST" and url.endswith("/v1/jobs/job-orphan-1/cancel"):
+            cancelled_jobs.append("job-orphan-1")
+            return _json_resp(200, {"job_id": "job-orphan-1", "state": "cancelled"})
+        return _json_resp(404, {})
+
+    client = PropagatorClient(
+        "https://prop.example.test", api_key="nlprop_rew_12345", transport=hanging_transport
+    )
+    cfg = _make_config(walltime_s=10, timeout_s=10.0, poll_interval_s=0.001)
+    # Override wait_for_job to simulate immediate timeout so test finishes in milliseconds.
+    orig_wait = client.wait_for_job
+
+    def _instant_timeout(job_id: str, **_kw: Any) -> dict[str, Any]:
+        return orig_wait(job_id, poll_interval_s=0.001, timeout_s=0.001)
+
+    client.wait_for_job = _instant_timeout  # type: ignore[method-assign]
+    backend = PropagatorRewardBackend(client, cfg)
+    with pytest.raises(RewardMeasurementFault) as exc_info:
+        backend.score_batch([{"candidate_id": "c1", "completion": "42"}])
+    assert exc_info.value.kind == "timeout"
+    assert cancelled_jobs == ["job-orphan-1"]

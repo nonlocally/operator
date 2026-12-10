@@ -427,6 +427,66 @@ def test_gpu_yield_guard_guaranteed_release_on_exception_and_retry():
     assert guard.released is True
 
 
+def test_gpu_yield_guard_preserves_acquire_epoch_across_vram_wait_status_polls():
+    status_polls = 0
+    release_payloads: list[dict[str, Any]] = []
+
+    def polling_transport(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+    ) -> HttpResponse:
+        nonlocal status_polls
+        req = json.loads((body or b"{}").decode("utf-8")) if body else {}
+        if url.endswith("/admin/yield/acquire"):
+            # Initially VRAM is still draining (40_000 < 80_000), epoch == 17.
+            return _json_resp(
+                200,
+                {
+                    "reservation_id": "res-wait",
+                    "lease_id": "lease-wait",
+                    "epoch": 17,
+                    "managed_pids_by_gpu": {"0": [{"pid": 777, "start_ticks": 555}]},
+                    "free_vram_mib_by_gpu": {"0": 40_000},
+                },
+            )
+        if url.endswith("/admin/status"):
+            status_polls += 1
+            # /admin/status returns null epoch on poll 1 and a different epoch on poll 2!
+            return _json_resp(
+                200,
+                {
+                    "epoch": None if status_polls == 1 else 999,
+                    "managed_pids_by_gpu": {"0": [{"pid": 777, "start_ticks": 555}]},
+                    "free_vram_mib_by_gpu": {"0": 45_000 if status_polls == 1 else 90_000},
+                },
+            )
+        if url.endswith("/admin/yield/release"):
+            release_payloads.append(req)
+            return _json_resp(200, {"released": True})
+        return _json_resp(404, {})
+
+    cfg = MuxAdminConfig(admin_url="http://127.0.0.1:8080")
+    guard = GpuYieldGuard(
+        cfg,
+        min_free_vram_mib=80_000,
+        mode="sleep",
+        wait_vram_timeout_s=5.0,
+        poll_interval_s=0.001,
+        transport=polling_transport,
+    )
+    with guard as state:
+        assert status_polls == 2
+        assert state.epoch == 17
+        assert state.free_vram_mib_by_gpu["0"] == 90_000.0
+    # Release MUST send acquire's original epoch == 17!
+    assert len(release_payloads) == 1
+    assert release_payloads[0]["reservation_id"] == "res-wait"
+    assert release_payloads[0]["epoch"] == 17
+
+
 # ---------------------------------------------------------------------------
 # PropagatorWorkflowRunner & nlop-submit CLI tests
 # ---------------------------------------------------------------------------

@@ -292,7 +292,11 @@ def _cmd_workflow(args: argparse.Namespace) -> int:
 
     with _build_client(args, require_auth=True) as client:
         runner = PropagatorWorkflowRunner(client)
-        result = runner.run(wf_cfg, follow_logs=args.follow, log_callback=_print_log)
+        result = runner.run(
+            wf_cfg,
+            follow_logs=args.follow,
+            log_callback=_print_log if args.follow else None,
+        )
 
     summary = {
         "workflow_name": result.workflow_name,
@@ -326,6 +330,7 @@ def _cmd_verify_reward(args: argparse.Namespace) -> int:
         batch_chunk_size=args.chunk_size,
         max_concurrency=args.max_concurrency,
         walltime_s=args.walltime,
+        timeout_s=float(args.walltime) + 60.0,
     )
     with _build_client(args, require_auth=True) as client:
         backend = PropagatorRewardBackend(client, rew_cfg)

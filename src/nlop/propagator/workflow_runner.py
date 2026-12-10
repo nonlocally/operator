@@ -10,6 +10,7 @@ from typing import Any
 from nlop.propagator.client import (
     PropagatorClient,
     PropagatorPolicyError,
+    fit_input_blob_manifest_for_job_spec,
     pack_directory_tar_gz,
     ro_cache_mount_path,
     unpack_tar_gz_safe,
@@ -265,11 +266,11 @@ class PropagatorWorkflowRunner:
         if config.idempotency_key is not None:
             spec["idempotency_key"] = config.idempotency_key
         if input_blob is not None:
-            spec["input_blob"] = dict(input_blob)
+            spec = fit_input_blob_manifest_for_job_spec(spec, input_blob)
         return spec
 
     def submit(self, config: WorkflowRunConfig) -> dict[str, Any]:
-        """Pack/upload dataset if provided, validate classification, and submit the job."""
+        """Pack/validate spec <= 96 KiB, upload dataset if provided, and submit the job."""
         validate_data_classification(
             config.data_classification,
             config.trust_zone,
@@ -277,9 +278,15 @@ class PropagatorWorkflowRunner:
             allow_restricted=config.allow_restricted,
         )
 
+        archive_bytes: bytes | None = None
         input_manifest: dict[str, Any] | None = None
         if config.data_dir is not None:
             archive_bytes, input_manifest = pack_directory_tar_gz(config.data_dir)
+
+        # Build & validate 96 KiB JobSpec (stripping per-file list if needed) BEFORE uploading!
+        spec = self.build_job_spec(config, input_blob=input_manifest)
+
+        if archive_bytes is not None and input_manifest is not None:
             self._client.upload_blob(
                 archive_bytes,
                 classification=config.data_classification,
@@ -287,7 +294,6 @@ class PropagatorWorkflowRunner:
                 allow_restricted=config.allow_restricted,
             )
 
-        spec = self.build_job_spec(config, input_blob=input_manifest)
         return self._client.create_job(spec, allow_restricted=config.allow_restricted)
 
     def _verify_pulled_adapters(

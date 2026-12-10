@@ -42,6 +42,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "DEFAULT_MAX_RPC_BODY_BYTES",
     ),
     "SessionTransportError": ("nlop.propagator.session_transport", "SessionTransportError"),
+    "MissingIdempotencyKeyError": (
+        "nlop.propagator.session_transport",
+        "MissingIdempotencyKeyError",
+    ),
     "SessionConflictError": ("nlop.propagator.session_transport", "SessionConflictError"),
     "SessionLeaseFencedError": ("nlop.propagator.session_transport", "SessionLeaseFencedError"),
     "SessionEpochChangedError": ("nlop.propagator.session_transport", "SessionEpochChangedError"),

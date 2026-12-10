@@ -57,17 +57,25 @@ _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
-_NLPROP_TOKEN_RE = re.compile(r"nlprop_[A-Za-z0-9._-]+")
+_NLPROP_TOKEN_RE = re.compile(r"\bnlprop_[A-Za-z0-9._-]+")
 _BEARER_TOKEN_RE = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
-_SECRET_ENV_KEY_RE = re.compile(
-    r"(?i)(?:^|_)(?:API_KEY|SECRET|SECRET_KEY|ACCESS_KEY|AUTH_TOKEN|ACCESS_TOKEN|"
-    r"REFRESH_TOKEN|ID_TOKEN|PRIVATE_KEY|PASSWORD|PASSWD|CREDENTIAL|HF_TOKEN|GH_TOKEN|"
-    r"GITHUB_TOKEN|WANDB_API_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY)$"
+_PROVIDER_TOKEN_RE = re.compile(
+    r"(?:"
+    r"\bsk-proj-[A-Za-z0-9_-]+"
+    r"|\bsk-ant-[A-Za-z0-9_-]+"
+    r"|\bxox[baprs]-[A-Za-z0-9-]+"
+    r"|\bglpat-[A-Za-z0-9_-]+"
+    r"|\bgh[pousr]_[A-Za-z0-9]+"
+    r"|\bhf_[A-Za-z0-9]+"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+    r"|\bsk-[A-Za-z0-9_-]{16,}"
+    r"|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+    r"|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
+    r")"
 )
-_SECRET_ENV_VALUE_RE = re.compile(
-    r"(?:nlprop_[A-Za-z0-9._-]+|(?i:\bBearer\s+[A-Za-z0-9._~+/=-]{8,})|"
-    r"\b(?:sk|pk|ghp|gho|ghu|ghs|glpat|hf|xoxb|xoxp)_[A-Za-z0-9_-]{12,}|"
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----)"
+_SECRET_ENV_KEY_RE = re.compile(
+    r"(?i)(?:^|_)(?:[A-Z0-9]*TOKEN|SECRET[A-Z0-9]*|PASSWORD[A-Z0-9]*|PASSWD[A-Z0-9]*|"
+    r"PRIVATE_KEY|API_?KEY|CREDENTIAL[A-Z0-9]*|AUTH[A-Z0-9]*)(?:_|$)"
 )
 
 _RESERVED_ENV_EXACT: frozenset[str] = frozenset(
@@ -177,7 +185,7 @@ class BlobArchiveError(PropagatorError):
 
 
 def scrub_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
-    """Redact ``nlprop_*`` API keys, ``Bearer`` tokens, and configured secrets from text."""
+    """Redact ``nlprop_*``, ``Bearer``, provider API keys, and configured secrets from text."""
     cleaned = str(text)
     for secret in sorted(
         {s for s in extra_secrets if isinstance(s, str) and len(s) >= 6},
@@ -187,6 +195,7 @@ def scrub_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
         if secret in cleaned:
             cleaned = cleaned.replace(secret, "[REDACTED]")
     cleaned = _NLPROP_TOKEN_RE.sub("[REDACTED]", cleaned)
+    cleaned = _PROVIDER_TOKEN_RE.sub("[REDACTED]", cleaned)
     cleaned = _BEARER_TOKEN_RE.sub(r"\1[REDACTED]", cleaned)
     return cleaned
 
@@ -237,14 +246,23 @@ def _has_disallowed_env_char(text: str) -> bool:
     return False
 
 
-def assert_no_secrets_in_env(env: Mapping[str, str]) -> None:
+def assert_no_secrets_in_env(
+    env: Mapping[str, str],
+    *,
+    allowed_env_keys: Iterable[str] = (),
+) -> None:
     """Reject secret-looking keys or token values in plaintext ``JobSpec.env``."""
+    allowlist = {str(k) for k in allowed_env_keys}
     for key, val in env.items():
-        if _SECRET_ENV_KEY_RE.search(key):
+        if key not in allowlist and _SECRET_ENV_KEY_RE.search(key):
             raise PropagatorPolicyError(
                 f"Refusing to place secret-looking env key {key!r} in plaintext JobSpec.env"
             )
-        if _SECRET_ENV_VALUE_RE.search(val):
+        if (
+            _NLPROP_TOKEN_RE.search(val)
+            or _BEARER_TOKEN_RE.search(val)
+            or _PROVIDER_TOKEN_RE.search(val)
+        ):
             raise PropagatorPolicyError(
                 f"Refusing to place secret/token value for env key {key!r} in plaintext JobSpec.env"
             )
@@ -254,6 +272,7 @@ def validate_env_mapping(
     env: Mapping[str, str],
     *,
     reject_secrets: bool = True,
+    allowed_env_keys: Iterable[str] = (),
 ) -> dict[str, str]:
     """Validate job environment variables against Propagator's reserved-key and secret rules."""
     if not isinstance(env, Mapping):
@@ -277,8 +296,33 @@ def validate_env_mapping(
     if total_bytes > MAX_ENV_TOTAL_BYTES:
         raise PropagatorPolicyError(f"Total env size exceeds {MAX_ENV_TOTAL_BYTES} bytes")
     if reject_secrets:
-        assert_no_secrets_in_env(cleaned)
+        assert_no_secrets_in_env(cleaned, allowed_env_keys=allowed_env_keys)
     return cleaned
+
+
+def fit_input_blob_manifest_for_job_spec(
+    spec: Mapping[str, Any],
+    input_manifest: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Attach ``input_manifest`` to ``spec``, stripping ``files`` if needed to fit 96 KiB."""
+    candidate = dict(spec)
+    candidate["input_blob"] = dict(input_manifest)
+    if len(_dumps_strict_json(candidate)) <= MAX_JOB_SPEC_JSON_BYTES:
+        return candidate
+    lean_manifest = {
+        "digest": input_manifest["digest"],
+        "total_bytes": int(input_manifest.get("total_bytes", 0)),
+        "file_count": int(input_manifest.get("file_count", 0)),
+        "archive_format": str(input_manifest.get("archive_format", "tar.gz")),
+    }
+    candidate["input_blob"] = lean_manifest
+    encoded_size = len(_dumps_strict_json(candidate))
+    if encoded_size > MAX_JOB_SPEC_JSON_BYTES:
+        raise PropagatorPolicyError(
+            f"Serialized JobSpec ({encoded_size} bytes) exceeds {MAX_JOB_SPEC_JSON_BYTES} bytes "
+            "even with lean input_blob manifest"
+        )
+    return candidate
 
 
 def ro_cache_mount_path(backend_kind: str, cache_name: str) -> str:
@@ -2708,8 +2752,10 @@ class PropagatorClient:
                             stream_terminal = True
                 finally:
                     resp.close()
+            except (OSError, TimeoutError, http.client.HTTPException):
+                pass
             except PropagatorApiError as exc:
-                if exc.code != "transport_error":
+                if exc.code != "transport_error" and exc.http_status not in (502, 503, 504):
                     raise
 
             if stream_terminal:
@@ -2717,13 +2763,24 @@ class PropagatorClient:
 
             job = self.get_job(job_id)
             if job.get("state") in TERMINAL_JOB_STATES:
-                next_cursor = (last_seen_seq + 1) if last_seen_seq is not None else after_seq
-                remaining, _ = self.get_logs(job_id, after_seq=next_cursor)
-                for chunk in remaining:
-                    seq = int(chunk.get("seq", -1))
-                    if last_seen_seq is None or seq > last_seen_seq:
-                        last_seen_seq = seq
-                        yield chunk
+                cursor = (last_seen_seq + 1) if last_seen_seq is not None else after_seq
+                for _page in range(1000):
+                    remaining, next_seq = self.get_logs(job_id, after_seq=cursor)
+                    if not remaining:
+                        break
+                    progressed = False
+                    for chunk in remaining:
+                        seq = int(chunk.get("seq", -1))
+                        if last_seen_seq is None or seq > last_seen_seq:
+                            last_seen_seq = seq
+                            progressed = True
+                            yield chunk
+                    if next_seq is None or next_seq <= cursor:
+                        if not progressed:
+                            break
+                        cursor = (last_seen_seq + 1) if last_seen_seq is not None else cursor + len(remaining)
+                    else:
+                        cursor = next_seq
                 return
 
             reconnects += 1
@@ -2794,13 +2851,13 @@ class PropagatorClient:
 
         if input_dir is not None:
             archive_bytes, manifest = pack_directory_tar_gz(input_dir)
+            spec = fit_input_blob_manifest_for_job_spec(spec, manifest)
             self.upload_blob(
                 archive_bytes,
                 classification=classification,
                 digest=manifest["digest"],
                 allow_restricted=allow_restricted,
             )
-            spec["input_blob"] = manifest
 
         created = self.create_job(spec, allow_restricted=allow_restricted)
         job_id = str(created["job_id"])
@@ -2918,6 +2975,7 @@ class PropagatorClient:
         blob_refs: Mapping[str, str] | None = None,
         headers: Mapping[str, str] | None = None,
         timeout_s: float | None = None,
+        http_timeout_s: float | None = None,
         relay_base_url: str | None = None,
     ) -> HttpResponse:
         """Relay one structured RPC through ``POST /v1/sessions/{session_id}/rpc``."""
@@ -2980,10 +3038,14 @@ class PropagatorClient:
                 )
             # Bypass PropagatorClient's control-plane base_url same-origin check ONLY for the
             # caller-pinned lab_relay_url origin, while still blocking all redirects and scrubbing.
-            timeout = self.config.timeout_s if timeout_s is None else float(timeout_s)
+            socket_timeout = (
+                float(http_timeout_s)
+                if http_timeout_s is not None
+                else (self.config.timeout_s if timeout_s is None else float(timeout_s))
+            )
             try:
                 raw_resp = self._transport(
-                    "POST", url, req_headers, _dumps_strict_json(envelope), timeout, False
+                    "POST", url, req_headers, _dumps_strict_json(envelope), socket_timeout, False
                 )
             except PropagatorError:
                 raise
@@ -3009,12 +3071,17 @@ class PropagatorClient:
                 )
             return resp
 
+        socket_timeout = (
+            float(http_timeout_s)
+            if http_timeout_s is not None
+            else (self.config.timeout_s if timeout_s is None else float(timeout_s))
+        )
         return self._send(
             "POST",
             url,
             headers=self._api_headers(outer_headers),
             body=_dumps_strict_json(envelope),
-            timeout_s=timeout_s,
+            timeout_s=socket_timeout,
             stream=False,
             require_same_origin_auth=bool(self.config.api_key or self.config.serverless_id_token),
         )

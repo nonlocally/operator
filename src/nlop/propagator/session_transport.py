@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import http.client
+import logging
 import math
 import os
 import re
@@ -22,6 +23,7 @@ from nlop.propagator.client import (
     MAX_BLOB_BYTES,
     TERMINAL_JOB_STATES,
     PropagatorApiError,
+    PropagatorAuthError,
     PropagatorClient,
     PropagatorError,
     PropagatorPolicyError,
@@ -37,7 +39,11 @@ from nlop.propagator.client import (
 from nlop.rewards.protocol import is_loopback_host
 
 DEFAULT_MAX_RPC_BODY_BYTES = 1_048_576  # 1 MiB
+MIN_RELAY_TIMEOUT_S = 1.0
+MAX_RELAY_TIMEOUT_S = 600.0
+DEFAULT_HTTP_TIMEOUT_MARGIN_S = 15.0
 _BLOB_REF_RE = re.compile(r"^blob://(sha256:[0-9a-f]{64})$")
+_LOGGER = logging.getLogger(__name__)
 
 # RESTful nlop-service-v1 routes -> Propagator P1 session RPC method names.
 _EXACT_REST_ROUTES: dict[tuple[str, str], str] = {
@@ -48,6 +54,50 @@ _EXACT_REST_ROUTES: dict[tuple[str, str], str] = {
     ("POST", "/v1/samplers"): "create_sampler",
     ("GET", "/v1/checkpoints"): "list_checkpoints",
 }
+
+MUTATING_RPC_METHODS: frozenset[str] = frozenset(
+    {
+        "create_model",
+        "close_model",
+        "forward_backward",
+        "optim_step",
+        "save_state",
+        "load_state",
+        "save_weights_for_sampler",
+        "create_sampler",
+        "close_sampler",
+        "fence_lease",
+    }
+)
+READ_ONLY_RPC_METHODS: frozenset[str] = frozenset(
+    {
+        "capabilities",
+        "health",
+        "forward",
+        "sample",
+        "compute_logprobs",
+        "list_checkpoints",
+        "get_checkpoint",
+    }
+)
+_RELAY_ENVELOPE_KEYS: frozenset[str] = frozenset(
+    {
+        "status",
+        "ok",
+        "call_id",
+        "request_id",
+        "result",
+        "result_ref",
+        "body_json",
+        "body_b64",
+        "error",
+        "code",
+        "message",
+        "headers",
+        "latency_ms",
+        "details",
+    }
+)
 
 _MODEL_ACTION_RE = re.compile(
     r"^/v1/models/([^/]+)/(forward|forward_backward|optim_step|save_state|load_state|save_weights_for_sampler)$"
@@ -70,6 +120,13 @@ class SessionTransportError(PropagatorError):
         details: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(message, code=code, http_status=http_status, details=details)
+
+
+class MissingIdempotencyKeyError(SessionTransportError, ValueError):
+    """Raised when a mutating session RPC omits caller-supplied idempotency/request key."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="missing_idempotency_key", http_status=400)
 
 
 class SessionConflictError(SessionTransportError):
@@ -114,11 +171,21 @@ class SessionEpochChangedError(SessionConflictError):
         *,
         expected_epoch: int | None = None,
         observed_epoch: int | None = None,
+        current_epoch: int | None = None,
+        restored_step: int | None = None,
+        current_fencing_token: str | None = None,
+        prior_fencing_token: str | None = None,
+        restored_artifact: str | None = None,
         response_body: bytes = b"",
         details: Mapping[str, Any] | None = None,
     ) -> None:
         self.expected_epoch = expected_epoch
         self.observed_epoch = observed_epoch
+        self.current_epoch = current_epoch if current_epoch is not None else expected_epoch
+        self.restored_step = restored_step
+        self.current_fencing_token = current_fencing_token
+        self.prior_fencing_token = prior_fencing_token
+        self.restored_artifact = restored_artifact
         super().__init__(
             message,
             code="session_epoch_changed",
@@ -136,14 +203,16 @@ class SessionSequenceError(SessionConflictError):
         *,
         expected_seq: int | None = None,
         observed_seq: int | None = None,
+        is_relay_gap: bool = False,
         response_body: bytes = b"",
         details: Mapping[str, Any] | None = None,
     ) -> None:
         self.expected_seq = expected_seq
         self.observed_seq = observed_seq
+        self.is_relay_gap = is_relay_gap
         super().__init__(
             message,
-            code="sequence_out_of_order",
+            code="relay_sequence_out_of_order" if is_relay_gap else "sequence_out_of_order",
             response_body=response_body,
             details=details,
         )
@@ -348,6 +417,7 @@ class PropagatorSessionConfig:
     direct_url: str | None = None
     raise_on_409: bool = True
     auto_sequence: bool = False
+    http_timeout_margin_s: float = DEFAULT_HTTP_TIMEOUT_MARGIN_S
 
     def __post_init__(self) -> None:
         if not isinstance(self.base_model, str) or not self.base_model.strip():
@@ -373,6 +443,13 @@ class PropagatorSessionConfig:
             raise PropagatorPolicyError(
                 f"blob_spill_threshold_bytes must be within 1..{MAX_BLOB_BYTES}"
             )
+        if (
+            isinstance(self.http_timeout_margin_s, bool)
+            or not isinstance(self.http_timeout_margin_s, (int, float))
+            or not math.isfinite(float(self.http_timeout_margin_s))
+            or float(self.http_timeout_margin_s) < 0
+        ):
+            raise PropagatorPolicyError("http_timeout_margin_s must be finite and >= 0")
         for name in ("walltime_s", "idle_timeout_s", "drain_s"):
             val = getattr(self, name)
             if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
@@ -481,12 +558,15 @@ class PropagatorSessionTransport:
         self._cancel_on_close = cancel_on_close
 
         self._lock = threading.Lock()
+        self._send_lock = threading.Lock()
         self._lease: PropagatorSessionLease | None = None
+        self._created_session_id: str | None = None
         self._owns_session = False
         self._closed = False
         self._fenced = False
         self._last_conflict_code: str | None = None
         self._seq_counter = 0
+        self.close_error: BaseException | None = None
 
         if config.session_id and config.lease_id and config.fencing_token:
             self._lease = PropagatorSessionLease(
@@ -658,9 +738,24 @@ class PropagatorSessionTransport:
                         "Propagator session creation response missing session_id/job_id",
                         http_status=502,
                     )
+                self._created_session_id = sid
                 self._owns_session = True
 
-            lease = self._wait_for_session_ready(sid)
+            try:
+                lease = self._wait_for_session_ready(sid)
+            except BaseException:
+                if self._owns_session:
+                    try:
+                        self._cancel_session_best_effort(sid)
+                    except Exception as cancel_exc:  # noqa: BLE001
+                        self.close_error = cancel_exc
+                        _LOGGER.warning(
+                            "Failed to cancel session %s after open failure: %s",
+                            sid,
+                            scrub_secrets(str(cancel_exc)),
+                        )
+                    self._owns_session = False
+                raise
             self._lease = lease
             return lease
 
@@ -714,11 +809,6 @@ class PropagatorSessionTransport:
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                if self._owns_session:
-                    try:
-                        self._cancel_session_best_effort(session_id)
-                    except Exception:  # noqa: BLE001
-                        pass
                 raise SessionTransportError(
                     f"Timed out waiting for Propagator session {session_id!r} to become ready "
                     f"after {self.config.ready_timeout_s}s (last state={state!r})",
@@ -758,18 +848,34 @@ class PropagatorSessionTransport:
         return self
 
     def __exit__(self, *args: object) -> None:
-        self.close()
+        self.close(raise_on_error=False)
 
-    def close(self) -> None:
+    def close(self, *, raise_on_error: bool = False) -> None:
         """Idempotently cancel and release the owned Propagator session lease."""
         with self._lock:
             if self._closed:
                 return
-            self._closed = True
-            lease = self._lease
+            sid = self._lease.session_id if self._lease is not None else self._created_session_id
             owns = self._owns_session
-        if owns and self._cancel_on_close and lease is not None and self._client is not None:
-            self._cancel_session_best_effort(lease.session_id)
+
+        if owns and self._cancel_on_close and sid is not None and self._client is not None:
+            try:
+                self._cancel_session_best_effort(sid)
+            except Exception as exc:  # noqa: BLE001
+                self.close_error = exc
+                _LOGGER.warning(
+                    "Failed to cancel Propagator session %s on close: %s",
+                    sid,
+                    scrub_secrets(str(exc)),
+                )
+                if raise_on_error:
+                    raise
+                return
+
+        with self._lock:
+            self._closed = True
+            self._owns_session = False
+            self.close_error = None
 
     def _classify_409(
         self,
@@ -785,7 +891,12 @@ class PropagatorSessionTransport:
             except (ValueError, UnicodeDecodeError):
                 pass
 
-        raw_code = str(parsed.get("code") or parsed.get("error") or "").strip().lower()
+        nested_details = parsed.get("details") if isinstance(parsed.get("details"), Mapping) else {}
+        code_val = str(parsed.get("code") or "").strip().lower()
+        error_val = str(parsed.get("error") or "").strip().lower()
+        structured_codes = {c for c in (code_val, error_val) if c}
+        raw_code = code_val or error_val
+
         msg = str(
             parsed.get("message")
             or parsed.get("detail")
@@ -794,36 +905,79 @@ class PropagatorSessionTransport:
         )
         msg = scrub_secrets(msg)
 
-        if raw_code == "session_epoch_changed" or "epoch" in raw_code:
-            self._fenced = True
-            self._last_conflict_code = "session_epoch_changed"
-            return SessionEpochChangedError(
+        def _get_field(name: str) -> Any:
+            if name in parsed and parsed[name] is not None:
+                return parsed[name]
+            if name in nested_details and nested_details[name] is not None:
+                return nested_details[name]
+            return None
+
+        # 1. Exact non-fencing structured conflicts (never mark transport fenced!).
+        if structured_codes & {"idempotency_conflict", "idempotency_mismatch"}:
+            conflict_code = (
+                "idempotency_conflict"
+                if "idempotency_conflict" in structured_codes
+                else "idempotency_mismatch"
+            )
+            self._last_conflict_code = conflict_code
+            return SessionConflictError(
                 msg,
-                expected_epoch=_parse_optional_int(parsed.get("expected_epoch")),
-                observed_epoch=_parse_optional_int(parsed.get("observed_epoch")),
+                code=conflict_code,
                 response_body=body,
                 details=parsed,
             )
 
-        if raw_code == "sequence_out_of_order" or "sequence" in raw_code or "seq" == raw_code:
-            self._last_conflict_code = "sequence_out_of_order"
+        if "sequence_out_of_order" in structured_codes:
+            expected_seq = _parse_optional_int(_get_field("expected_seq"))
+            observed_seq = _parse_optional_int(_get_field("observed_seq"))
+            is_relay_gap = expected_seq is None
+            self._last_conflict_code = (
+                "relay_sequence_out_of_order" if is_relay_gap else "sequence_out_of_order"
+            )
             return SessionSequenceError(
                 msg,
-                expected_seq=_parse_optional_int(parsed.get("expected_seq")),
-                observed_seq=_parse_optional_int(parsed.get("observed_seq")),
+                expected_seq=expected_seq,
+                observed_seq=observed_seq,
+                is_relay_gap=is_relay_gap,
                 response_body=body,
                 details=parsed,
             )
 
-        is_fence = (
-            raw_code in ("lease_fenced", "fencing_conflict", "stale_lease", "lease_revoked")
+        # 2. Exact structured fencing / epoch conflicts (NEVER match substrings in message text!).
+        if "session_epoch_changed" in structured_codes:
+            self._fenced = True
+            self._last_conflict_code = "session_epoch_changed"
+            current_epoch = _parse_optional_int(_get_field("current_epoch"))
+            expected_epoch = _parse_optional_int(_get_field("expected_epoch"))
+            observed_epoch = _parse_optional_int(_get_field("observed_epoch"))
+            restored_step = _parse_optional_int(_get_field("restored_step"))
+            cur_ft = _get_field("current_fencing_token")
+            prior_ft = _get_field("prior_fencing_token")
+            restored_art = _get_field("restored_artifact")
+            return SessionEpochChangedError(
+                msg,
+                expected_epoch=expected_epoch if expected_epoch is not None else current_epoch,
+                observed_epoch=observed_epoch,
+                current_epoch=current_epoch if current_epoch is not None else expected_epoch,
+                restored_step=restored_step,
+                current_fencing_token=str(cur_ft) if cur_ft is not None else None,
+                prior_fencing_token=str(prior_ft) if prior_ft is not None else None,
+                restored_artifact=str(restored_art) if restored_art is not None else None,
+                response_body=body,
+                details=parsed,
+            )
+
+        fence_codes = {
+            "lease_fenced",
+            "fencing_conflict",
+            "stale_lease",
+            "lease_revoked",
+            "lease_expired",
+        }
+        if (
+            (structured_codes & fence_codes)
             or str(_header_get_ci(resp_headers, "x-nlop-lease-fenced") or "").lower() == "true"
-            or "fence" in raw_code
-            or "lease" in raw_code
-            or "fence" in msg.lower()
-            or "lease" in msg.lower()
-        )
-        if is_fence:
+        ):
             self._fenced = True
             self._last_conflict_code = "lease_fenced"
             return SessionLeaseFencedError(msg, response_body=body, details=parsed)
@@ -835,6 +989,25 @@ class PropagatorSessionTransport:
             response_body=body,
             details=parsed,
         )
+
+    @staticmethod
+    def _is_relay_envelope(parsed: Mapping[str, Any]) -> bool:
+        if isinstance(parsed.get("ok"), bool) and any(
+            k in parsed for k in ("result", "result_ref", "error")
+        ):
+            return True
+        if "call_id" in parsed and any(
+            k in parsed for k in ("result", "result_ref", "body_json", "body_b64", "error")
+        ):
+            return True
+        if (
+            isinstance(parsed.get("status"), int)
+            and not isinstance(parsed.get("status"), bool)
+            and any(k in parsed for k in ("result", "result_ref", "body_json", "body_b64"))
+            and set(parsed).issubset(_RELAY_ENVELOPE_KEYS)
+        ):
+            return True
+        return False
 
     def _resolve_result_ref_if_present(
         self,
@@ -851,14 +1024,11 @@ class PropagatorSessionTransport:
         if not isinstance(parsed, dict):
             return status, raw_body
 
-        # Handle both direct {"result_ref": "blob://sha256:..."} and RPC envelope
-        # {"status": 200, "result_ref": "..."} or {"status": 200, "result": {"result_ref": "..."}}
         inner_status = status
         inner_obj: Any = parsed
-        if "status" in parsed and isinstance(parsed["status"], int) and not isinstance(
-            parsed["status"], bool
-        ):
-            inner_status = int(parsed["status"])
+        if self._is_relay_envelope(parsed):
+            if isinstance(parsed.get("status"), int) and not isinstance(parsed.get("status"), bool):
+                inner_status = int(parsed["status"])
             if parsed.get("result_ref") is not None:
                 inner_obj = parsed
             elif "result" in parsed:
@@ -996,54 +1166,131 @@ class PropagatorSessionTransport:
         assert self._lease is not None
         lease = self._lease
 
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(float(timeout))
+            or float(timeout) <= 0
+        ):
+            raise SessionTransportError("timeout must be finite and positive", http_status=400)
+        relay_timeout_s = max(MIN_RELAY_TIMEOUT_S, min(MAX_RELAY_TIMEOUT_S, float(timeout)))
+        http_timeout_s = relay_timeout_s + self.config.http_timeout_margin_s
+
+        # Determine RPC method early for strict mutating-key validation (B3).
+        is_direct = bool(self.config.direct_uds_path or self.config.direct_url)
+        rpc_method: str | None = None
+        mapped_payload: dict[str, Any] = {}
+        raw_direct_body: bytes | None = None
+
+        if is_direct:
+            try:
+                rpc_method, _ = map_rest_to_rpc(http_method, path, None)
+            except SessionTransportError:
+                rpc_method = None
+            is_mutating = (
+                rpc_method in MUTATING_RPC_METHODS
+                if rpc_method is not None
+                else http_method in ("POST", "PUT", "PATCH", "DELETE")
+            )
+            if payload is None:
+                raw_direct_body = None
+            elif isinstance(payload, (bytes, bytearray)):
+                raw_direct_body = bytes(payload)
+            else:
+                raw_direct_body = _dumps_strict_json(dict(payload))
+        else:
+            if self._client is None:
+                raise SessionTransportError("PropagatorClient is required for session RPC relay")
+            payload_dict: dict[str, Any] = {}
+            if payload is not None:
+                if isinstance(payload, Mapping):
+                    payload_dict = dict(payload)
+                elif isinstance(payload, (bytes, bytearray)):
+                    if payload:
+                        try:
+                            decoded_obj = _loads_strict_json(bytes(payload))
+                        except (ValueError, UnicodeDecodeError) as exc:
+                            raise SessionTransportError(
+                                f"Session RPC payload must be strict JSON: {exc}",
+                                code="invalid_request",
+                                http_status=400,
+                            ) from exc
+                        if not isinstance(decoded_obj, dict):
+                            raise SessionTransportError(
+                                "Session RPC JSON payload must be an object",
+                                code="invalid_request",
+                                http_status=400,
+                            )
+                        payload_dict = decoded_obj
+                else:
+                    raise SessionTransportError(
+                        f"Unsupported payload type: {type(payload).__name__}",
+                        code="invalid_request",
+                        http_status=400,
+                    )
+            rpc_method, mapped_payload = map_rest_to_rpc(http_method, path, payload_dict)
+            is_mutating = rpc_method in MUTATING_RPC_METHODS
+
         req_headers = dict(headers or {})
         if not _header_has_ci(req_headers, "X-Nlop-Lease-Id"):
             req_headers["X-Nlop-Lease-Id"] = lease.lease_id
         if not _header_has_ci(req_headers, "X-Nlop-Fencing-Token"):
             req_headers["X-Nlop-Fencing-Token"] = lease.fencing_token
 
-        idempotency_key = (
+        # B3: Mutating RPCs REQUIRE a caller-supplied key; derive request_id & idempotency_key
+        # deterministically so retries with the same caller key send identical identifiers.
+        caller_idem = (
             _header_get_ci(req_headers, "X-Nlop-Idempotency-Key")
             or _header_get_ci(req_headers, "Idempotency-Key")
         )
-        if not idempotency_key:
-            idempotency_key = uuid.uuid4().hex
+        caller_req_id = _header_get_ci(req_headers, "X-Request-Id")
+        if is_mutating:
+            if not caller_idem and not caller_req_id:
+                raise MissingIdempotencyKeyError(
+                    f"Mutating RPC {rpc_method or path!r} requires a caller-supplied "
+                    "X-Nlop-Idempotency-Key, Idempotency-Key, or X-Request-Id header"
+                )
+            idempotency_key = caller_idem or caller_req_id
+            request_id = caller_req_id or caller_idem
+            assert idempotency_key is not None and request_id is not None
+        else:
+            auto_key = uuid.uuid4().hex
+            idempotency_key = caller_idem or caller_req_id or auto_key
+            request_id = caller_req_id or caller_idem or auto_key
+
         if not _header_has_ci(req_headers, "X-Nlop-Idempotency-Key"):
             req_headers["X-Nlop-Idempotency-Key"] = idempotency_key
         if not _header_has_ci(req_headers, "Idempotency-Key"):
             req_headers["Idempotency-Key"] = idempotency_key
-
-        request_id = _header_get_ci(req_headers, "X-Request-Id") or uuid.uuid4().hex
         if not _header_has_ci(req_headers, "X-Request-Id"):
             req_headers["X-Request-Id"] = request_id
 
-        if not _header_has_ci(req_headers, "X-Nlop-Session-Epoch") and lease.session_epoch is not None:
-            req_headers["X-Nlop-Session-Epoch"] = str(lease.session_epoch)
-
-        if not _header_has_ci(req_headers, "X-Nlop-Seq") and self.config.auto_sequence:
-            with self._lock:
-                self._seq_counter += 1
-                req_headers["X-Nlop-Seq"] = str(self._seq_counter)
+        # IMPORTANT: Never auto-fill X-Nlop-Session-Epoch from Propagator's fencing_token or
+        # session metadata — only forward X-Nlop-Session-Epoch when explicitly supplied by caller.
 
         # Direct UDS or direct loopback fallback path.
-        if self.config.direct_uds_path or self.config.direct_url:
-            raw_body: bytes | None
-            if payload is None:
-                raw_body = None
-            elif isinstance(payload, (bytes, bytearray)):
-                raw_body = bytes(payload)
-            else:
-                raw_body = _dumps_strict_json(dict(payload))
+        if is_direct:
+            if raw_direct_body is not None and isinstance(payload, Mapping):
                 req_headers.setdefault("Content-Type", "application/json; charset=utf-8")
-
-            if self.config.direct_uds_path:
-                status, resp_hdrs, resp_body = self._send_direct_uds(
-                    http_method, path, raw_body, req_headers, timeout
-                )
-            else:
-                status, resp_hdrs, resp_body = self._send_direct_loopback(
-                    http_method, path, raw_body, req_headers, timeout
-                )
+            with self._send_lock:
+                assigned_seq = False
+                if not _header_has_ci(req_headers, "X-Nlop-Seq") and self.config.auto_sequence:
+                    self._seq_counter += 1
+                    req_headers["X-Nlop-Seq"] = str(self._seq_counter)
+                    assigned_seq = True
+                try:
+                    if self.config.direct_uds_path:
+                        status, resp_hdrs, resp_body = self._send_direct_uds(
+                            http_method, path, raw_direct_body, req_headers, http_timeout_s
+                        )
+                    else:
+                        status, resp_hdrs, resp_body = self._send_direct_loopback(
+                            http_method, path, raw_direct_body, req_headers, http_timeout_s
+                        )
+                except (PropagatorPolicyError, ValueError, TypeError):
+                    if assigned_seq:
+                        self._seq_counter -= 1
+                    raise
             if status == 409:
                 conflict = self._classify_409(resp_body, resp_hdrs)
                 if self.config.raise_on_409:
@@ -1052,44 +1299,11 @@ class PropagatorSessionTransport:
             return status, resp_body
 
         # Control-plane / lab-relay RPC path: POST /v1/sessions/{session_id}/rpc
-        if self._client is None:
-            raise SessionTransportError("PropagatorClient is required for session RPC relay")
+        assert self._client is not None
+        assert rpc_method is not None
 
-        # Enforce data-classification relay guard at request time too.
+        # Pre-send checks & blob spilling run BEFORE assigning auto_sequence seq (B4)!
         relay_base = self._resolve_relay_base_url(lease.relay_url)
-
-        payload_dict: dict[str, Any] = {}
-        if payload is not None:
-            if isinstance(payload, Mapping):
-                payload_dict = dict(payload)
-            elif isinstance(payload, (bytes, bytearray)):
-                if payload:
-                    try:
-                        decoded_obj = _loads_strict_json(bytes(payload))
-                    except (ValueError, UnicodeDecodeError) as exc:
-                        raise SessionTransportError(
-                            f"Session RPC payload must be strict JSON: {exc}",
-                            code="invalid_request",
-                            http_status=400,
-                        ) from exc
-                    if not isinstance(decoded_obj, dict):
-                        raise SessionTransportError(
-                            "Session RPC JSON payload must be an object",
-                            code="invalid_request",
-                            http_status=400,
-                        )
-                    payload_dict = decoded_obj
-            else:
-                raise SessionTransportError(
-                    f"Unsupported payload type: {type(payload).__name__}",
-                    code="invalid_request",
-                    http_status=400,
-                )
-
-        rpc_method, mapped_payload = map_rest_to_rpc(http_method, path, payload_dict)
-
-        # Forward X-Nlop-Seq and X-Nlop-Session-Epoch cleanly in headers (and validate).
-        blob_refs: dict[str, str] = {}
         spilled_payload, blob_refs = _spill_payload_fields(
             mapped_payload,
             threshold_bytes=self.config.blob_spill_threshold_bytes,
@@ -1102,17 +1316,30 @@ class PropagatorSessionTransport:
         if blob_refs:
             req_headers["X-Nlop-Blob-Refs"] = ",".join(sorted(blob_refs.values()))
 
-        resp = self._client.session_rpc(
-            lease.session_id,
-            rpc_method=rpc_method,
-            payload=spilled_payload,
-            request_id=request_id,
-            idempotency_key=idempotency_key,
-            blob_refs=blob_refs or None,
-            headers=req_headers,
-            timeout_s=timeout,
-            relay_base_url=relay_base,
-        )
+        # Serialize sends under _send_lock and assign auto_sequence immediately before wire send!
+        with self._send_lock:
+            assigned_seq = False
+            if not _header_has_ci(req_headers, "X-Nlop-Seq") and self.config.auto_sequence:
+                self._seq_counter += 1
+                req_headers["X-Nlop-Seq"] = str(self._seq_counter)
+                assigned_seq = True
+            try:
+                resp = self._client.session_rpc(
+                    lease.session_id,
+                    rpc_method=rpc_method,
+                    payload=spilled_payload,
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    blob_refs=blob_refs or None,
+                    headers=req_headers,
+                    timeout_s=relay_timeout_s,
+                    http_timeout_s=http_timeout_s,
+                    relay_base_url=relay_base,
+                )
+            except (PropagatorPolicyError, PropagatorAuthError, ValueError, TypeError):
+                if assigned_seq:
+                    self._seq_counter -= 1
+                raise
 
         # Detect HTTP 409 from either the relay/gateway OR unwrapped inner status.
         if resp.status == 409:

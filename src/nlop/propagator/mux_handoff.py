@@ -486,6 +486,15 @@ def verify_adapter_directory(
         "vllm-inkling2-lora-v1",
     ):
         try:
+            # Lazily import pure-stdlib node patch modules so GLM-5 / Inkling2 verifiers register.
+            if fmt == "vllm-glm5-next-lora-v1":
+                import importlib
+
+                importlib.import_module("nlop.node_lora.glm5_patches")
+            elif fmt == "vllm-inkling2-lora-v1":
+                import importlib
+
+                importlib.import_module("nlop.node_lora.inkling2_patches")
             vllm_verification = verify_vllm_adapter_export(
                 root,
                 family=model_family,
@@ -897,22 +906,31 @@ class GpuYieldGuard:
                 transport=self._transport,
                 error_cls=GpuYieldError,
             )
-            # Refresh VRAM/PID maps from /admin/status while preserving reservation_id/epoch.
+            # Refresh ONLY VRAM/PID maps from /admin/status; ALWAYS preserve acquire's
+            # reservation_id, lease_id, and epoch (even if /admin/status omits or nulls epoch).
             merged = {
                 "reservation_id": current.reservation_id,
                 "lease_id": current.lease_id,
-                "epoch": status.get("epoch", current.epoch),
-                "managed_pids_by_gpu": status.get(
-                    "managed_pids_by_gpu", current.managed_pids_by_gpu
+                "epoch": current.epoch,
+                "managed_pids_by_gpu": (
+                    status["managed_pids_by_gpu"]
+                    if status.get("managed_pids_by_gpu") is not None
+                    else current.managed_pids_by_gpu
                 ),
-                "used_vram_mib_by_gpu": status.get(
-                    "used_vram_mib_by_gpu", current.used_vram_mib_by_gpu
+                "used_vram_mib_by_gpu": (
+                    status["used_vram_mib_by_gpu"]
+                    if status.get("used_vram_mib_by_gpu") is not None
+                    else current.used_vram_mib_by_gpu
                 ),
-                "free_vram_mib_by_gpu": status.get(
-                    "free_vram_mib_by_gpu", current.free_vram_mib_by_gpu
+                "free_vram_mib_by_gpu": (
+                    status["free_vram_mib_by_gpu"]
+                    if status.get("free_vram_mib_by_gpu") is not None
+                    else current.free_vram_mib_by_gpu
                 ),
-                "idle_floor_mib_by_gpu": status.get(
-                    "idle_floor_mib_by_gpu", current.idle_floor_mib_by_gpu
+                "idle_floor_mib_by_gpu": (
+                    status["idle_floor_mib_by_gpu"]
+                    if status.get("idle_floor_mib_by_gpu") is not None
+                    else current.idle_floor_mib_by_gpu
                 ),
             }
             current = self._parse_yield_state(merged)

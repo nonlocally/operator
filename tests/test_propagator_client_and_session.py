@@ -28,6 +28,7 @@ from nlop.propagator.client import (
     PropagatorConfig,
     PropagatorPolicyError,
     extract_tar_gz_to_dict,
+    fit_input_blob_manifest_for_job_spec,
     pack_bytes_mapping_tar_gz,
     pack_directory_tar_gz,
     read_api_key_file,
@@ -38,8 +39,10 @@ from nlop.propagator.client import (
     validate_env_mapping,
 )
 from nlop.propagator.session_transport import (
+    MissingIdempotencyKeyError,
     PropagatorSessionConfig,
     PropagatorSessionTransport,
+    SessionConflictError,
     SessionEpochChangedError,
     SessionLeaseFencedError,
     SessionSequenceError,
@@ -248,6 +251,42 @@ def test_secret_scrubbing_on_errors():
     msg = str(exc_info.value)
     assert secret not in msg
     assert "anothersecret12345" not in msg
+
+    # Provider token patterns MUST be redacted by scrub_secrets() AND rejected in JobSpec.env!
+    provider_tokens = [
+        "sk-proj-AbCdEf1234567890xyz",
+        "sk-ant-api03-AbCdEf1234567890",
+        "xoxb-1234567890-abcdef",
+        "xoxp-9876543210-zyxwvu",
+        "glpat-AbCdEf1234567890",
+        "ghp_AbCdEf123456789012345678",
+        "ghs_XyZ1234567890abcdef",
+        "hf_AbCdEf1234567890",
+        "AKIAIOSFODNN7EXAMPLE",
+        "sk-1234567890abcdef1234",
+    ]
+    for tok in provider_tokens:
+        cleaned = scrub_secrets(f"leaked provider token={tok} in error")
+        assert tok not in cleaned, f"Failed to scrub {tok!r}: {cleaned!r}"
+        assert "[REDACTED]" in cleaned
+        with pytest.raises(PropagatorPolicyError, match="secret"):
+            validate_env_mapping({"NORMAL_VAR": tok})
+
+    # Secret-looking env keys (including HUGGING_FACE_HUB_TOKEN, HF_HUB_TOKEN, SLACK_TOKEN) rejected!
+    for secret_key in (
+        "HUGGING_FACE_HUB_TOKEN",
+        "HF_HUB_TOKEN",
+        "SLACK_TOKEN",
+        "MY_SERVICE_AUTH_KEY",
+        "DB_PASSWORD",
+        "CUSTOM_PRIVATE_KEY",
+    ):
+        with pytest.raises(PropagatorPolicyError, match="secret-looking"):
+            validate_env_mapping({secret_key: "harmless-placeholder"})
+    # Non-secret tokenizer flag remains permitted.
+    assert validate_env_mapping({"TOKENIZERS_PARALLELISM": "false"}) == {
+        "TOKENIZERS_PARALLELISM": "false"
+    }
 
 
 def test_tar_gz_deterministic_packing_and_security_guards(tmp_path: Path):
@@ -702,14 +741,34 @@ def test_session_transport_lifecycle_spill_result_ref_409_and_close():
                         "observed_seq": 9,
                     },
                 )
+            if rpc_method == "save_state":
+                return _json_resp(
+                    409,
+                    {
+                        "code": "idempotency_conflict",
+                        "message": "Please retry with a fresh idempotency key",
+                    },
+                )
+            if rpc_method == "load_state":
+                return _json_resp(
+                    409,
+                    {
+                        "code": "conflict",
+                        "message": "Please wait before repeating this operation",
+                    },
+                )
             if rpc_method == "optim_step":
                 return _json_resp(
                     409,
                     {
                         "code": "session_epoch_changed",
                         "message": "epoch rotated",
-                        "expected_epoch": 8,
+                        "current_epoch": 8,
                         "observed_epoch": 7,
+                        "restored_step": 12,
+                        "current_fencing_token": "fence-new",
+                        "prior_fencing_token": "fence-xyz",
+                        "restored_artifact": "art-12",
                     },
                 )
             return _json_resp(200, {"status": 200, "result": {"ok": True}, "result_ref": None})
@@ -743,23 +802,43 @@ def test_session_transport_lifecycle_spill_result_ref_409_and_close():
         assert transport.session_epoch == 7
 
         # 1. Oversized payload spills to canonical $blob_ref envelope AND transparent result_ref works!
+        # B3: Mutating request without caller key MUST raise ValueError / MissingIdempotencyKeyError!
         big_payload = {"datums": [{"text": "X" * 400}]}
+        with pytest.raises((MissingIdempotencyKeyError, ValueError)):
+            transport.request(
+                "POST",
+                "/v1/models/m1/forward_backward",
+                payload=json.dumps(big_payload).encode("utf-8"),
+            )
+
         st, resp_bytes = transport.request(
             "POST",
             "/v1/models/m1/forward_backward",
             payload=json.dumps(big_payload).encode("utf-8"),
-            headers={"X-Nlop-Seq": "1"},
+            headers={"X-Nlop-Idempotency-Key": "fb-key-1", "X-Nlop-Seq": "1"},
         )
         assert st == 200
         assert json.loads(resp_bytes.decode("utf-8")) == large_result_obj
+
+        # Retry with the same caller key sends IDENTICAL request_id & idempotency_key!
+        st_retry, _ = transport.request(
+            "POST",
+            "/v1/models/m1/forward_backward",
+            payload=json.dumps(big_payload).encode("utf-8"),
+            headers={"X-Nlop-Idempotency-Key": "fb-key-1", "X-Nlop-Seq": "1"},
+        )
+        assert st_retry == 200
+        assert rpc_requests[1][1]["idempotency_key"] == rpc_requests[0][1]["idempotency_key"] == "fb-key-1"
+        assert rpc_requests[1][1]["request_id"] == rpc_requests[0][1]["request_id"] == "fb-key-1"
 
         hdrs0, env0 = rpc_requests[0]
         assert hdrs0["X-Nlop-Lease-Id"] == "lease-abc"
         assert hdrs0["X-Nlop-Fencing-Token"] == "fence-xyz"
         assert hdrs0["X-Nlop-Seq"] == "1"
-        assert hdrs0["X-Nlop-Session-Epoch"] == "7"
-        assert hdrs0["Idempotency-Key"] == env0["idempotency_key"]
-        assert hdrs0["X-Request-Id"] == env0["request_id"]
+        # X-Nlop-Session-Epoch MUST NOT be auto-filled from Propagator fencing_token / session!
+        assert "X-Nlop-Session-Epoch" not in hdrs0
+        assert hdrs0["Idempotency-Key"] == env0["idempotency_key"] == "fb-key-1"
+        assert hdrs0["X-Request-Id"] == env0["request_id"] == "fb-key-1"
         assert env0["method"] == "forward_backward"
         spilled_field = env0["payload"]["datums"][0]["text"]
         assert isinstance(spilled_field, dict)
@@ -795,20 +874,59 @@ def test_session_transport_lifecycle_spill_result_ref_409_and_close():
         assert len(rpc_requests) == rpc_before + 1  # ZERO retries!
         assert seq_exc.value.expected_seq == 5
         assert seq_exc.value.observed_seq == 9
+        assert seq_exc.value.is_relay_gap is False
         assert transport.is_fenced is False
 
-        # 4. 409 session_epoch_changed surfaces distinctly WITHOUT retry and fences session!
+        # 3b. 409 with "please" in message / idempotency_conflict MUST NOT fence the transport!
+        with pytest.raises(SessionConflictError) as idem_exc:
+            transport.request(
+                "POST",
+                "/v1/models/m1/save_state",
+                payload=b'{"name": "s1"}',
+                headers={"X-Nlop-Idempotency-Key": "save-1"},
+            )
+        assert not isinstance(idem_exc.value, SessionLeaseFencedError)
+        assert idem_exc.value.code == "idempotency_conflict"
+        assert transport.is_fenced is False
+
+        with pytest.raises(SessionConflictError) as please_exc:
+            transport.request(
+                "POST",
+                "/v1/models/m1/load_state",
+                payload=b'{"path": "p"}',
+                headers={"X-Nlop-Idempotency-Key": "load-1"},
+            )
+        assert not isinstance(please_exc.value, SessionLeaseFencedError)
+        assert please_exc.value.code == "conflict"
+        assert transport.is_fenced is False
+
+        # 4. 409 session_epoch_changed surfaces BOTH PR #16 & propagator#29 fields and fences!
         rpc_before = len(rpc_requests)
         with pytest.raises(SessionEpochChangedError) as ep_exc:
-            transport.request("POST", "/v1/models/m1/optim_step", payload=b'{"lr": 0.001}')
+            transport.request(
+                "POST",
+                "/v1/models/m1/optim_step",
+                payload=b'{"lr": 0.001}',
+                headers={"X-Nlop-Idempotency-Key": "opt-1", "X-Nlop-Session-Epoch": "7"},
+            )
         assert len(rpc_requests) == rpc_before + 1  # ZERO retries!
+        assert ep_exc.value.current_epoch == 8
         assert ep_exc.value.expected_epoch == 8
         assert ep_exc.value.observed_epoch == 7
+        assert ep_exc.value.restored_step == 12
+        assert ep_exc.value.current_fencing_token == "fence-new"
+        assert ep_exc.value.prior_fencing_token == "fence-xyz"
+        assert ep_exc.value.restored_artifact == "art-12"
         assert transport.is_fenced is True
 
         # 5. Further mutating RPCs after fencing fail closed immediately (0 network calls).
         with pytest.raises(SessionLeaseFencedError):
-            transport.request("POST", "/v1/models/m1/save_state", payload=b'{"name": "s1"}')
+            transport.request(
+                "POST",
+                "/v1/models/m1/save_state",
+                payload=b'{"name": "s1"}',
+                headers={"X-Nlop-Idempotency-Key": "save-2"},
+            )
 
     # 6. Context exit cleanly cancelled the session exactly once.
     assert cancelled == ["sess-99"]
@@ -953,7 +1071,12 @@ def test_session_transport_nda_relay_guard_and_direct_loopback():
         )
         with PropagatorSessionTransport(direct_cfg2) as tr2:
             with pytest.raises(SessionLeaseFencedError):
-                tr2.request("POST", "/v1/models/m1/optim_step", payload=b"{}")
+                tr2.request(
+                    "POST",
+                    "/v1/models/m1/optim_step",
+                    payload=b"{}",
+                    headers={"X-Nlop-Idempotency-Key": "direct-opt-1"},
+                )
             assert tr2.is_fenced is True
             assert tr2.last_conflict_code == "lease_fenced"
     finally:
@@ -1146,3 +1269,194 @@ def test_upload_blob_file_streaming_over_real_http_and_security_guards(tmp_path:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_session_transport_auto_seq_presend_failure_open_cleanup_timeouts_and_relay_gap():
+    seen_timeouts: list[tuple[float, float]] = []
+    seen_seqs: list[str] = []
+    seen_headers: list[dict[str, str]] = []
+    cancelled_ids: list[str] = []
+
+    def tr(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+        stream: bool,
+    ) -> HttpResponse:
+        if method == "POST" and url.endswith("/v1/sessions"):
+            return _json_resp(201, {"session_id": "sess-auto"})
+        if method == "GET" and url.endswith("/v1/sessions/sess-auto"):
+            return _json_resp(
+                200,
+                {
+                    "session_id": "sess-auto",
+                    "state": "running",
+                    "active_lease_id": "lease-1",
+                    "fencing_token": "fence-999",
+                },
+            )
+        if method == "POST" and url.endswith("/v1/sessions/sess-auto/rpc"):
+            env = json.loads((body or b"{}").decode("utf-8"))
+            seen_timeouts.append((env["timeout_s"], timeout))
+            seen_headers.append(dict(headers))
+            if "X-Nlop-Seq" in headers:
+                seen_seqs.append(headers["X-Nlop-Seq"])
+            if env["method"] == "forward":
+                # Relay-gap 409: sequence_out_of_order WITHOUT expected_seq!
+                return _json_resp(
+                    409,
+                    {"code": "sequence_out_of_order", "message": "relay gap detected"},
+                )
+            # Non-envelope application payload containing an int "status" field MUST NOT be stripped!
+            if env["method"] == "health":
+                return _json_resp(200, {"status": 1, "healthy": True, "step": 4})
+            return _json_resp(200, {"ok": True, "result": {"done": True}})
+        if method == "POST" and url.endswith("/v1/sessions/sess-auto/cancel"):
+            cancelled_ids.append("sess-auto")
+            return _json_resp(200, {"state": "cancelled"})
+        return _json_resp(404, {"error": "not_found"})
+
+    client = PropagatorClient("https://prop.example.test", api_key="nlprop_k_1234", transport=tr)
+    cfg = PropagatorSessionConfig(
+        base_model="demo/m",
+        auto_sequence=True,
+        http_timeout_margin_s=15.0,
+        poll_interval_s=0.001,
+    )
+    with PropagatorSessionTransport(cfg, client=client) as session:
+        # B4: Pre-send failures (bad route, invalid JSON, missing mutating key) MUST NOT consume seq!
+        with pytest.raises(SessionTransportError):
+            session.request("POST", "/v1/unknown/route", payload=b"{}")
+        with pytest.raises(SessionTransportError):
+            session.request("POST", "/v1/models/m1/forward_backward", payload=b"{bad json")
+        with pytest.raises(MissingIdempotencyKeyError):
+            session.request("POST", "/v1/models/m1/optim_step", payload=b"{}")
+
+        # First real send MUST get seq == "1" (zero seqs burned by the 3 pre-send errors above!).
+        st, raw = session.request(
+            "POST",
+            "/v1/models/m1/optim_step",
+            payload=b'{"lr": 0.001}',
+            headers={"X-Nlop-Idempotency-Key": "opt-seq-1"},
+            timeout=900.0,  # Clamped to 600.0 for relay; HTTP timeout = 615.0!
+        )
+        assert st == 200
+        assert json.loads(raw.decode("utf-8")) == {"done": True}
+        assert seen_seqs == ["1"]
+        # Timeout layering: relay_timeout_s clamped to 600.0, HTTP socket timeout = 615.0 > 600.0!
+        assert seen_timeouts[0] == (600.0, 615.0)
+        # X-Nlop-Session-Epoch MUST NOT be auto-filled from fencing_token!
+        assert "X-Nlop-Session-Epoch" not in seen_headers[0]
+
+        # Strict relay envelope detection: {"status": 1, "healthy": true, "step": 4} returned intact!
+        h_st, h_raw = session.request("GET", "/v1/health")
+        assert h_st == 200
+        assert json.loads(h_raw.decode("utf-8")) == {"status": 1, "healthy": True, "step": 4}
+        assert seen_seqs == ["1", "2"]
+
+        # Relay-gap 409 (sequence_out_of_order without expected_seq) flagged with is_relay_gap=True!
+        with pytest.raises(SessionSequenceError) as gap_exc:
+            session.request("POST", "/v1/models/m1/forward", payload=b"{}")
+        assert gap_exc.value.is_relay_gap is True
+        assert gap_exc.value.expected_seq is None
+
+    assert cancelled_ids == ["sess-auto"]
+
+    # B5: open() failing AFTER session creation MUST cancel the created session!
+    leaked_cancelled: list[str] = []
+
+    def fail_open_tr(method: str, url: str, *_a: Any) -> HttpResponse:
+        if method == "POST" and url.endswith("/v1/sessions"):
+            return _json_resp(201, {"session_id": "sess-fail-open"})
+        if method == "GET" and url.endswith("/v1/sessions/sess-fail-open"):
+            return _json_resp(500, {"error": "control plane crash during wait"})
+        if method == "POST" and url.endswith("/v1/sessions/sess-fail-open/cancel"):
+            leaked_cancelled.append("sess-fail-open")
+            return _json_resp(200, {"state": "cancelled"})
+        return _json_resp(404, {})
+
+    fail_client = PropagatorClient(
+        "https://prop.example.test", api_key="nlprop_k_1234", transport=fail_open_tr
+    )
+    tr_fail = PropagatorSessionTransport(
+        PropagatorSessionConfig(base_model="demo/m", poll_interval_s=0.001),
+        client=fail_client,
+    )
+    with pytest.raises(PropagatorApiError):
+        tr_fail.open()
+    assert leaked_cancelled == ["sess-fail-open"]
+
+
+def test_sse_503_reconnect_paginated_terminal_logs_and_lean_job_spec():
+    sse_attempts = 0
+    get_log_cursors: list[int] = []
+
+    def sse_tr(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+        stream: bool,
+    ) -> HttpResponse:
+        nonlocal sse_attempts
+        if "/v1/jobs/job-pg/logs" in url and stream:
+            sse_attempts += 1
+            if sse_attempts == 1:
+                return _json_resp(503, {"error": "gateway restart"})
+            return HttpResponse(status=200, headers={}, lines=[])
+        if method == "GET" and url.endswith("/v1/jobs/job-pg"):
+            state = "running" if sse_attempts == 1 else "succeeded"
+            return _json_resp(200, {"job_id": "job-pg", "state": state})
+        if "/v1/jobs/job-pg/logs" in url and not stream:
+            after = int(url.split("after_seq=")[1].split("&")[0])
+            get_log_cursors.append(after)
+            if after == 0:
+                return _json_resp(
+                    200,
+                    {
+                        "chunks": [{"seq": 0, "text": "p0"}, {"seq": 1, "text": "p1"}],
+                        "next_seq": 2,
+                    },
+                )
+            if after == 2:
+                return _json_resp(
+                    200,
+                    {
+                        "chunks": [{"seq": 2, "text": "p2"}],
+                        "next_seq": 3,
+                    },
+                )
+            return _json_resp(200, {"chunks": [], "next_seq": 3})
+        return _json_resp(404, {})
+
+    client = PropagatorClient(
+        "https://prop.example.test",
+        api_key="nlprop_k_1234",
+        sse_reconnect_delay_s=0.0,
+        transport=sse_tr,
+    )
+    logs = list(client.stream_logs("job-pg"))
+    assert [c["text"] for c in logs] == ["p0", "p1", "p2"]
+    assert get_log_cursors == [0, 2, 3]
+
+    # 96 KiB lean input_blob manifest fallback when file list is huge!
+    huge_manifest = {
+        "digest": "sha256:" + "a" * 64,
+        "total_bytes": 100_000,
+        "file_count": 2000,
+        "archive_format": "tar.gz",
+        "files": [
+            {"path": f"dir/file_{i:04d}.json", "size_bytes": 50, "sha256": "b" * 64}
+            for i in range(2000)
+        ],
+    }
+    fitted = fit_input_blob_manifest_for_job_spec(
+        {"image": "nlop-train", "command": ["echo", "ok"]},
+        huge_manifest,
+    )
+    assert "files" not in fitted["input_blob"]
+    assert fitted["input_blob"]["digest"] == huge_manifest["digest"]
+    assert fitted["input_blob"]["file_count"] == 2000
