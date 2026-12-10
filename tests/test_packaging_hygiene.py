@@ -93,6 +93,14 @@ def test_stdlib_operator_not_shadowed_and_pure_stdlib_import_boundary():
         "import nlop.node_lora.vllm_rust_client\n"
         "import nlop.node_lora.fsdp_sft\n"
         "import nlop.node_lora.fsdp_grpo\n"
+        "import nlop.service\n"
+        "import nlop.service.types\n"
+        "import nlop.service.protocol\n"
+        "import nlop.service.checkpoints\n"
+        "import nlop.service.engine_base\n"
+        "import nlop.service.server\n"
+        "import nlop.service.client\n"
+        "import nlop.service.service_cli\n"
         "assert nlop.RewardServer is nlop.rewards.RewardServer\n"
         "assert nlop.RewardHTTPClient is nlop.rewards.RewardHTTPClient\n"
         "assert nlop.ControlProbe is nlop.rewards.ControlProbe\n"
@@ -112,9 +120,12 @@ def test_stdlib_operator_not_shadowed_and_pure_stdlib_import_boundary():
         "    assert getattr(nlop, name) is val, f'Mismatched nlop export: {name}'\n"
         "for name in nlop.__all__:\n"
         "    assert getattr(nlop, name) is not None, f'Missing nlop export: {name}'\n"
+        "for name in nlop.service.__all__:\n"
+        "    assert getattr(nlop.service, name) is not None, f'Missing nlop.service export: {name}'\n"
         "forbidden = {\n"
         "    'torch', 'transformers', 'peft', 'vllm', 'numpy', 'PIL',\n"
         "    'safetensors', 'wandb', 'scipy', 'pyarrow',\n"
+        "    'httpx', 'requests', 'fastapi', 'pydantic',\n"
         "}\n"
         "loaded = forbidden & set(sys.modules)\n"
         "assert not loaded, f'Unexpected heavy imports: {loaded}'\n"
@@ -126,6 +137,7 @@ def test_stdlib_operator_not_shadowed_and_pure_stdlib_import_boundary():
 
     # CLI --help subprocess checks must also keep heavy ML libs unloaded.
     for mod_name in (
+        "nlop.service.service_cli",
         "nlop.sft_lora.train",
         "nlop.rl_lora.train",
         "nlop.rl_lora.vllm_train",
@@ -147,7 +159,14 @@ def test_stdlib_operator_not_shadowed_and_pure_stdlib_import_boundary():
         help_out = subprocess.check_output([sys.executable, "-c", help_probe], env=env, text=True)
         assert "HELP_OK" in help_out
 
-    for script_name in ("nlop-sft", "nlop-rl", "nlop-rl-vllm", "nlop-node-sft", "nlop-node-grpo"):
+    for script_name in (
+        "nlop-service",
+        "nlop-sft",
+        "nlop-rl",
+        "nlop-rl-vllm",
+        "nlop-node-sft",
+        "nlop-node-grpo",
+    ):
         script_path = Path(sys.executable).with_name(script_name)
         assert script_path.exists(), f"Missing console entrypoint: {script_path}"
         res = subprocess.run(
@@ -187,6 +206,16 @@ def test_isolated_clean_env_without_torch_on_sys_path():
         "import nlop.node_lora.vllm_rust_client\n"
         "import nlop.node_lora.fsdp_sft\n"
         "import nlop.node_lora.fsdp_grpo\n"
+        "import nlop.service\n"
+        "import nlop.service.types\n"
+        "import nlop.service.protocol\n"
+        "import nlop.service.checkpoints\n"
+        "import nlop.service.engine_base\n"
+        "import nlop.service.server\n"
+        "import nlop.service.client\n"
+        "import nlop.service.service_cli\n"
+        "for name in nlop.service.__all__:\n"
+        "    assert getattr(nlop.service, name) is not None, f'Missing nlop.service export: {name}'\n"
         "assert nlop.CheckpointSafeR3 is nlop.rl_lora.r3.CheckpointSafeR3\n"
         "assert nlop.normalized_advantages is nlop.rl_lora.loss.normalized_advantages\n"
         "assert nlop.RewardServer is nlop.rewards.RewardServer\n"
@@ -230,6 +259,7 @@ def test_packaging_metadata_license_python_version_and_scripts():
     expected_scripts = {
         "nlop-workflows": "nlop.workflows:main",
         "nlop-reward-server": "nlop.rewards.server:main",
+        "nlop-service": "nlop.service.service_cli:main",
         "nlop-sft": "nlop.sft_lora.train:main",
         "nlop-rl": "nlop.rl_lora.train:main",
         "nlop-rl-vllm": "nlop.rl_lora.vllm_train:main",
