@@ -677,8 +677,8 @@ def raise_for_error_response(
         raise LeaseFencedError(msg, status_code=status, details=details)
     if err_code == "idempotency_conflict":
         raise IdempotencyConflictError(msg, status_code=status, details=details)
-    if err_code == "sequence_out_of_order":
-        raise SequenceOrderError(msg, status_code=status, details=details)
+    if err_code in ("sequence_out_of_order", "relay_sequence_gap"):
+        raise SequenceOrderError(msg, status_code=status, error_code=err_code, details=details)
     if err_code == "session_epoch_changed":
         restored_step = (
             payload.get("restored_step")

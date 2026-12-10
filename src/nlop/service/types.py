@@ -157,6 +157,9 @@ class AmbiguousCommitError(ServiceError):
         )
 
 
+CommittedResultLostError = AmbiguousCommitError
+
+
 class CheckpointIntegrityError(ServiceError):
     """Checkpoint directory failed path-safety, layout, or SHA-256 verification."""
 

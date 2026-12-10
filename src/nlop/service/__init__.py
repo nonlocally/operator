@@ -32,6 +32,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "SequenceOrderError": ("nlop.service.types", "SequenceOrderError"),
     "SessionEpochChangedError": ("nlop.service.types", "SessionEpochChangedError"),
     "AmbiguousCommitError": ("nlop.service.types", "AmbiguousCommitError"),
+    "CommittedResultLostError": ("nlop.service.types", "CommittedResultLostError"),
     "CheckpointIntegrityError": ("nlop.service.types", "CheckpointIntegrityError"),
     "ServiceUnavailableError": ("nlop.service.types", "ServiceUnavailableError"),
     # Protocol

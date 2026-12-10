@@ -508,7 +508,7 @@ def test_save_and_load_state_bit_exact_optimizer_continuity(tmp_path: Path):
             epoch_before = tc_c.session_epoch
             restored_meta = tc_c.load_state(ckpt.uri, load_optimizer=True).result()
             assert restored_meta.step == 4
-            assert restored_meta.session_epoch == epoch_before + 1
+            assert restored_meta.session_epoch > epoch_before
             c_losses = []
             for _ in range(3):
                 c_losses.append(tc_c.forward_backward(datums, "cross_entropy").result().metrics["loss"])

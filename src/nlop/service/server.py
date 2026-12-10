@@ -5,6 +5,7 @@ from __future__ import annotations
 import collections
 import datetime
 import errno
+import fcntl
 import hmac
 import inspect
 import ipaddress
@@ -497,6 +498,32 @@ class IdempotencyStore:
                     if len(self._entries) < self._max_entries:
                         break
 
+    def lookup_existing(
+        self,
+        key: tuple[str, str, int, str],
+        request_sha256: str,
+    ) -> tuple[Literal["cached", "wait", "redeliver"], _IdempotencyEntry] | None:
+        """Check for an existing entry without inserting a new one (used for load_state replay)."""
+        with self._lock:
+            existing = self._entries.get(key)
+            if existing is None:
+                return None
+            self._entries.move_to_end(key)
+            if not _safe_compare_digest(existing.request_sha256, request_sha256):
+                raise IdempotencyConflictError(
+                    "Idempotency key reused with a different request payload",
+                    details={"idempotency_key": key[3]},
+                )
+            if existing.completed and existing.succeeded:
+                return "cached", existing
+            if existing.in_flight:
+                return "wait", existing
+            if existing.committed_result is not None:
+                existing.in_flight = True
+                existing.done_event = threading.Event()
+                return "redeliver", existing
+            return None
+
     def begin(
         self,
         key: tuple[str, str, int, str],
@@ -885,7 +912,9 @@ class OperatorServiceServer:
         self._blob_lru: collections.OrderedDict[str, float] = collections.OrderedDict()
         self._max_spilled_blobs = max_spilled_blobs
         self._spilled_blob_ttl_seconds = float(spilled_blob_ttl_seconds)
-        # N10: Sweep stale leftover spilled blobs from previous crashed instances on startup.
+        self._blob_sweep_lock_fh: Any = None
+        # R3-4: Guard startup _blobs sweep with fcntl.flock so co-resident instances never
+        # wipe each other's pinned blobs.
         self._sweep_startup_blobs()
 
         raw_staged_dir = (
@@ -1026,14 +1055,34 @@ class OperatorServiceServer:
                 self._drain_cond.notify_all()
 
     def _sweep_startup_blobs(self) -> None:
-        """Sweep stale pre-existing spilled blobs on fresh server startup (N10)."""
+        """Sweep stale pre-existing spilled blobs only when holding exclusive flock (R3-4)."""
         if not self._blob_dir.is_dir() or self._blob_dir.is_symlink():
             return
+        lock_path = self._blob_dir / ".sweep.lock"
+        if lock_path.is_symlink():
+            raise CheckpointIntegrityError("Blob sweep lockfile cannot be a symlink")
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | _O_NOFOLLOW, 0o600)
+        fh = os.fdopen(fd, "r+b")
+        self._blob_sweep_lock_fh = fh
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            # Another live server instance owns this checkpoint_dir: skip sweep and hold LOCK_SH!
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError:
+                pass
+            return
+
+        # Exclusive lock acquired: we are the sole live instance -> sweep crash leftovers.
         for child in self._blob_dir.iterdir():
             if child.is_symlink() or not child.is_file():
                 continue
             if child.name.endswith(".bin"):
                 child.unlink(missing_ok=True)
+        # Downgrade to shared lock and hold open for the server's lifetime so newer instances
+        # see us as live and skip sweeping our active blobs!
+        fcntl.flock(fh.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
 
     def _evict_spilled_blobs_locked(
         self,
@@ -1263,21 +1312,36 @@ class OperatorServiceServer:
             cur_epoch = session.session_epoch
             cur_restored_step = session.restored_step
 
-        # Step 2: Epoch check BEFORE idempotency hit so stale post-restore replays fail closed!
-        if req_epoch is not None and req_epoch != cur_epoch:
-            raise SessionEpochChangedError(
-                f"Session epoch changed for model {model_id!r}: "
-                f"request carried epoch {req_epoch}, current epoch is {cur_epoch}",
-                restored_step=cur_restored_step,
-                current_epoch=cur_epoch,
-            )
-
-        # Step 3: Idempotency check / in-flight join / committed redelivery keyed by
-        # (scope, model_id, epoch, key).
+        # Step 2: For load_state retries with a lost HTTP response (R3-3), check the pre-restore
+        # (scope, model_id, req_epoch, key) idempotency entry BEFORE rejecting on epoch mismatch!
         store_key: tuple[str, str, int, str] | None = None
         entry: _IdempotencyEntry | None = None
         redeliver = False
-        if idem_key is not None:
+        if req_epoch is not None and req_epoch != cur_epoch:
+            if is_load_state and idem_key is not None:
+                prior_key = (scope, model_id, req_epoch, idem_key)
+                hit = self.idempotency_store.lookup_existing(prior_key, req_sha256)
+                if hit is not None:
+                    hit_mode, hit_entry = hit
+                    if hit_mode == "cached":
+                        return hit_entry.status_code, hit_entry.response_bytes
+                    if hit_mode == "wait":
+                        hit_entry.done_event.wait()
+                        return hit_entry.status_code, hit_entry.response_bytes
+                    store_key = prior_key
+                    entry = hit_entry
+                    redeliver = True
+            if not redeliver:
+                raise SessionEpochChangedError(
+                    f"Session epoch changed for model {model_id!r}: "
+                    f"request carried epoch {req_epoch}, current epoch is {cur_epoch}",
+                    restored_step=cur_restored_step,
+                    current_epoch=cur_epoch,
+                )
+
+        # Step 3: Idempotency check / in-flight join / committed redelivery keyed by
+        # (scope, model_id, epoch, key).
+        if not redeliver and idem_key is not None:
             store_key = (scope, model_id, cur_epoch, idem_key)
             mode, entry = self.idempotency_store.begin(store_key, req_sha256)
             if mode == "cached":
@@ -1332,7 +1396,19 @@ class OperatorServiceServer:
                     # Step 7: Advance session state atomically after mutation succeeds.
                     if is_load_state:
                         with self._state_lock:
-                            session.session_epoch += 1
+                            saved_epoch_raw = result_dict.pop("_saved_session_epoch", 0)
+                            saved_epoch = (
+                                saved_epoch_raw
+                                if isinstance(saved_epoch_raw, int)
+                                and not isinstance(saved_epoch_raw, bool)
+                                and saved_epoch_raw >= 0
+                                else 0
+                            )
+                            session.session_epoch = (
+                                max(session.session_epoch, saved_epoch)
+                                + 1
+                                + secrets.randbelow(2**24)
+                            )
                             session.next_seq = 1
                             session.restored_step = int(result_dict.get("step", 0))
                             result_dict["session_epoch"] = session.session_epoch
@@ -1665,6 +1741,9 @@ class OperatorServiceServer:
         out = meta.to_dict()
         out["checkpoint_uri"] = info.uri
         out["manifest_sha256"] = info.manifest_sha256
+        saved_ep = (info.metadata or {}).get("session_epoch")
+        if isinstance(saved_ep, int) and not isinstance(saved_ep, bool) and saved_ep >= 1:
+            out["_saved_session_epoch"] = saved_ep
         return out
 
     def _op_save_weights_for_sampler(
@@ -1874,24 +1953,69 @@ class OperatorServiceServer:
             verified[expected_sha] = data
         return verified
 
+    def _handle_lease_fence(
+        self,
+        norm_headers: Mapping[str, str],
+        payload: Mapping[str, Any],
+        *,
+        envelope_obj: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Shared B2/N1 lease fencing handler for ``POST /v1/lease/fence`` and ``/rpc``."""
+        is_admin = self._check_admin_auth(norm_headers)
+        if self._admin_token is not None:
+            if not is_admin:
+                raise ServiceAuthError(
+                    "POST /v1/lease/fence requires valid admin_token",
+                    status_code=403,
+                )
+        else:
+            self._check_auth(norm_headers)
+        req = validate_lease_fence_request(payload)
+        if not is_admin:
+            if (
+                not req["revoke"]
+                or req["fencing_token"] is not None
+                or req["lease_id"] is not None
+            ):
+                raise ServiceAuthError(
+                    "POST /v1/lease/fence without admin_token is revoke-only",
+                    status_code=403,
+                )
+            lease_snap = self.lease_fence.snapshot()
+            if lease_snap["active"]:
+                h_lid, h_tok, _, _, _ = self._extract_lease_and_meta(norm_headers, envelope_obj)
+                if not lease_snap["revoked"]:
+                    self.lease_fence.verify(h_lid, h_tok)
+        return self.lease_fence.update(
+            revoke=req["revoke"],
+            lease_id=req["lease_id"],
+            fencing_token=req["fencing_token"],
+            reason=req["reason"],
+            is_admin=is_admin,
+        )
+
     def _dispatch_rpc(
         self,
         norm_headers: Mapping[str, str],
         raw_body: bytes,
     ) -> tuple[int, dict[str, str], bytes]:
-        self._check_auth(norm_headers)
         envelope = parse_strict_json(raw_body)
         if not isinstance(envelope, Mapping):
             raise ServiceValidationError("/rpc body must be a JSON object")
 
+        method_raw = envelope.get("method")
+        if not isinstance(method_raw, str) or not method_raw.strip():
+            raise ServiceValidationError("/rpc requires non-empty 'method'")
+        method = method_raw.strip()
+
+        # fence_lease validates admin_token (or user auth when admin_token is unset);
+        # all other /rpc methods validate standard Bearer auth.
+        if method != "fence_lease":
+            self._check_auth(norm_headers)
+
         deadline = _parse_deadline_epoch(envelope.get("deadline_at"))
         if deadline is not None and time.time() > deadline:
             raise ServiceUnavailableError("RPC deadline_at exceeded before execution")
-
-        method = envelope.get("method")
-        if not isinstance(method, str) or not method.strip():
-            raise ServiceValidationError("/rpc requires non-empty 'method'")
-        method = method.strip()
 
         call_id = envelope.get("call_id")
         call_meta: dict[str, Any] = {}
@@ -1965,6 +2089,25 @@ class OperatorServiceServer:
                     raise ServiceValidationError("get_model requires valid 'model_id'")
                 return self._json_reply(
                     200, {"ok": True, "result": self._op_get_model(str(mid)), **call_meta}
+                )
+
+            if method == "get_sampler":
+                sid = resolved_payload.get("sampler_id")
+                if not is_safe_id(sid):
+                    raise ServiceValidationError("get_sampler requires valid 'sampler_id'")
+                return self._json_reply(
+                    200, {"ok": True, "result": self._op_get_sampler(str(sid)), **call_meta}
+                )
+
+            if method == "fence_lease":
+                lease_status = self._handle_lease_fence(
+                    norm_headers,
+                    resolved_payload,
+                    envelope_obj=envelope,
+                )
+                return self._json_reply(
+                    200,
+                    {"ok": True, "result": {"ok": True, "lease": lease_status}, **call_meta},
                 )
 
             if method == "list_checkpoints":
@@ -2208,41 +2351,10 @@ class OperatorServiceServer:
 
             # Admin/control lease revocation & fencing endpoint (B2, N1).
             if method == "POST" and route == "/v1/lease/fence":
-                is_admin = self._check_admin_auth(norm_headers)
-                if self._admin_token is not None:
-                    if not is_admin:
-                        raise ServiceAuthError(
-                            "POST /v1/lease/fence requires valid admin_token",
-                            status_code=403,
-                        )
-                else:
-                    self._check_auth(norm_headers)
                 payload = parse_strict_json(raw_body)
-                req = validate_lease_fence_request(payload)
-                if not is_admin:
-                    # N1: Without admin_token, POST /v1/lease/fence is strictly REVOKE-ONLY!
-                    # Never allow setting/raising fencing_token or changing lease_id without admin_token.
-                    if (
-                        not req["revoke"]
-                        or req["fencing_token"] is not None
-                        or req["lease_id"] is not None
-                    ):
-                        raise ServiceAuthError(
-                            "POST /v1/lease/fence without admin_token is revoke-only",
-                            status_code=403,
-                        )
-                    lease_snap = self.lease_fence.snapshot()
-                    if lease_snap["active"]:
-                        h_lid, h_tok, _, _, _ = self._extract_lease_and_meta(norm_headers)
-                        if not lease_snap["revoked"]:
-                            self.lease_fence.verify(h_lid, h_tok)
-                lease_status = self.lease_fence.update(
-                    revoke=req["revoke"],
-                    lease_id=req["lease_id"],
-                    fencing_token=req["fencing_token"],
-                    reason=req["reason"],
-                    is_admin=is_admin,
-                )
+                if not isinstance(payload, Mapping):
+                    raise ServiceValidationError("Request body must be a JSON object")
+                lease_status = self._handle_lease_fence(norm_headers, payload)
                 return self._json_reply(200, {"ok": True, "lease": lease_status})
 
             # All remaining /v1/* routes enforce Bearer auth when configured.
@@ -2707,6 +2819,17 @@ class OperatorServiceServer:
                 pass
             finally:
                 self._uds_inode = None
+
+        if self._blob_sweep_lock_fh is not None:
+            try:
+                fcntl.flock(self._blob_sweep_lock_fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                self._blob_sweep_lock_fh.close()
+            except OSError:
+                pass
+            self._blob_sweep_lock_fh = None
 
         self.engine.shutdown()
 

@@ -24,6 +24,7 @@ from nlop.service import (
     AmbiguousCommitError,
     BlobRef,
     CheckpointIntegrityError,
+    CommittedResultLostError,
     Datum,
     HTTPServiceTransport,
     IdempotencyConflictError,
@@ -395,12 +396,13 @@ def test_strict_seq_ordering_and_post_restore_session_epoch_changed(tmp_path: Pa
             tc.optim_step(AdamParams(learning_rate=0.02)).result()
             assert engine._models[mid].step == 3
 
-            # Restore checkpoint -> bumps session_epoch and resets next_seq to 1!
+            # Restore checkpoint -> bumps session_epoch strictly higher and resets next_seq to 1!
             restored = tc.load_state(ckpt.uri).result()
             assert restored.step == 2
-            assert restored.session_epoch == init_epoch + 1
+            new_epoch = restored.session_epoch
+            assert new_epoch > init_epoch
             assert restored.restored_step == 2
-            assert tc.session_epoch == init_epoch + 1
+            assert tc.session_epoch == new_epoch
             assert tc.next_seq == 1
 
             # Stale replay carrying init_epoch MUST fail closed with 409 session_epoch_changed!
@@ -418,7 +420,7 @@ def test_strict_seq_ordering_and_post_restore_session_epoch_changed(tmp_path: Pa
             ep_doc = parse_strict_json(raw_ep)
             assert ep_doc["error"] == "session_epoch_changed"
             assert ep_doc["restored_step"] == 2
-            assert ep_doc["current_epoch"] == init_epoch + 1
+            assert ep_doc["current_epoch"] == new_epoch
             assert engine._models[mid].step == 2
 
             # Also verify client reconstructs typed SessionEpochChangedError with attributes.
@@ -426,8 +428,8 @@ def test_strict_seq_ordering_and_post_restore_session_epoch_changed(tmp_path: Pa
             with pytest.raises(SessionEpochChangedError) as exc_info:
                 tc.optim_step(AdamParams(learning_rate=0.02)).result()
             assert exc_info.value.restored_step == 2
-            assert exc_info.value.current_epoch == init_epoch + 1
-            tc._session_epoch = init_epoch + 1
+            assert exc_info.value.current_epoch == new_epoch
+            tc._session_epoch = new_epoch
 
             # Fresh call in restored epoch with seq=1 succeeds cleanly!
             fb2 = tc.forward_backward([_sample_datum()], "cross_entropy").result()
@@ -1194,7 +1196,11 @@ def test_training_client_timeout_retries_with_same_key_and_seq_and_never_wedges(
                     tc.optim_step(adam).result()
                 assert engine2._models[tc.model_id].step == 2
 
-                # TrainingClient reconciles authoritative next_seq from server and is NOT wedged!
+                # R3-2: Moving on raises AmbiguousCommitError(committed=True) ONCE while advancing
+                # _next_seq, so the very next forward_backward + optim_step succeeds without sync!
+                with pytest.raises(AmbiguousCommitError) as amb_move:
+                    tc.forward_backward([_sample_datum()], "cross_entropy").result()
+                assert amb_move.value.committed is True
                 tc.forward_backward([_sample_datum()], "cross_entropy").result()
                 step3 = tc.optim_step(adam).result()
                 assert step3.step == 3
@@ -1497,10 +1503,11 @@ def test_n2_n3_blob_404_after_post_200_and_evicted_idempotency_ambiguous_commit(
 
         with ServiceClient(transport=_DropBlobTransport()) as client:
             with client.create_lora_training_client("ref-small", rank=4) as tc:
-                with pytest.raises(ServiceError) as exc_404:
+                with pytest.raises(AmbiguousCommitError) as exc_404:
                     tc.forward_backward([_sample_datum()], "cross_entropy").result()
-                assert exc_404.value.status_code == 404
-                # _next_seq ALREADY advanced on POST 200, so optim_step succeeds with NO manual sync!
+                assert exc_404.value.committed is True
+                assert CommittedResultLostError is AmbiguousCommitError
+                # _next_seq advanced on confirmed 404, so optim_step succeeds with NO manual sync!
                 opt = tc.optim_step(AdamParams(learning_rate=0.02)).result()
                 assert opt.step == 1
 
@@ -1618,12 +1625,17 @@ def test_n4_fake_propagator_relay_transport_timeout_resync_and_retry(tmp_path: P
                 assert res1.step == 1
                 assert engine._models[tc.model_id].step == 1
 
-                # 2) Non-ServiceError RuntimeError after commit -> moving on resyncs via get_model!
+                # 2) Non-ServiceError RuntimeError after commit -> moving on resyncs via get_model
+                #    and surfaces AmbiguousCommitError(committed=True) ONCE, then proceeds cleanly!
                 tc.forward_backward([_sample_datum()], "cross_entropy").result()
                 scripted["fail_mode"] = "raise_after_commit"
                 with pytest.raises(RuntimeError, match="relay timeout"):
                     tc.optim_step(adam).result()
                 assert engine._models[tc.model_id].step == 2
+
+                with pytest.raises(AmbiguousCommitError) as amb_relay:
+                    tc.forward_backward([_sample_datum()], "cross_entropy").result()
+                assert amb_relay.value.committed is True
 
                 tc.forward_backward([_sample_datum()], "cross_entropy").result()
                 res3 = tc.optim_step(adam).result()
@@ -1710,6 +1722,291 @@ def test_n7_n9_n10_n11_get_sampler_non_ascii_auth_admin_distinct_pinned_blobs_an
 
             sampler.close()
             tc2.close()
+
+
+def test_r3_1_blob_get_transient_503_and_timeout_retry_without_double_apply(tmp_path: Path):
+    """Required Test 1 (R3-1): Blob GET 503/timeout re-fetches blob without re-executing op."""
+    fb_calls = 0
+
+    class _CountFBEngine(ReferenceCPUEngine):
+        def forward_backward(self, model_id, datums, loss_fn, loss_fn_config=None):
+            nonlocal fb_calls
+            fb_calls += 1
+            return super().forward_backward(model_id, datums, loss_fn, loss_fn_config)
+
+    engine = _CountFBEngine(vocab_size=32, hidden_dim=8)
+    with OperatorServiceServer(
+        engine=engine,
+        checkpoint_dir=tmp_path / "ckpts_r31",
+        max_inline_response_bytes=64,
+    ) as srv:
+        real_t = HTTPServiceTransport(base_url=srv.url, max_retries=0)
+        blob_faults = ["503", "timeout"]
+
+        class _FlakyBlobTransport:
+            def request(self, method, path, payload=None, headers=None, timeout=None):
+                if method == "GET" and path.startswith("/v1/blobs/") and blob_faults:
+                    fault = blob_faults.pop(0)
+                    if fault == "503":
+                        return 503, dump_strict_json(
+                            {"ok": False, "error": "service_unavailable", "message": "temp 503"}
+                        )
+                    raise TimeoutError("transient blob read timeout")
+                return real_t.request(method, path, payload, headers, timeout)
+
+            def close(self) -> None:
+                real_t.close()
+
+        with ServiceClient(transport=_FlakyBlobTransport()) as client:
+            with client.create_lora_training_client("ref-small", rank=4) as tc:
+                datum = _sample_datum()
+                # Attempt 1: POST 200 -> blob GET 503 -> raises ServiceUnavailableError.
+                with pytest.raises(ServiceUnavailableError):
+                    tc.forward_backward([datum], "cross_entropy").result()
+                assert fb_calls == 1
+
+                # Attempt 2: retry same op -> re-fetches blob directly -> blob GET TimeoutError!
+                with pytest.raises(TimeoutError):
+                    tc.forward_backward([datum], "cross_entropy").result()
+                assert fb_calls == 1
+
+                # Attempt 3: retry same op -> blob GET 200 -> returns exact result, ZERO double-apply!
+                fb = tc.forward_backward([datum], "cross_entropy").result()
+                assert "loss" in fb.metrics
+                assert fb_calls == 1
+
+                # Next mutation proceeds seamlessly at next_seq!
+                opt = tc.optim_step(AdamParams(learning_rate=0.02)).result()
+                assert opt.step == 1
+
+
+def test_r3_2_move_on_after_server_restore_raises_session_epoch_changed_and_relay_gap(
+    tmp_path: Path,
+):
+    """Required Test 2 (R3-2): Move-on never silently adopts restored epoch; relay_sequence_gap."""
+    engine = ReferenceCPUEngine(vocab_size=32, hidden_dim=8)
+    with OperatorServiceServer(engine=engine, checkpoint_dir=tmp_path / "ckpts_r32") as srv:
+        real_t = HTTPServiceTransport(base_url=srv.url, max_retries=0)
+        script = {"timeout_next_opt": False, "relay_gap_next_fb": False}
+
+        class _RestoreRaceTransport:
+            def request(self, method, path, payload=None, headers=None, timeout=None):
+                if path.endswith("/optim_step") and script["timeout_next_opt"]:
+                    script["timeout_next_opt"] = False
+                    raise TimeoutError("client timed out before server")
+                if path.endswith("/forward_backward") and script["relay_gap_next_fb"]:
+                    script["relay_gap_next_fb"] = False
+                    return 409, dump_strict_json(
+                        {"ok": False, "error": "relay_sequence_gap", "message": "relay seq gap"}
+                    )
+                return real_t.request(method, path, payload, headers, timeout)
+
+            def close(self) -> None:
+                real_t.close()
+
+        with ServiceClient(transport=_RestoreRaceTransport()) as client:
+            with client.create_lora_training_client("ref-small", rank=4) as tc:
+                adam = AdamParams(learning_rate=0.02)
+                tc.forward_backward([_sample_datum()], "cross_entropy").result()
+                tc.optim_step(adam).result()
+                ckpt = tc.save_state("snap1").result()
+                old_epoch = tc.session_epoch
+
+                # Create pending ambiguous op on client via timeout.
+                script["timeout_next_opt"] = True
+                with pytest.raises(TimeoutError):
+                    tc.optim_step(adam).result()
+
+                # Meanwhile, an external control action restores checkpoint on server (bumping epoch)!
+                st_r, raw_r = real_t.request(
+                    "POST",
+                    f"/v1/models/{tc.model_id}/load_state",
+                    {"checkpoint_uri": ckpt.uri, "load_optimizer": True},
+                    {
+                        HEADER_IDEMPOTENCY_KEY: "ext-restore",
+                        HEADER_SEQ: str(tc.next_seq),
+                        HEADER_SESSION_EPOCH: str(old_epoch),
+                    },
+                )
+                assert st_r == 200
+                new_epoch = parse_strict_json(raw_r)["session_epoch"]
+                assert new_epoch > old_epoch
+
+                # Moving on to a different op MUST raise SessionEpochChangedError (NOT silently adopt)!
+                with pytest.raises(SessionEpochChangedError) as ep_exc:
+                    tc.forward_backward([_sample_datum()], "cross_entropy").result()
+                assert ep_exc.value.current_epoch == new_epoch
+                assert ep_exc.value.restored_step == 1
+                assert tc.session_epoch == old_epoch
+
+                # Explicit sync_session() reconciles to new_epoch; relay_sequence_gap fails closed!
+                tc.sync_session().result()
+                assert tc.session_epoch == new_epoch
+                script["relay_gap_next_fb"] = True
+                with pytest.raises(SequenceOrderError) as gap_exc:
+                    tc.forward_backward([_sample_datum()], "cross_entropy").result()
+                assert gap_exc.value.error_code == "relay_sequence_gap"
+
+
+def test_r3_3_lost_load_state_response_replays_cached_restore_result(tmp_path: Path):
+    """Required Test 3 (R3-3): Lost load_state response replayed with pre-restore epoch succeeds."""
+    engine = ReferenceCPUEngine(vocab_size=32, hidden_dim=8)
+    with OperatorServiceServer(engine=engine, checkpoint_dir=tmp_path / "ckpts_r33") as srv:
+        real_t = HTTPServiceTransport(base_url=srv.url, max_retries=0)
+        drop_load_once = {"flag": True}
+
+        class _DropLoadResponseTransport:
+            def request(self, method, path, payload=None, headers=None, timeout=None):
+                if path.endswith("/load_state") and drop_load_once["flag"]:
+                    drop_load_once["flag"] = False
+                    # Server executes load_state and bumps epoch, then HTTP response is lost!
+                    st, _raw = real_t.request(method, path, payload, headers, timeout)
+                    assert st == 200
+                    raise TimeoutError("lost load_state HTTP response")
+                return real_t.request(method, path, payload, headers, timeout)
+
+            def close(self) -> None:
+                real_t.close()
+
+        with ServiceClient(transport=_DropLoadResponseTransport()) as client:
+            with client.create_lora_training_client("ref-small", rank=4) as tc:
+                adam = AdamParams(learning_rate=0.02)
+                tc.forward_backward([_sample_datum()], "cross_entropy").result()
+                tc.optim_step(adam).result()
+                ckpt = tc.save_state("before-restore").result()
+                pre_epoch = tc.session_epoch
+
+                # Step forward once, then load_state whose HTTP response drops after commit!
+                tc.forward_backward([_sample_datum()], "cross_entropy").result()
+                tc.optim_step(adam).result()
+                with pytest.raises(TimeoutError):
+                    tc.load_state(ckpt.uri).result()
+                assert tc.session_epoch == pre_epoch
+
+                # Replaying same load_state with SAME key + pre_epoch returns cached restore result!
+                restored = tc.load_state(ckpt.uri).result()
+                assert restored.step == 1
+                assert restored.session_epoch > pre_epoch
+                assert tc.session_epoch == restored.session_epoch
+                assert tc.next_seq == 1
+
+                # Subsequent mutation in new epoch succeeds immediately!
+                fb = tc.forward_backward([_sample_datum()], "cross_entropy").result()
+                assert fb.step == 1
+
+
+def test_r3_4_multi_instance_shared_checkpoint_dir_does_not_wipe_pinned_blobs(tmp_path: Path):
+    """Required Test 4 (R3-4): Second server sharing checkpoint_dir skips startup blob sweep."""
+    shared_ckpts = tmp_path / "shared_ckpts"
+    with OperatorServiceServer(
+        checkpoint_dir=shared_ckpts,
+        max_inline_response_bytes=64,
+    ) as srv1:
+        t1 = HTTPServiceTransport(base_url=srv1.url, max_retries=0)
+        st_m, raw_m = t1.request(
+            "POST",
+            "/v1/models",
+            {"base_model": "ref-small", "lora_config": {"rank": 4}},
+        )
+        m_doc = parse_strict_json(raw_m)
+        st_fb, raw_fb = t1.request(
+            "POST",
+            f"/v1/models/{m_doc['model_id']}/forward_backward",
+            {"datums": [_sample_datum().to_dict()], "loss_fn": "cross_entropy"},
+            {
+                HEADER_IDEMPOTENCY_KEY: "srv1-pin",
+                HEADER_SEQ: "1",
+                HEADER_SESSION_EPOCH: str(m_doc["session_epoch"]),
+            },
+        )
+        assert st_fb == 200
+        pinned_sha = parse_strict_json(raw_fb)["result_sha256"]
+        blob_path = srv1._blob_dir / f"{pinned_sha}.bin"
+        assert blob_path.exists()
+
+        # Starting a second co-resident server on the SAME checkpoint_dir MUST NOT wipe blob_path!
+        with OperatorServiceServer(
+            checkpoint_dir=shared_ckpts,
+            max_inline_response_bytes=64,
+        ) as srv2:
+            assert blob_path.exists()
+            st_get, raw_get = t1.request("GET", f"/v1/blobs/sha256:{pinned_sha}")
+            assert st_get == 200
+            assert bytes_sha256(raw_get) == pinned_sha
+            assert srv2.url != srv1.url
+
+
+def test_r3_rpc_fence_lease_and_get_sampler(tmp_path: Path):
+    """Required Test 5: /rpc supports both get_sampler and fence_lease (with B2/N1 checks)."""
+    admin_tok = "rpc-admin-secret-token-2026"
+    with OperatorServiceServer(
+        checkpoint_dir=tmp_path / "ckpts_rpc_extra",
+        lease_id="rpc-lease-1",
+        fencing_token=10,
+        admin_token=admin_tok,
+    ) as srv:
+        t = HTTPServiceTransport(base_url=srv.url, max_retries=0)
+        lease_hdrs = {
+            HEADER_NLPROP_LEASE_ID: "rpc-lease-1",
+            HEADER_NLPROP_FENCING_TOKEN: "10",
+        }
+        st_cs, raw_cs = t.request(
+            "POST",
+            "/rpc",
+            {
+                "method": "create_sampler",
+                "payload": {"base_model": "ref-small"},
+                "request_id": "cs-1",
+            },
+            lease_hdrs,
+        )
+        assert st_cs == 200
+        sampler_id = parse_strict_json(raw_cs)["result"]["sampler_id"]
+
+        # /rpc get_sampler returns 200 with sampler metadata.
+        st_gs, raw_gs = t.request(
+            "POST",
+            "/rpc",
+            {"method": "get_sampler", "payload": {"sampler_id": sampler_id}},
+            lease_hdrs,
+        )
+        assert st_gs == 200
+        gs_doc = parse_strict_json(raw_gs)
+        assert gs_doc["ok"] is True
+        assert gs_doc["result"]["sampler_id"] == sampler_id
+
+        # /rpc fence_lease without admin_token -> 403; with admin_token -> 200 and revokes lease!
+        st_f403, _ = t.request(
+            "POST",
+            "/rpc",
+            {"method": "fence_lease", "payload": {"revoke": True, "reason": "rpc-revoke"}},
+            lease_hdrs,
+        )
+        assert st_f403 == 403
+
+        st_f200, raw_f200 = t.request(
+            "POST",
+            "/rpc",
+            {"method": "fence_lease", "payload": {"revoke": True, "reason": "rpc-revoke"}},
+            {**lease_hdrs, "X-Nlop-Admin-Token": admin_tok},
+        )
+        assert st_f200 == 200
+        assert parse_strict_json(raw_f200)["result"]["lease"]["revoked"] is True
+
+        # Subsequent mutating /rpc call now fails closed with 409 lease_fenced!
+        st_after, raw_after = t.request(
+            "POST",
+            "/rpc",
+            {
+                "method": "create_model",
+                "payload": {"base_model": "ref-small", "lora_config": {"rank": 4}},
+                "request_id": "cm-after",
+            },
+            lease_hdrs,
+        )
+        assert st_after == 409
+        assert parse_strict_json(raw_after)["error"] == "lease_fenced"
+
 
 
 
