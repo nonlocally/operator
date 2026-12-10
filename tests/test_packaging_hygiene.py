@@ -93,6 +93,15 @@ def test_stdlib_operator_not_shadowed_and_pure_stdlib_import_boundary():
         "import nlop.node_lora.vllm_rust_client\n"
         "import nlop.node_lora.fsdp_sft\n"
         "import nlop.node_lora.fsdp_grpo\n"
+        "import nlop.propagator\n"
+        "import nlop.propagator.client\n"
+        "import nlop.propagator.session_transport\n"
+        "import nlop.propagator.reward_backend\n"
+        "import nlop.propagator.workflow_runner\n"
+        "import nlop.propagator.mux_handoff\n"
+        "import nlop.propagator.submit_cli\n"
+        "for name in nlop.propagator.__all__:\n"
+        "    assert getattr(nlop.propagator, name) is not None, f'Missing propagator export: {name}'\n"
         "assert nlop.RewardServer is nlop.rewards.RewardServer\n"
         "assert nlop.RewardHTTPClient is nlop.rewards.RewardHTTPClient\n"
         "assert nlop.ControlProbe is nlop.rewards.ControlProbe\n"
@@ -115,6 +124,7 @@ def test_stdlib_operator_not_shadowed_and_pure_stdlib_import_boundary():
         "forbidden = {\n"
         "    'torch', 'transformers', 'peft', 'vllm', 'numpy', 'PIL',\n"
         "    'safetensors', 'wandb', 'scipy', 'pyarrow',\n"
+        "    'httpx', 'requests', 'pydantic', 'typer', 'fastapi',\n"
         "}\n"
         "loaded = forbidden & set(sys.modules)\n"
         "assert not loaded, f'Unexpected heavy imports: {loaded}'\n"
@@ -131,6 +141,7 @@ def test_stdlib_operator_not_shadowed_and_pure_stdlib_import_boundary():
         "nlop.rl_lora.vllm_train",
         "nlop.node_lora.fsdp_sft",
         "nlop.node_lora.fsdp_grpo",
+        "nlop.propagator.submit_cli",
     ):
         help_probe = (
             "import importlib, sys\n"
@@ -147,7 +158,14 @@ def test_stdlib_operator_not_shadowed_and_pure_stdlib_import_boundary():
         help_out = subprocess.check_output([sys.executable, "-c", help_probe], env=env, text=True)
         assert "HELP_OK" in help_out
 
-    for script_name in ("nlop-sft", "nlop-rl", "nlop-rl-vllm", "nlop-node-sft", "nlop-node-grpo"):
+    for script_name in (
+        "nlop-sft",
+        "nlop-rl",
+        "nlop-rl-vllm",
+        "nlop-node-sft",
+        "nlop-node-grpo",
+        "nlop-submit",
+    ):
         script_path = Path(sys.executable).with_name(script_name)
         assert script_path.exists(), f"Missing console entrypoint: {script_path}"
         res = subprocess.run(
@@ -187,6 +205,15 @@ def test_isolated_clean_env_without_torch_on_sys_path():
         "import nlop.node_lora.vllm_rust_client\n"
         "import nlop.node_lora.fsdp_sft\n"
         "import nlop.node_lora.fsdp_grpo\n"
+        "import nlop.propagator\n"
+        "import nlop.propagator.client\n"
+        "import nlop.propagator.session_transport\n"
+        "import nlop.propagator.reward_backend\n"
+        "import nlop.propagator.workflow_runner\n"
+        "import nlop.propagator.mux_handoff\n"
+        "import nlop.propagator.submit_cli\n"
+        "for name in nlop.propagator.__all__:\n"
+        "    assert getattr(nlop.propagator, name) is not None, f'Missing propagator export: {name}'\n"
         "assert nlop.CheckpointSafeR3 is nlop.rl_lora.r3.CheckpointSafeR3\n"
         "assert nlop.normalized_advantages is nlop.rl_lora.loss.normalized_advantages\n"
         "assert nlop.RewardServer is nlop.rewards.RewardServer\n"
@@ -235,6 +262,7 @@ def test_packaging_metadata_license_python_version_and_scripts():
         "nlop-rl-vllm": "nlop.rl_lora.vllm_train:main",
         "nlop-node-sft": "nlop.node_lora.fsdp_sft:main",
         "nlop-node-grpo": "nlop.node_lora.fsdp_grpo:main",
+        "nlop-submit": "nlop.propagator.submit_cli:main",
     }
     for script_name, target in expected_scripts.items():
         assert scripts.get(script_name) == target

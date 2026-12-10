@@ -32,6 +32,7 @@ nlop-rl = "nlop.rl_lora.train:main"
 nlop-rl-vllm = "nlop.rl_lora.vllm_train:main"
 nlop-node-sft = "nlop.node_lora.fsdp_sft:main"
 nlop-node-grpo = "nlop.node_lora.fsdp_grpo:main"
+nlop-submit = "nlop.propagator.submit_cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
