@@ -840,56 +840,82 @@ def _deserialize_optimizer_safetensors(
     return {"state": reconstructed_state, "param_groups": reconstructed_groups}
 
 
-def _snapshot_adapter_cpu(
+def _build_adapter_param_pairs(
     model: Any,
     trainable_params: Sequence[tuple[str, Any]],
-) -> dict[str, Any]:
-    """Snapshot current adapter weights as lightweight contiguous CPU tensors."""
+) -> list[tuple[str, Any]]:
+    """Precompute ``[(checkpoint_key, live_param), ...]`` ONCE at handle creation time.
+
+    Eliminates ``get_peft_model_state_dict`` / ``set_peft_model_state_dict`` from
+    all hot sampler-swap paths and passes ``save_embedding_layers=False`` so zero
+    HuggingFace Hub calls ever occur inside ``--network=none`` containers.
+    """
     peft_configs = getattr(model, "peft_config", None)
     if isinstance(peft_configs, Mapping) and peft_configs:
         import peft
 
         adapter_name = next(iter(peft_configs))
-        raw_sd = peft.get_peft_model_state_dict(model, adapter_name=adapter_name)
-        return {
-            str(name): tensor.detach().cpu().contiguous().clone()
-            for name, tensor in raw_sd.items()
+        raw_sd = peft.get_peft_model_state_dict(
+            model,
+            adapter_name=adapter_name,
+            save_embedding_layers=False,
+        )
+        all_named = list(trainable_params) if trainable_params else list(model.named_parameters())
+        by_ptr: dict[tuple[int, tuple[int, ...]], Any] = {
+            (int(p.data_ptr()), tuple(p.shape)): p for _, p in all_named
         }
+        by_stripped: dict[str, Any] = {
+            str(n).replace(f".{adapter_name}.", "."): p for n, p in all_named
+        }
+        pairs: list[tuple[str, Any]] = []
+        for raw_key, tensor in raw_sd.items():
+            key = str(raw_key)
+            param = by_ptr.get((int(tensor.data_ptr()), tuple(tensor.shape)))
+            if param is None:
+                param = by_stripped.get(key)
+            if param is None:
+                raise ServiceError(
+                    f"Unable to bind PEFT adapter tensor {key!r} to a live model parameter"
+                )
+            pairs.append((key, param))
+        return pairs
+    return [(str(name), param) for name, param in trainable_params]
+
+
+def _infer_target_modules_from_pairs(
+    adapter_param_pairs: Sequence[tuple[str, Any]],
+) -> tuple[str, ...]:
+    inferred = sorted(
+        {name.rsplit(".lora_", 1)[0] if ".lora_" in name else name for name, _ in adapter_param_pairs}
+    )
+    return tuple(inferred)
+
+
+def _snapshot_handle_adapter_cpu(handle: _SharedModelHandle) -> dict[str, Any]:
+    """Snapshot resident adapter weights directly from precomputed live parameters."""
     return {
-        str(name): param.detach().cpu().contiguous().clone()
-        for name, param in trainable_params
+        key: param.detach().cpu().contiguous().clone()
+        for key, param in handle.adapter_param_pairs
     }
 
 
 def _extract_adapter_state_and_config(
-    model: Any,
-    trainable_params: Sequence[tuple[str, Any]],
+    handle: _SharedModelHandle,
     lora_config: LoraConfig,
     *,
     bias: str = "none",
 ) -> tuple[dict[str, Any], dict[str, Any], bool]:
     """Return ``(adapter_state_dict_cpu, adapter_config_dict, is_peft_model)``."""
+    model = handle.model
+    adapter_sd = _snapshot_handle_adapter_cpu(handle)
     peft_configs = getattr(model, "peft_config", None)
     if isinstance(peft_configs, Mapping) and peft_configs:
-        import peft
-
         adapter_name = next(iter(peft_configs))
-        raw_sd = peft.get_peft_model_state_dict(model, adapter_name=adapter_name)
-        adapter_sd = {
-            str(name): tensor.detach().cpu().contiguous().clone()
-            for name, tensor in raw_sd.items()
-        }
         cfg = normalize_json_value(peft_configs[adapter_name].to_dict())
         cfg["inference_mode"] = True
         return adapter_sd, cfg, True
 
-    adapter_sd = {
-        str(name): param.detach().cpu().contiguous().clone()
-        for name, param in trainable_params
-    }
-    inferred_targets = sorted(
-        {name.rsplit(".lora_", 1)[0] if ".lora_" in name else name for name in adapter_sd}
-    )
+    inferred_targets = list(_infer_target_modules_from_pairs(handle.adapter_param_pairs))
     alpha_val = (
         float(lora_config.alpha) if lora_config.alpha is not None else float(2 * lora_config.rank)
     )
@@ -910,64 +936,65 @@ def _extract_adapter_state_and_config(
     return adapter_sd, cfg, False
 
 
-def _adapter_shapes_match_model(
-    model: Any,
-    trainable_params: Sequence[tuple[str, Any]],
+def _adapter_shapes_match_handle(
+    handle: _SharedModelHandle,
     loaded_tensors: Mapping[str, Any],
 ) -> bool:
-    peft_configs = getattr(model, "peft_config", None)
-    if isinstance(peft_configs, Mapping) and peft_configs:
-        import peft
-
-        adapter_name = next(iter(peft_configs))
-        current = peft.get_peft_model_state_dict(model, adapter_name=adapter_name)
-        return set(loaded_tensors) == set(current) and all(
-            tensor.shape == current[key].shape for key, tensor in loaded_tensors.items()
-        )
-    named = dict(trainable_params)
-    return set(loaded_tensors) == set(named) and all(
-        tensor.shape == named[key].shape for key, tensor in loaded_tensors.items()
+    pairs = handle.adapter_param_pairs
+    if len(loaded_tensors) != len(pairs):
+        return False
+    return all(
+        key in loaded_tensors and loaded_tensors[key].shape == param.shape
+        for key, param in pairs
     )
 
 
-def _apply_verified_adapter_weights(
+def _copy_adapter_tensors_into_handle(
     torch: Any,
-    model: Any,
-    trainable_params: Sequence[tuple[str, Any]],
+    handle: _SharedModelHandle,
     loaded_tensors: Mapping[str, Any],
 ) -> None:
-    """Validate and copy verified adapter tensors onto ``model`` atomically."""
-    peft_configs = getattr(model, "peft_config", None)
-    if isinstance(peft_configs, Mapping) and peft_configs:
-        import peft
-
-        adapter_name = next(iter(peft_configs))
-        current = peft.get_peft_model_state_dict(model, adapter_name=adapter_name)
-        if set(loaded_tensors) != set(current):
-            raise CheckpointIntegrityError("Adapter tensor keys differ from the live PEFT model")
-        for key, tensor in loaded_tensors.items():
-            if tensor.shape != current[key].shape:
-                raise CheckpointIntegrityError(
-                    f"Adapter tensor shape mismatch for {key!r}: "
-                    f"{tuple(tensor.shape)} vs {tuple(current[key].shape)}"
-                )
-        peft.set_peft_model_state_dict(model, dict(loaded_tensors), adapter_name=adapter_name)
-        return
-
-    named = dict(trainable_params)
-    if set(loaded_tensors) != set(named):
+    """Validate keys/shapes and copy verified adapter tensors directly into live parameters."""
+    pairs = handle.adapter_param_pairs
+    expected_keys = {key for key, _ in pairs}
+    if set(loaded_tensors) != expected_keys:
         raise CheckpointIntegrityError(
-            "Adapter tensor keys differ from live model trainable parameters"
+            "Adapter tensor keys differ from live model adapter parameters"
         )
-    for name, tensor in loaded_tensors.items():
-        if tensor.shape != named[name].shape:
+    for key, param in pairs:
+        tensor = loaded_tensors[key]
+        if tensor.shape != param.shape:
             raise CheckpointIntegrityError(
-                f"Adapter tensor shape mismatch for {name!r}: "
-                f"{tuple(tensor.shape)} vs {tuple(named[name].shape)}"
+                f"Adapter tensor shape mismatch for {key!r}: "
+                f"{tuple(tensor.shape)} vs {tuple(param.shape)}"
             )
     with torch.no_grad():
-        for name, param in trainable_params:
-            param.copy_(loaded_tensors[name].to(device=param.device, dtype=param.dtype))
+        for key, param in pairs:
+            param.copy_(loaded_tensors[key].to(device=param.device, dtype=param.dtype))
+
+
+def _load_config_keys_match(
+    handle_key: tuple[Any, ...],
+    req_key: tuple[Any, ...],
+) -> bool:
+    """Compare full 10-field load_config_key with float tolerance on lora_alpha."""
+    # (base_model, revision, model_family, fp8_mode, attn_implementation,
+    #  dtype, device, lora_targets, lora_rank, lora_alpha)
+    if len(handle_key) != 10 or len(req_key) != 10:
+        return False
+    # base_model, revision, model_family, fp8_mode, attn_implementation, dtype, device
+    if handle_key[:7] != req_key[:7]:
+        return False
+    h_targets, h_rank, h_alpha = handle_key[7], handle_key[8], handle_key[9]
+    r_targets, r_rank, r_alpha = req_key[7], req_key[8], req_key[9]
+    if r_targets is not None and h_targets != r_targets:
+        return False
+    if r_rank is not None and h_rank != r_rank:
+        return False
+    if r_alpha is not None and h_alpha is not None:
+        if not math.isclose(float(h_alpha), float(r_alpha), rel_tol=1e-6, abs_tol=1e-9):
+            return False
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -984,6 +1011,8 @@ class _SharedModelHandle:
     model: Any
     tokenizer: Any
     trainable_params: list[tuple[str, Any]]
+    adapter_param_pairs: list[tuple[str, Any]]
+    load_config_key: tuple[Any, ...]
     family: ModelFamilyAdapter | None
     moe_layout: MoERoutingLayout | None
     r3: CheckpointSafeR3 | None
@@ -991,9 +1020,13 @@ class _SharedModelHandle:
     is_custom_factory: bool
     lora_alpha: float | None = None
     router_predicate: Callable[[str, Any], bool] | None = None
+    resident_owner_model_id: str | None = None
+    resident_weight_version: int | None = None
+    swap_copy_count: int = 0
     lock: threading.RLock = field(default_factory=threading.RLock)
     refcount: int = 1
     destroyed: bool = False
+    poisoned: bool = False
 
 
 @dataclass
@@ -1007,6 +1040,10 @@ class _TorchModelSlot:
     handle: _SharedModelHandle | None
     optimizer: Any
     gradient_checkpointing_active: bool
+    revision: str | None = None
+    resolved_fp8_mode: str = "auto"
+    resolved_attn_implementation: str = "auto"
+    resolved_dtype: str = "torch.float32"
     step: int = 0
     weight_version: int = 0
     accumulated_microbatches: int = 0
@@ -1063,6 +1100,7 @@ class _TorchSamplerSlot:
     handle: _SharedModelHandle | None = None
     adapter_cpu_state: dict[str, Any] | None = None
     use_disable_adapter: bool = False
+    exact_live_weights: bool = True
     vocab_size: int | None = None
     model_id: str | None = None
     checkpoint_uri: str | None = None
@@ -1254,13 +1292,23 @@ class TorchLoRAEngine:
     def _require_open_model_locked(self, slot: _TorchModelSlot) -> _SharedModelHandle:
         if slot.closed or slot.handle is None or slot.handle.destroyed:
             raise KeyError(f"Unknown model_id: {slot.model_id!r}")
+        if slot.handle.poisoned:
+            raise ServiceUnavailableError(
+                f"Model {slot.model_id!r} resident handle is poisoned after failed adapter restore; "
+                "close and recreate the model"
+            )
         return slot.handle
 
     def _require_open_sampler_locked(self, slot: _TorchSamplerSlot) -> None:
         if slot.closed:
             raise KeyError(f"Unknown sampler_id: {slot.sampler_id!r}")
-        if slot.mode == "colocated" and (slot.handle is None or slot.handle.destroyed):
-            raise KeyError(f"Unknown sampler_id: {slot.sampler_id!r}")
+        if slot.mode == "colocated":
+            if slot.handle is None or slot.handle.destroyed:
+                raise KeyError(f"Unknown sampler_id: {slot.sampler_id!r}")
+            if slot.handle.poisoned:
+                raise ServiceUnavailableError(
+                    f"Sampler {slot.sampler_id!r} resident handle is poisoned after failed adapter restore"
+                )
 
     def _destroy_handle(self, handle: _SharedModelHandle) -> None:
         """Destroy a resident model handle once its refcount reaches zero (caller holds handle.lock)."""
@@ -1276,6 +1324,7 @@ class TorchLoRAEngine:
         finally:
             handle.r3 = None
             handle.trainable_params = []
+            handle.adapter_param_pairs = []
             handle.model = None
             handle.tokenizer = None
             gc.collect()
@@ -1365,6 +1414,11 @@ class TorchLoRAEngine:
         )
         is_custom_factory = self._model_factory is not None
 
+        resolved_fp8_mode = fp8_mode
+        resolved_attn_impl = attn_implementation
+        resolved_dtype_str = str(self._resolve_torch_dtype(torch, device))
+        resolved_targets_tuple: tuple[str, ...] | None = None
+
         if self._model_factory is not None:
             built = self._model_factory(base_model, parsed_lora, device)
             if isinstance(built, Mapping):
@@ -1395,21 +1449,29 @@ class TorchLoRAEngine:
                     gradient_checkpointing_kwargs={"use_reentrant": False}
                 )
         else:
-            model, tokenizer, family, moe_layout, effective_r3_mode, use_gc = (
-                self._load_hf_peft_model(
-                    torch=torch,
-                    base_model=base_model,
-                    lora_config=parsed_lora,
-                    target_preset=target_preset,
-                    lora_bias=lora_bias,
-                    model_family=model_family,
-                    r3_mode=effective_r3_req,
-                    device=device,
-                    revision=revision,
-                    fp8_mode=fp8_mode,
-                    attn_implementation=attn_implementation,
-                    gradient_checkpointing=use_gc_pref,
-                )
+            (
+                model,
+                tokenizer,
+                family,
+                moe_layout,
+                effective_r3_mode,
+                use_gc,
+                resolved_fp8_mode,
+                resolved_attn_impl,
+                resolved_targets_tuple,
+            ) = self._load_hf_peft_model(
+                torch=torch,
+                base_model=base_model,
+                lora_config=parsed_lora,
+                target_preset=target_preset,
+                lora_bias=lora_bias,
+                model_family=model_family,
+                r3_mode=effective_r3_req,
+                device=device,
+                revision=revision,
+                fp8_mode=fp8_mode,
+                attn_implementation=attn_implementation,
+                gradient_checkpointing=use_gc_pref,
             )
 
         if effective_r3_mode == "replay" or use_gc:
@@ -1473,12 +1535,43 @@ class TorchLoRAEngine:
             r3_mode="replay" if effective_r3_mode == "replay" else "off",
         )
 
+        adapter_param_pairs = _build_adapter_param_pairs(model, trainable_params)
+        final_targets = (
+            resolved_targets_tuple
+            if resolved_targets_tuple is not None
+            else (
+                tuple(sorted(parsed_lora.target_modules))
+                if parsed_lora.target_modules
+                else _infer_target_modules_from_pairs(adapter_param_pairs)
+            )
+        )
+        resolved_alpha = (
+            float(parsed_lora.alpha)
+            if parsed_lora.alpha is not None
+            else float(2 * parsed_lora.rank)
+        )
+        resolved_family_name = family.name if family is not None else model_family
+        load_config_key = (
+            base_model,
+            revision,
+            resolved_family_name,
+            resolved_fp8_mode,
+            resolved_attn_impl,
+            resolved_dtype_str,
+            device,
+            final_targets,
+            int(parsed_lora.rank),
+            resolved_alpha,
+        )
+
         handle = _SharedModelHandle(
             base_model=base_model,
             device=device,
             model=model,
             tokenizer=tokenizer,
             trainable_params=trainable_params,
+            adapter_param_pairs=adapter_param_pairs,
+            load_config_key=load_config_key,
             family=family,
             moe_layout=(
                 moe_layout
@@ -1488,25 +1581,27 @@ class TorchLoRAEngine:
             r3=r3,
             vocab_size=_infer_vocab_size(model),
             is_custom_factory=is_custom_factory,
-            lora_alpha=(
-                float(parsed_lora.alpha)
-                if parsed_lora.alpha is not None
-                else float(2 * parsed_lora.rank)
-            ),
+            lora_alpha=resolved_alpha,
             router_predicate=router_pred,
+            resident_owner_model_id=model_id,
+            resident_weight_version=0,
             refcount=1,
         )
 
         slot = _TorchModelSlot(
             model_id=model_id,
             base_model=base_model,
-            model_family_name=family.name if family is not None else model_family,
+            model_family_name=resolved_family_name,
             r3_mode=effective_r3_mode,
             lora_config=final_lora,
             lora_bias=lora_bias,
             handle=handle,
             optimizer=optimizer,
             gradient_checkpointing_active=use_gc,
+            revision=revision,
+            resolved_fp8_mode=resolved_fp8_mode,
+            resolved_attn_implementation=resolved_attn_impl,
+            resolved_dtype=resolved_dtype_str,
             lock=handle.lock,
         )
 
@@ -1561,7 +1656,17 @@ class TorchLoRAEngine:
         fp8_mode: str,
         attn_implementation: str,
         gradient_checkpointing: bool | None,
-    ) -> tuple[Any, Any, ModelFamilyAdapter | None, MoERoutingLayout | None, str, bool]:
+    ) -> tuple[
+        Any,
+        Any,
+        ModelFamilyAdapter | None,
+        MoERoutingLayout | None,
+        str,
+        bool,
+        str,
+        str,
+        tuple[str, ...],
+    ]:
         import transformers
         from peft import LoraConfig as PeftLoraConfig
         from peft import get_peft_model
@@ -1661,7 +1766,17 @@ class TorchLoRAEngine:
 
         tokenizer = AutoTokenizer.from_pretrained(base_model, **cfg_kwargs)
         moe_layout = family.build_moe_layout(config) if family is not None else None
-        return model, tokenizer, family, moe_layout, effective_r3, use_gc
+        return (
+            model,
+            tokenizer,
+            family,
+            moe_layout,
+            effective_r3,
+            use_gc,
+            str(_resolved_fp8),
+            str(resolved_attn),
+            tuple(sorted(target_modules)),
+        )
 
     def _build_model_metadata(self, slot: _TorchModelSlot) -> ModelMetadata:
         trainable_count = sum(int(p.numel()) for _, p in slot.trainable_params)
@@ -2237,6 +2352,13 @@ class TorchLoRAEngine:
         kl_coef = _validate_finite_float(
             cfg.get("kl_coef", 0.0), "loss_fn_config.kl_coef", min_val=0.0
         )
+        if kl_coef > 0.0:
+            for idx_d, item in enumerate(prepared):
+                if item["ref_logprobs"] is None:
+                    raise ServiceValidationError(
+                        f"loss_fn_config.kl_coef={kl_coef} > 0 requires 'ref_logprobs' "
+                        f"in loss_fn_inputs for datum[{idx_d}]"
+                    )
         clip_epsilon = _validate_finite_float(
             cfg.get("clip_epsilon", 0.2),
             "loss_fn_config.clip_epsilon",
@@ -2848,6 +2970,8 @@ class TorchLoRAEngine:
             slot.has_pending_grads = False
             slot.step += 1
             slot.weight_version += 1
+            handle.resident_owner_model_id = slot.model_id
+            handle.resident_weight_version = slot.weight_version
 
             metrics = {
                 "step": float(slot.step),
@@ -2891,8 +3015,7 @@ class TorchLoRAEngine:
                     "Clear or apply pending gradients via optim_step() before save_state()"
                 )
             adapter_sd, adapter_cfg, is_peft = _extract_adapter_state_and_config(
-                handle.model,
-                handle.trainable_params,
+                handle,
                 slot.lora_config,
                 bias=slot.lora_bias,
             )
@@ -2942,6 +3065,8 @@ class TorchLoRAEngine:
                 "safetensors_only": True,
                 "engine": "torch",
                 "model_family": slot.model_family_name,
+                "r3_mode": slot.r3_mode,
+                "lora_config": slot.lora_config.to_dict(),
             }
             manifest = write_verified_checkpoint(
                 dest,
@@ -3041,6 +3166,32 @@ class TorchLoRAEngine:
                     f"Failed to load verified adapter_model.safetensors: {exc}"
                 ) from exc
 
+            saved_lora_raw = state_doc.get("lora_config")
+            if isinstance(saved_lora_raw, Mapping):
+                saved_lora = LoraConfig.from_dict(saved_lora_raw)
+                if saved_lora.rank != slot.lora_config.rank:
+                    raise CheckpointIntegrityError(
+                        f"Checkpoint LoRA rank {saved_lora.rank} != live rank {slot.lora_config.rank}"
+                    )
+                saved_alpha = (
+                    float(saved_lora.alpha)
+                    if saved_lora.alpha is not None
+                    else float(2 * saved_lora.rank)
+                )
+                live_alpha = (
+                    float(slot.lora_config.alpha)
+                    if slot.lora_config.alpha is not None
+                    else float(2 * slot.lora_config.rank)
+                )
+                if not math.isclose(saved_alpha, live_alpha, rel_tol=1e-9, abs_tol=1e-12):
+                    raise CheckpointIntegrityError(
+                        f"Checkpoint LoRA alpha {saved_alpha} != live alpha {live_alpha}"
+                    )
+                if saved_lora.target_modules != slot.lora_config.target_modules:
+                    raise CheckpointIntegrityError(
+                        "Checkpoint LoRA target_modules differ from live model"
+                    )
+
             saved_spec = state_doc.get("parameter_spec")
             if isinstance(saved_spec, list):
                 live_spec = [
@@ -3081,9 +3232,7 @@ class TorchLoRAEngine:
                         f"Optimizer state is incompatible with live optimizer: {exc}"
                     ) from exc
 
-            _apply_verified_adapter_weights(
-                torch, handle.model, handle.trainable_params, adapter_tensors
-            )
+            _copy_adapter_tensors_into_handle(torch, handle, adapter_tensors)
 
             restored_step = int(
                 state_doc.get("step", verified_manifest.get("step", 0))
@@ -3117,6 +3266,8 @@ class TorchLoRAEngine:
                 slot.step = restored_step
                 slot.weight_version += 1
 
+            handle.resident_owner_model_id = slot.model_id
+            handle.resident_weight_version = slot.weight_version
             slot.accumulated_microbatches = 0
             slot.has_pending_grads = False
             return self._build_model_metadata(slot)
@@ -3143,8 +3294,7 @@ class TorchLoRAEngine:
         with slot.lock:
             handle = self._require_open_model_locked(slot)
             adapter_sd, adapter_cfg, _is_peft = _extract_adapter_state_and_config(
-                handle.model,
-                handle.trainable_params,
+                handle,
                 slot.lora_config,
                 bias=slot.lora_bias,
             )
@@ -3152,6 +3302,10 @@ class TorchLoRAEngine:
                 bool(cast_bf16)
                 if cast_bf16 is not None
                 else (handle.device.startswith("cuda") and not handle.is_custom_factory)
+            )
+            exact_live_weights = (not use_bf16) or all(
+                (not tensor.is_floating_point()) or tensor.dtype == torch.bfloat16
+                for tensor in adapter_sd.values()
             )
             if use_bf16:
                 adapter_sd = {
@@ -3197,6 +3351,18 @@ class TorchLoRAEngine:
                 "weight_version": int(slot.weight_version),
                 "snapshot_index": int(slot.sampler_snapshot_count),
                 "lora_config": slot.lora_config.to_dict(),
+                "exact_live_weights": bool(exact_live_weights),
+                "load_config": {
+                    "base_model": slot.base_model,
+                    "revision": slot.revision,
+                    "model_family": slot.model_family_name,
+                    "fp8_mode": slot.resolved_fp8_mode,
+                    "attn_implementation": slot.resolved_attn_implementation,
+                    "dtype": slot.resolved_dtype,
+                    "lora_targets": list(handle.load_config_key[7]),
+                    "lora_rank": int(handle.load_config_key[8]),
+                    "lora_alpha": float(handle.load_config_key[9]),
+                },
                 "vllm_exported": vllm_exported,
                 "vllm_export_format": (
                     vllm_export_info.get("format") if vllm_export_info is not None else None
@@ -3251,20 +3417,15 @@ class TorchLoRAEngine:
     def _try_acquire_shared_handle(
         self,
         *,
-        base_model: str,
+        load_config_key: tuple[Any, ...],
         src_model_id: str | None,
         adapter_tensors: Mapping[str, Any] | None,
-        adapter_cfg: Mapping[str, Any] | None = None,
     ) -> tuple[_SharedModelHandle | None, bool]:
-        """Find a resident handle for ``base_model`` and increment refcount under ``self._lock``.
+        """Find a resident handle matching full ``load_config_key`` and increment refcount.
 
         Returns ``(handle, use_disable_adapter)``.
         """
-        req_alpha: float | None = None
-        if adapter_cfg is not None and adapter_cfg.get("lora_alpha") is not None:
-            with contextlib.suppress(TypeError, ValueError):
-                req_alpha = float(adapter_cfg["lora_alpha"])
-
+        base_model = load_config_key[0]
         with self._lock:
             candidates: list[_SharedModelHandle] = []
             if src_model_id is not None:
@@ -3274,6 +3435,7 @@ class TorchLoRAEngine:
                     and not mslot.closed
                     and mslot.handle is not None
                     and not mslot.handle.destroyed
+                    and not mslot.handle.poisoned
                     and mslot.base_model == base_model
                 ):
                     candidates.append(mslot.handle)
@@ -3282,6 +3444,7 @@ class TorchLoRAEngine:
                     not mslot.closed
                     and mslot.handle is not None
                     and not mslot.handle.destroyed
+                    and not mslot.handle.poisoned
                     and mslot.base_model == base_model
                     and mslot.handle not in candidates
                 ):
@@ -3292,22 +3455,17 @@ class TorchLoRAEngine:
                     and sslot.mode == "colocated"
                     and sslot.handle is not None
                     and not sslot.handle.destroyed
+                    and not sslot.handle.poisoned
                     and sslot.base_model == base_model
                     and sslot.handle not in candidates
                 ):
                     candidates.append(sslot.handle)
 
             for handle in candidates:
+                if not _load_config_keys_match(handle.load_config_key, load_config_key):
+                    continue
                 if adapter_tensors is not None:
-                    if (
-                        req_alpha is not None
-                        and handle.lora_alpha is not None
-                        and not math.isclose(req_alpha, handle.lora_alpha, rel_tol=1e-6, abs_tol=1e-9)
-                    ):
-                        continue
-                    if _adapter_shapes_match_model(
-                        handle.model, handle.trainable_params, adapter_tensors
-                    ):
+                    if _adapter_shapes_match_handle(handle, adapter_tensors):
                         handle.refcount += 1
                         return handle, False
                 else:
@@ -3465,10 +3623,20 @@ class TorchLoRAEngine:
         # Mode B: colocated PyTorch / HF sampler (shares resident base model whenever compatible!)
         torch = _require_torch()
         device = self._resolve_device(torch)
+        resolved_dtype_str = str(self._resolve_torch_dtype(torch, device))
         adapter_bytes: bytes | None = None
         adapter_cfg: dict[str, Any] | None = None
         adapter_cpu_tensors: dict[str, Any] | None = None
+        sampler_meta_doc: dict[str, Any] = {}
+        exact_live_weights = True
         if verified_contents is not None:
+            if "sampler_metadata.json" in verified_contents:
+                sampler_meta_doc = json_object(
+                    verified_contents["sampler_metadata.json"],
+                    "sampler_metadata.json",
+                    error_cls=CheckpointIntegrityError,
+                )
+                exact_live_weights = bool(sampler_meta_doc.get("exact_live_weights", True))
             if "adapter/adapter_model.safetensors" in verified_contents:
                 adapter_bytes = verified_contents["adapter/adapter_model.safetensors"]
                 adapter_cfg = json_object(
@@ -3498,11 +3666,62 @@ class TorchLoRAEngine:
                 str(k): t.detach().cpu().contiguous().clone() for k, t in raw_loaded.items()
             }
 
+        meta_lc = (
+            sampler_meta_doc.get("load_config")
+            if isinstance(sampler_meta_doc.get("load_config"), Mapping)
+            else {}
+        )
+        eff_revision = (
+            revision if revision is not None else meta_lc.get("revision")
+        )
+        eff_family = (
+            model_family
+            if model_family != "auto"
+            else str(meta_lc.get("model_family", "auto"))
+        )
+        eff_fp8_mode = (
+            fp8_mode
+            if fp8_mode != "auto"
+            else str(meta_lc.get("fp8_mode", "auto"))
+        )
+        eff_attn_impl = (
+            attn_implementation
+            if attn_implementation != "auto"
+            else str(meta_lc.get("attn_implementation", "auto"))
+        )
+        req_targets: tuple[str, ...] | None = None
+        if isinstance(meta_lc.get("lora_targets"), list):
+            req_targets = tuple(sorted(str(x) for x in meta_lc["lora_targets"]))
+        elif adapter_cfg is not None and isinstance(adapter_cfg.get("target_modules"), list):
+            req_targets = tuple(sorted(str(x) for x in adapter_cfg["target_modules"]))
+        req_rank: int | None = None
+        if meta_lc.get("lora_rank") is not None:
+            req_rank = int(meta_lc["lora_rank"])
+        elif adapter_cfg is not None and adapter_cfg.get("r") is not None:
+            req_rank = int(adapter_cfg["r"])
+        req_alpha: float | None = None
+        if meta_lc.get("lora_alpha") is not None:
+            req_alpha = float(meta_lc["lora_alpha"])
+        elif adapter_cfg is not None and adapter_cfg.get("lora_alpha") is not None:
+            req_alpha = float(adapter_cfg["lora_alpha"])
+
+        requested_load_key = (
+            base_model,
+            eff_revision,
+            eff_family,
+            eff_fp8_mode,
+            eff_attn_impl,
+            resolved_dtype_str,
+            device,
+            req_targets,
+            req_rank,
+            req_alpha,
+        )
+
         shared_handle, use_disable_adapter = self._try_acquire_shared_handle(
-            base_model=base_model,
+            load_config_key=requested_load_key,
             src_model_id=src_model_id,
             adapter_tensors=adapter_cpu_tensors,
-            adapter_cfg=adapter_cfg,
         )
 
         if shared_handle is not None:
@@ -3528,6 +3747,9 @@ class TorchLoRAEngine:
             family: ModelFamilyAdapter | None = None
             moe_layout: MoERoutingLayout | None = None
             router_pred = self._router_predicate
+            resolved_fp8_s = eff_fp8_mode
+            resolved_attn_s = eff_attn_impl
+            resolved_targets_s: tuple[str, ...] | None = None
 
             if self._model_factory is not None:
                 built = self._model_factory(base_model, parsed_lora, device)
@@ -3545,27 +3767,64 @@ class TorchLoRAEngine:
                     model = built
                 if hasattr(model, "to"):
                     model = model.to(device)
+                if eff_family != "auto" and family is None:
+                    family = resolve_model_family(eff_family)
             else:
-                model, tokenizer, family, moe_layout, _, _ = self._load_hf_peft_model(
+                (
+                    model,
+                    tokenizer,
+                    family,
+                    moe_layout,
+                    _,
+                    _,
+                    resolved_fp8_s,
+                    resolved_attn_s,
+                    resolved_targets_s,
+                ) = self._load_hf_peft_model(
                     torch=torch,
                     base_model=base_model,
                     lora_config=parsed_lora,
                     target_preset=target_preset,
                     lora_bias=lora_bias,
-                    model_family=model_family,
+                    model_family=eff_family,
                     r3_mode="off",
                     device=device,
-                    revision=revision,
-                    fp8_mode=fp8_mode,
-                    attn_implementation=attn_implementation,
+                    revision=eff_revision,
+                    fp8_mode=eff_fp8_mode,
+                    attn_implementation=eff_attn_impl,
                     gradient_checkpointing=False,
                 )
 
             trainable_params = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
-            if adapter_cpu_tensors is not None:
-                _apply_verified_adapter_weights(
-                    torch, model, trainable_params, adapter_cpu_tensors
+            adapter_param_pairs = _build_adapter_param_pairs(model, trainable_params)
+
+            final_targets_s = (
+                resolved_targets_s
+                if resolved_targets_s is not None
+                else (
+                    tuple(sorted(parsed_lora.target_modules))
+                    if parsed_lora.target_modules
+                    else _infer_target_modules_from_pairs(adapter_param_pairs)
                 )
+            )
+            resolved_alpha_s = (
+                float(parsed_lora.alpha)
+                if parsed_lora.alpha is not None
+                else float(2 * parsed_lora.rank)
+            )
+            resolved_family_s = family.name if family is not None else eff_family
+            sampler_load_key = (
+                base_model,
+                eff_revision,
+                resolved_family_s,
+                resolved_fp8_s,
+                resolved_attn_s,
+                resolved_dtype_str,
+                device,
+                final_targets_s,
+                int(parsed_lora.rank),
+                resolved_alpha_s,
+            )
 
             if hasattr(model, "eval"):
                 model.eval()
@@ -3596,19 +3855,21 @@ class TorchLoRAEngine:
                 model=model,
                 tokenizer=tokenizer,
                 trainable_params=trainable_params,
+                adapter_param_pairs=adapter_param_pairs,
+                load_config_key=sampler_load_key,
                 family=family,
                 moe_layout=moe_layout,
                 r3=r3,
                 vocab_size=_infer_vocab_size(model),
                 is_custom_factory=self._model_factory is not None,
-                lora_alpha=(
-                    float(parsed_lora.alpha)
-                    if parsed_lora.alpha is not None
-                    else float(2 * parsed_lora.rank)
-                ),
+                lora_alpha=resolved_alpha_s,
                 router_predicate=router_pred,
+                resident_owner_model_id=src_model_id,
+                resident_weight_version=src_weight_version if src_model_id is not None else None,
                 refcount=1,
             )
+            if adapter_cpu_tensors is not None:
+                _copy_adapter_tensors_into_handle(torch, handle, adapter_cpu_tensors)
 
         slot = _TorchSamplerSlot(
             sampler_id=sampler_id,
@@ -3619,6 +3880,7 @@ class TorchLoRAEngine:
             handle=handle,
             adapter_cpu_state=adapter_cpu_tensors,
             use_disable_adapter=use_disable_adapter,
+            exact_live_weights=exact_live_weights,
             vocab_size=handle.vocab_size,
             model_id=src_model_id,
             checkpoint_uri=src_uri,
@@ -3700,31 +3962,66 @@ class TorchLoRAEngine:
         torch: Any,
         slot: _TorchSamplerSlot,
     ):
-        """Temporarily swap sampler LoRA weights onto the shared resident base model."""
+        """Activate sampler LoRA weights onto the shared resident base model safely.
+
+        - N4 zero-copy fast path: skips snapshot/swap/restore completely when the
+          sampler's ``(model_id, weight_version)`` already matches the live
+          resident weights (on-policy sampling).
+        - N1 transactional swap & poison-on-restore-failure: snapshots live
+          weights BEFORE entering ``try:``, applies sampler weights INSIDE
+          ``try:``, restores in ``finally:``, and poisons ``handle`` if restore
+          itself fails so no silent weight corruption can ever occur.
+        """
         assert slot.handle is not None
         handle = slot.handle
+        if handle.poisoned:
+            raise ServiceUnavailableError(
+                f"Sampler {slot.sampler_id!r} resident handle is poisoned after failed adapter restore"
+            )
         was_training = bool(getattr(handle.model, "training", False))
+        needs_swap = False
+        if slot.adapter_cpu_state is not None:
+            is_resident_match = (
+                slot.exact_live_weights
+                and slot.model_id is not None
+                and handle.resident_owner_model_id == slot.model_id
+                and handle.resident_weight_version == slot.weight_version
+                and not slot.use_disable_adapter
+            )
+            needs_swap = not is_resident_match
+
         saved_adapter: dict[str, Any] | None = None
         disable_ctx: Any = contextlib.nullcontext()
-        if slot.adapter_cpu_state is not None:
-            saved_adapter = _snapshot_adapter_cpu(handle.model, handle.trainable_params)
-            _apply_verified_adapter_weights(
-                torch, handle.model, handle.trainable_params, slot.adapter_cpu_state
-            )
+        if needs_swap:
+            # Snapshot active resident weights FIRST, before modifying any tensor.
+            saved_adapter = _snapshot_handle_adapter_cpu(handle)
         elif slot.use_disable_adapter and hasattr(handle.model, "disable_adapter"):
             disable_ctx = handle.model.disable_adapter()
-        if hasattr(handle.model, "eval"):
-            handle.model.eval()
+
         try:
+            if needs_swap:
+                assert slot.adapter_cpu_state is not None
+                handle.swap_copy_count += 1
+                _copy_adapter_tensors_into_handle(torch, handle, slot.adapter_cpu_state)
+            if hasattr(handle.model, "eval"):
+                handle.model.eval()
             with disable_ctx:
                 yield handle
         finally:
+            restore_exc: BaseException | None = None
             if saved_adapter is not None:
-                _apply_verified_adapter_weights(
-                    torch, handle.model, handle.trainable_params, saved_adapter
-                )
-            if was_training and hasattr(handle.model, "train"):
+                try:
+                    _copy_adapter_tensors_into_handle(torch, handle, saved_adapter)
+                except BaseException as exc:
+                    handle.poisoned = True
+                    restore_exc = exc
+            if not handle.poisoned and was_training and hasattr(handle.model, "train"):
                 handle.model.train()
+            if restore_exc is not None:
+                raise ServiceUnavailableError(
+                    f"Failed to restore resident adapter weights ({restore_exc}); "
+                    "handle has been poisoned"
+                ) from restore_exc
 
     def sample(
         self,
@@ -3738,6 +4035,10 @@ class TorchLoRAEngine:
         prompt_tokens = _extract_prompt_tokens(prompt)
         n = _validate_positive_int(num_samples, "num_samples")
         params = _parse_sampling_params(sampling_params)
+        if params.logprobs_mode not in ("raw", "processed"):
+            raise ServiceValidationError(
+                f"Unsupported sampling_params.logprobs_mode: {params.logprobs_mode!r}"
+            )
 
         with slot.lock:
             self._require_open_sampler_locked(slot)
@@ -3767,6 +4068,10 @@ class TorchLoRAEngine:
         params: SamplingParams,
         include_prompt_logprobs: bool,
     ) -> SampleResponse:
+        if params.logprobs and params.logprobs_mode != "raw":
+            raise ServiceValidationError(
+                f"vLLM worker sampler only supports logprobs_mode='raw', got {params.logprobs_mode!r}"
+            )
         assert slot.vllm_url is not None
         body: dict[str, Any] = {
             "model": slot.vllm_model_name or slot.base_model,
@@ -3930,10 +4235,10 @@ class TorchLoRAEngine:
                         if not bool(torch.isfinite(next_logits).all()):
                             raise ServiceValidationError("Model produced non-finite sampling logits")
 
+                        raw_log_probs = next_logits.log_softmax(dim=-1)
                         if params.temperature == 0.0:
-                            log_probs = next_logits.log_softmax(dim=-1)
                             next_tok = int(torch.argmax(next_logits).item())
-                            tok_lp = float(log_probs[next_tok].item())
+                            tok_lp = float(raw_log_probs[next_tok].item())
                         else:
                             scaled = next_logits / float(params.temperature)
                             vocab = int(scaled.shape[-1])
@@ -3961,12 +4266,15 @@ class TorchLoRAEngine:
                                 filtered.scatter_(0, sorted_idx, sorted_logits)
                                 scaled = filtered
 
-                            log_probs = scaled.log_softmax(dim=-1)
-                            probs_cpu = log_probs.exp().detach().cpu()
+                            proc_log_probs = scaled.log_softmax(dim=-1)
+                            probs_cpu = proc_log_probs.exp().detach().cpu()
                             next_tok = int(
                                 torch.multinomial(probs_cpu, num_samples=1, generator=gen).item()
                             )
-                            tok_lp = float(log_probs[next_tok].item())
+                            if params.logprobs_mode == "raw":
+                                tok_lp = float(raw_log_probs[next_tok].item())
+                            else:
+                                tok_lp = float(proc_log_probs[next_tok].item())
 
                         generated.append(next_tok)
                         gen_logprobs.append(tok_lp)
