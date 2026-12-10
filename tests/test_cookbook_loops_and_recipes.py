@@ -498,6 +498,24 @@ def test_rl_loop_skips_ref_logprobs_on_zero_advantage_trajectories():
     assert history[0].num_datums == 2
     assert len(ref_sampler.logprob_calls) == 2
 
+    # _attach_reference_logprobs also supports per-token advantage sequences without TypeError
+    from nlop.cookbook.rl_loop import _attach_reference_logprobs
+
+    ref_sampler_pt = _StubSamplingClient(
+        completion_fn=lambda _p, _i, _sp: FallbackSampledSequence(tokens=(20,), logprobs=(-0.2,))
+    )
+    prompt = make_model_input((10, 11))
+    t_zero = Trajectory((Transition(prompt, (20, 21), (-0.1, -0.2), 0.0, True),))
+    t_nonzero = Trajectory((Transition(prompt, (22, 23), (-0.1, -0.2), 0.0, True),))
+    updated = _attach_reference_logprobs(
+        [TrajectoryGroup((t_zero, t_nonzero))],
+        ref_sampler_pt,
+        advantages=[[[0.0, 0.0], [0.0, 0.25]]],
+    )
+    assert len(ref_sampler_pt.logprob_calls) == 1
+    assert updated[0].trajectories[0].transitions[0].action_ref_logprobs is None
+    assert updated[0].trajectories[1].transitions[0].action_ref_logprobs is not None
+
 
 class _ToyEnv:
     def __init__(self, prompt_tokens: tuple[int, ...]) -> None:

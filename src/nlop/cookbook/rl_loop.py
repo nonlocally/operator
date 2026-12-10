@@ -647,11 +647,18 @@ def _build_rl_loss_fn_config(config: RLConfig) -> dict[str, Any]:
     return cfg
 
 
+def _is_zero_advantage(adv: float | Sequence[float]) -> bool:
+    """Return True when a scalar or per-token advantage is identically zero."""
+    if isinstance(adv, Sequence) and not isinstance(adv, (str, bytes, bytearray)):
+        return all(_validate_finite_float(a, "token_advantage") == 0.0 for a in adv)
+    return _validate_finite_float(adv, "trajectory_advantage") == 0.0
+
+
 def _attach_reference_logprobs(
     groups: Sequence[TrajectoryGroup],
     ref_sampling_client: SamplingClientProtocol,
     *,
-    advantages: Sequence[Sequence[float]] | None = None,
+    advantages: Sequence[Sequence[float | Sequence[float]]] | None = None,
     timeout: float | None = None,
 ) -> list[TrajectoryGroup]:
     """Score non-zero-advantage trajectories under ``ref_sampling_client`` for ``ref_logprobs``."""
@@ -659,7 +666,7 @@ def _attach_reference_logprobs(
     for g_idx, group in enumerate(groups):
         group_advs = advantages[g_idx] if advantages is not None else None
         for t_idx, traj in enumerate(group.trajectories):
-            if group_advs is not None and float(group_advs[t_idx]) == 0.0:
+            if group_advs is not None and _is_zero_advantage(group_advs[t_idx]):
                 continue
             for tr_idx, tr in enumerate(traj.transitions):
                 if not tr.action_tokens:
