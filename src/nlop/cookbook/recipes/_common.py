@@ -156,7 +156,11 @@ def _read_env_secret(env_name: str | None) -> str | None:
 
 
 @contextlib.contextmanager
-def open_service_client(args: argparse.Namespace) -> Iterator[Any]:
+def open_service_client(
+    args: argparse.Namespace,
+    *,
+    tokenizer: TokenizerProtocol | None = None,
+) -> Iterator[Any]:
     """Open an ``nlop.service.ServiceClient`` over TCP, UDS, Propagator session, or CPU server."""
     try:
         service_client_mod = importlib.import_module("nlop.service.client")
@@ -195,12 +199,23 @@ def open_service_client(args: argparse.Namespace) -> Iterator[Any]:
         server_mod = importlib.import_module("nlop.service.server")
         engine_mod = importlib.import_module("nlop.service.engine_base")
         tok_spec = str(getattr(args, "tokenizer", "reference")).strip().lower()
-        vocab_size = (
-            ByteLevelReferenceTokenizer().vocab_size
-            if tok_spec in ("reference", "byte", "byte-level", "byte_level")
-            else 256
-        )
-        engine = engine_mod.ReferenceCPUEngine(vocab_size=vocab_size)
+        is_ref_tok = tok_spec in ("reference", "byte", "byte-level", "byte_level")
+        if tokenizer is not None:
+            raw_vocab = getattr(tokenizer, "vocab_size", None)
+            if isinstance(raw_vocab, bool) or not isinstance(raw_vocab, int) or raw_vocab < 4:
+                raise ValueError(
+                    "--in-process-reference requires a tokenizer with integer vocab_size >= 4"
+                )
+            vocab_size = raw_vocab
+        elif is_ref_tok:
+            vocab_size = ByteLevelReferenceTokenizer().vocab_size
+        else:
+            raise ValueError(
+                f"--in-process-reference does not support external tokenizer {args.tokenizer!r}; "
+                "pass --tokenizer reference for ReferenceCPUEngine or connect to a real service "
+                "via --service-url / --uds-path / --propagator-url."
+            )
+        engine = engine_mod.ReferenceCPUEngine(vocab_size=vocab_size, strict_vocab=True)
         out_dir = getattr(args, "output_dir", None)
         with contextlib.ExitStack() as stack:
             if out_dir is not None:

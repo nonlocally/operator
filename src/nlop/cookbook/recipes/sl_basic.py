@@ -146,7 +146,7 @@ def run_recipe(
             eval_dataset=eval_rows or None,
         )
 
-    with open_service_client(args) as service_client:
+    with open_service_client(args, tokenizer=tok) as service_client:
         with create_training_client_from_args(service_client, args) as client:
             return run_supervised_loop(
                 client,

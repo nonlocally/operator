@@ -142,7 +142,7 @@ def run_recipe(
             reference_client=reference_client,
         )
 
-    with open_service_client(args) as service_client:
+    with open_service_client(args, tokenizer=tok) as service_client:
         with create_training_client_from_args(service_client, args) as client:
             return run_dpo_loop(
                 client,

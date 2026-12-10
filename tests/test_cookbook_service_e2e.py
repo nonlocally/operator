@@ -293,12 +293,15 @@ def test_e2e_uds_rl_loop_with_reward_backend_group_builder_and_r3(tmp_path: Path
                 ),
             )
             assert len(history) == 2
-            assert any(m.optimizer_stepped for m in history)
-            stepped = [m for m in history if m.optimizer_stepped]
-            for m in stepped:
+            assert all(m.optimizer_stepped for m in history)
+            for m in history:
                 assert m.loss is not None and math.isfinite(m.loss)
                 assert m.extra_metrics.get("r3_replay_applied") == 1.0
                 assert m.extra_metrics.get("r3_expert_match_rate", 0.0) > 0.0
+            # Step 0 equals frozen ref (KL ~ 0); after step 0 updates weights, step 1 MUST have
+            # strictly positive K3 KL against the frozen step-0 reference policy!
+            assert history[0].extra_metrics.get("kl_penalty", -1.0) == pytest.approx(0.0, abs=1e-9)
+            assert history[1].extra_metrics.get("kl_penalty", 0.0) > 0.0
             assert history[-1].checkpoint_uri is not None
 
             # Verify fail-closed RewardMeasurementFault leaves server step completely unchanged
@@ -502,10 +505,20 @@ def test_e2e_uds_recipes_run_live_without_mocks(tmp_path: Path):
             "--lora-rank",
             "4",
             "--max-steps",
-            "1",
+            "2",
             "--batch-size",
             "2",
         ]
     )
     inproc_hist = sl_basic.run_recipe(inproc_args)
-    assert len(inproc_hist) == 1 and math.isfinite(inproc_hist[0].loss)
+    assert len(inproc_hist) == 2 and all(m.learning_rate > 0.0 for m in inproc_hist)
+
+    # Non-reference tokenizer with --in-process-reference must fail cleanly
+    from nlop.cookbook.recipes._common import open_service_client
+
+    bad_inproc_args = sl_basic.build_parser().parse_args(
+        ["--in-process-reference", "--tokenizer", "some-external-hf-model"]
+    )
+    with pytest.raises(ValueError, match="does not support external tokenizer"):
+        with open_service_client(bad_inproc_args):
+            pass

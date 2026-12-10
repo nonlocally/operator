@@ -19,6 +19,7 @@ from nlop.cookbook._protocols import (
     FallbackSampledSequence,
     FallbackSampleResponse,
     ImmediateFuture,
+    extract_metrics_and_loss,
     make_model_input,
 )
 from nlop.cookbook.env import (
@@ -223,17 +224,48 @@ def test_immediate_future_sync_and_async():
     assert asyncio.run(_await_future()) == 123
 
 
+def test_extract_metrics_and_loss_keys_and_fail_closed():
+    import types
+
+    # Top-level and nested loss:sum / loss:mean work across both dict and object responses
+    loss1, m1 = extract_metrics_and_loss({"loss:sum": 2.5})
+    assert loss1 == pytest.approx(2.5) and m1["loss"] == pytest.approx(2.5)
+
+    loss2, m2 = extract_metrics_and_loss({"metrics": {"loss:sum": 3.75, "tokens": 10.0}})
+    assert loss2 == pytest.approx(3.75) and m2["tokens"] == 10.0
+
+    loss3, _ = extract_metrics_and_loss(
+        types.SimpleNamespace(metrics={"loss:mean": 0.42}, loss_fn_outputs=())
+    )
+    assert loss3 == pytest.approx(0.42)
+
+    # Missing loss MUST raise ValueError (never silently return 0.0)
+    with pytest.raises(ValueError, match="missing a finite scalar loss"):
+        extract_metrics_and_loss({})
+    with pytest.raises(ValueError, match="missing a finite scalar loss"):
+        extract_metrics_and_loss({"metrics": {"grad_norm": 1.0}})
+    with pytest.raises(ValueError, match="missing a finite scalar loss"):
+        extract_metrics_and_loss(types.SimpleNamespace(metrics={"grad_norm": 1.0}))
+
+
 def test_cosine_lr_schedule_and_validation():
     assert cosine_lr_schedule(0, total_steps=1, base_lr=1e-4) == 1e-4
-    # Linear warmup 2 steps -> peak -> cosine decay to min_lr
+    # Linear warmup 2 steps -> peak -> strictly decreasing cosine decay staying > min_lr
     lrs = [
         cosine_lr_schedule(s, total_steps=6, base_lr=1e-3, min_lr=1e-4, warmup_steps=2)
         for s in range(6)
     ]
     assert math.isclose(lrs[0], 5e-4)
     assert math.isclose(lrs[1], 1e-3)
-    assert lrs[1] > lrs[2] > lrs[3] > lrs[4] > lrs[5]
-    assert math.isclose(lrs[-1], 1e-4)
+    assert lrs[1] > lrs[2] > lrs[3] > lrs[4] > lrs[5] > 1e-4
+
+    # 2-step run with min_lr=0.0 MUST have strictly positive LR on EVERY step
+    for warmup in (0, 1):
+        two_step = [
+            cosine_lr_schedule(s, total_steps=2, base_lr=1e-3, min_lr=0.0, warmup_steps=warmup)
+            for s in range(2)
+        ]
+        assert all(val > 0.0 for val in two_step), f"zero lr in 2-step schedule: {two_step}"
 
     with pytest.raises(ValueError):
         cosine_lr_schedule(0, total_steps=5, base_lr=-1e-4)
@@ -528,9 +560,13 @@ def test_rl_loop_all_loss_fns_and_r3_replay(loss_fn: str, tmp_path: Path):
     assert client.fb_calls[0]["loss_fn"] == loss_fn
     assert client.fb_calls[0]["loss_fn_config"]["r3_mode"] == "replay"
     assert all("routed_experts" in d.loss_fn_inputs for d in client.fb_calls[0]["data"])
+    # kl_coef=0.02 > 0 MUST snapshot frozen step-0 reference and attach ref_logprobs on every datum
+    assert client.sampler_snapshots[0] == "ref-step-0"
+    assert all("ref_logprobs" in d.loss_fn_inputs for d in client.fb_calls[0]["data"])
+    assert len(captured_samplers[0].logprob_calls) > 0
     assert all(
         c["sampling_params"].return_routed_experts is True
-        for sc in captured_samplers
+        for sc in captured_samplers[1:]
         for c in sc.sample_calls
     )
     assert (log_dir / "metrics.jsonl").exists()
@@ -953,19 +989,21 @@ def test_recipes_end_to_end_with_stub_clients(tmp_path: Path):
     ver_backend.close()
     assert len(ver_hist) == 1 and ver_hist[0].mean_reward == pytest.approx(0.5)
 
-    # build_verifier_backend validation: HTTP URL builds RewardHTTPClient, missing flags raises ValueError
+    # build_verifier_backend validation: backend-specific default timeouts (120s HTTP, 600s spool, 300s Propagator)
     http_backend = rl_verifier.build_verifier_backend(
         rl_verifier.build_parser().parse_args(
             ["--tasks-jsonl", str(ver_tasks), "--reward-url", "http://127.0.0.1:8787"]
         )
     )
     assert hasattr(http_backend, "score_batch")
+    assert http_backend.config.timeout_seconds == 120.0
     spool_backend = rl_verifier.build_verifier_backend(
         rl_verifier.build_parser().parse_args(
             ["--tasks-jsonl", str(ver_tasks), "--spool-dir", str(tmp_path / "spool")]
         )
     )
     assert hasattr(spool_backend, "score_batch")
+    assert spool_backend.timeout_seconds == 600.0
     with pytest.raises(ValueError, match="Specify one verifier backend"):
         rl_verifier.build_verifier_backend(ver_args)
 
@@ -1015,6 +1053,7 @@ def test_recipes_end_to_end_with_stub_clients(tmp_path: Path):
         assert captured_prop["base_url"] == "http://127.0.0.1:9000"
         assert captured_prop["config"]["image"] == "python-sci-cpu"
         assert captured_prop["config"]["command"] == ("python", "-m", "my_verifier", "--strict")
+        assert captured_prop["config"]["timeout_s"] == 300.0
 
         # Also works with --propagator-image + --verifier-cmd
         prop_args2 = rl_verifier.build_parser().parse_args(

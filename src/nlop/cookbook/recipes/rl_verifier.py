@@ -58,13 +58,14 @@ def load_verifier_tasks(tasks_jsonl: Path | str) -> list[dict[str, Any]]:
 
 def build_verifier_backend(args: argparse.Namespace) -> RewardBackend:
     """Build a fail-closed ``RewardBackend`` from HTTP, spool, or Propagator container flags."""
+    explicit_timeout = getattr(args, "reward_timeout", None)
     if getattr(args, "reward_url", None):
         return build_reward_backend(
             "http",
             base_url=args.reward_url,
             auth_token_env=getattr(args, "reward_auth_token_env", None),
             allow_non_loopback=bool(getattr(args, "reward_allow_non_loopback", False)),
-            timeout_seconds=float(getattr(args, "reward_timeout", 120.0)),
+            timeout_seconds=float(explicit_timeout) if explicit_timeout is not None else 120.0,
             expected_evaluator_identity=getattr(args, "expected_evaluator_identity", None),
         )
 
@@ -72,7 +73,7 @@ def build_verifier_backend(args: argparse.Namespace) -> RewardBackend:
         return build_reward_backend(
             "spool",
             spool_dir=args.spool_dir,
-            timeout_seconds=float(getattr(args, "reward_timeout", 600.0)),
+            timeout_seconds=float(explicit_timeout) if explicit_timeout is not None else 600.0,
             expected_evaluator_identity=getattr(args, "expected_evaluator_identity", None),
         )
 
@@ -109,7 +110,7 @@ def build_verifier_backend(args: argparse.Namespace) -> RewardBackend:
             data_classification=getattr(
                 args, "verifier_data_classification", "mit_low_risk_research"
             ),
-            timeout_s=float(getattr(args, "reward_timeout", 300.0)),
+            timeout_s=float(explicit_timeout) if explicit_timeout is not None else 300.0,
             expected_evaluator_identity=getattr(args, "expected_evaluator_identity", None),
         )
         return prop_mod.PropagatorRewardBackend(client=client, config=cfg)
@@ -201,7 +202,12 @@ def build_parser() -> argparse.ArgumentParser:
     ver.add_argument("--verifier-backend", default="podman-local")
     ver.add_argument("--verifier-trust-zone", default="lab-vetted")
     ver.add_argument("--verifier-data-classification", default="mit_low_risk_research")
-    ver.add_argument("--reward-timeout", type=float, default=120.0)
+    ver.add_argument(
+        "--reward-timeout",
+        type=float,
+        default=None,
+        help="Optional reward timeout in seconds (defaults: 120s HTTP, 600s spool, 300s Propagator).",
+    )
     ver.add_argument("--expected-evaluator-identity", default=None)
 
     rl = parser.add_argument_group("RL hyperparameters")
@@ -272,7 +278,7 @@ def run_recipe(
     try:
         if training_client is not None:
             return run_rl_loop(training_client, dataset, cfg)
-        with open_service_client(args) as service_client:
+        with open_service_client(args, tokenizer=tok) as service_client:
             with create_training_client_from_args(
                 service_client, args, r3_mode=args.r3_mode
             ) as client:

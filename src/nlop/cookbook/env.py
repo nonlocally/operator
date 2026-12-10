@@ -84,6 +84,7 @@ class Transition:
     routed_experts: Any = None
     stop_reason: str = "stop"
     routed_experts_blob_ref: str | None = None
+    action_ref_logprobs: tuple[float, ...] | None = None
 
     def __post_init__(self) -> None:
         toks = tuple(int(t) for t in self.action_tokens)
@@ -97,6 +98,17 @@ class Transition:
                     f"action_logprobs length ({len(lps)}) != action_tokens length ({len(toks)})"
                 )
             object.__setattr__(self, "action_logprobs", lps)
+        if self.action_ref_logprobs is not None:
+            ref_lps = tuple(
+                _validate_finite_float(lp, "action_ref_logprob")
+                for lp in self.action_ref_logprobs
+            )
+            if len(ref_lps) != len(toks):
+                raise ValueError(
+                    f"action_ref_logprobs length ({len(ref_lps)}) != "
+                    f"action_tokens length ({len(toks)})"
+                )
+            object.__setattr__(self, "action_ref_logprobs", ref_lps)
         object.__setattr__(self, "reward", _validate_finite_float(self.reward, "reward"))
         if not isinstance(self.episode_done, bool):
             raise ValueError("episode_done must be a boolean")

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from nlop.cookbook._protocols import (
+    SamplingClientProtocol,
     TrainingClientProtocol,
     extract_checkpoint_uri,
     extract_metrics_and_loss,
@@ -464,6 +465,15 @@ def trajectories_to_datums(
                     "advantages": make_tensor_data(advs_shifted, dtype="float32"),
                     "weights": make_tensor_data(weights_shifted, dtype="float32"),
                 }
+                if transition.action_ref_logprobs is not None:
+                    ref_action_lps = list(transition.action_ref_logprobs)
+                    if prompt_tokens:
+                        ref_lps_shifted = [0.0] * (len(prompt_tokens) - 1) + ref_action_lps
+                    else:
+                        ref_lps_shifted = ref_action_lps[1:]
+                    loss_inputs["ref_logprobs"] = make_tensor_data(
+                        ref_lps_shifted, dtype="float32"
+                    )
                 if include_routed_experts and transition.routed_experts is not None:
                     loss_inputs["routed_experts"] = _coerce_routed_experts_tensor(
                         transition.routed_experts,
@@ -637,20 +647,114 @@ def _build_rl_loss_fn_config(config: RLConfig) -> dict[str, Any]:
     return cfg
 
 
+def _attach_reference_logprobs(
+    groups: Sequence[TrajectoryGroup],
+    ref_sampling_client: SamplingClientProtocol,
+    *,
+    timeout: float | None = None,
+) -> list[TrajectoryGroup]:
+    """Score active trajectories under ``ref_sampling_client`` and populate ``action_ref_logprobs``."""
+    pending: list[tuple[int, int, int, int, int, Any]] = []
+    for g_idx, group in enumerate(groups):
+        for t_idx, traj in enumerate(group.trajectories):
+            for tr_idx, tr in enumerate(traj.transitions):
+                if not tr.action_tokens:
+                    continue
+                prompt_tokens = extract_model_input_tokens(tr.observation)
+                full_tokens = prompt_tokens + tr.action_tokens
+                if len(full_tokens) < 2:
+                    continue
+                fut = ref_sampling_client.compute_logprobs(make_model_input(full_tokens))
+                pending.append(
+                    (g_idx, t_idx, tr_idx, len(prompt_tokens), len(tr.action_tokens), fut)
+                )
+
+    ref_by_key: dict[tuple[int, int, int], tuple[float, ...]] = {}
+    for g_idx, t_idx, tr_idx, p_len, a_len, fut in pending:
+        raw_lps = resolve_future(fut, timeout=timeout)
+        full_len = p_len + a_len
+        if len(raw_lps) == full_len:
+            action_slice = raw_lps[p_len:full_len]
+        elif len(raw_lps) == full_len - 1 and p_len >= 1:
+            action_slice = raw_lps[p_len - 1 : full_len - 1]
+        else:
+            raise ValueError(
+                f"ref_sampling_client.compute_logprobs returned {len(raw_lps)} entries "
+                f"for sequence length {full_len}"
+            )
+        cleaned: list[float] = []
+        for idx, lp in enumerate(action_slice):
+            if lp is None:
+                if p_len == 0 and idx == 0:
+                    cleaned.append(0.0)
+                    continue
+                raise ValueError(
+                    f"ref_sampling_client.compute_logprobs returned None at action token {idx}"
+                )
+            cleaned.append(_validate_finite_float(lp, f"ref_logprob[{idx}]"))
+        ref_by_key[(g_idx, t_idx, tr_idx)] = tuple(cleaned)
+
+    updated_groups: list[TrajectoryGroup] = []
+    for g_idx, group in enumerate(groups):
+        updated_trajs: list[Trajectory] = []
+        for t_idx, traj in enumerate(group.trajectories):
+            updated_trs: list[Transition] = []
+            for tr_idx, tr in enumerate(traj.transitions):
+                ref_lps = ref_by_key.get((g_idx, t_idx, tr_idx))
+                if ref_lps is None:
+                    updated_trs.append(tr)
+                else:
+                    updated_trs.append(
+                        Transition(
+                            observation=tr.observation,
+                            action_tokens=tr.action_tokens,
+                            action_logprobs=tr.action_logprobs,
+                            reward=tr.reward,
+                            episode_done=tr.episode_done,
+                            metrics=tr.metrics,
+                            routed_experts=tr.routed_experts,
+                            stop_reason=tr.stop_reason,
+                            routed_experts_blob_ref=tr.routed_experts_blob_ref,
+                            action_ref_logprobs=ref_lps,
+                        )
+                    )
+            updated_trajs.append(
+                Trajectory(
+                    transitions=tuple(updated_trs),
+                    final_observation=traj.final_observation,
+                )
+            )
+        updated_groups.append(
+            TrajectoryGroup(
+                trajectories=tuple(updated_trajs),
+                final_rewards=group.final_rewards,
+                metrics=group.metrics,
+                per_trajectory_metrics=group.per_trajectory_metrics,
+                group_id=group.group_id,
+            )
+        )
+    return updated_groups
+
+
 def run_rl_loop(
     training_client: TrainingClientProtocol,
     dataset: RLDataset,
     config: RLConfig,
+    *,
+    ref_sampling_client: SamplingClientProtocol | None = None,
 ) -> list[RLStepMetrics]:
     """Run online group-relative RL loop over ``dataset`` via ``training_client``.
 
     Loop per step:
-      1. Publish latest policy weights and obtain a ``SamplingClient``.
-      2. Execute concurrent group rollouts and batch-score rewards (fail-closed on
+      1. When ``kl_coef > 0``, snapshot the frozen initial step-0 reference policy
+         (unless ``ref_sampling_client`` is provided) for true K3 KL regularization.
+      2. Publish latest policy weights and obtain a ``SamplingClient``.
+      3. Execute concurrent group rollouts and batch-score rewards (fail-closed on
          ``RewardMeasurementFault`` / ``RewardSourceError``; NEVER convert faults to ``0.0``).
-      3. Compute group advantages (skipping zero-variance groups cleanly).
-      4. Build shifted RL ``Datum``s and run ``forward_backward`` + ``optim_step``.
-      5. Save periodic state/sampler checkpoints and append atomic JSONL metrics.
+      4. Compute group advantages (skipping zero-variance groups cleanly) and score
+         frozen ``ref_logprobs`` when ``kl_coef > 0``.
+      5. Build shifted RL ``Datum``s and run ``forward_backward`` + ``optim_step``.
+      6. Save periodic state/sampler checkpoints and append atomic JSONL metrics.
     """
     dataset_len = len(dataset)
     if dataset_len <= 0:
@@ -682,8 +786,16 @@ def run_rl_loop(
     history: list[RLStepMetrics] = []
     consecutive_faults = 0
     policy_version = 0
+    owns_ref_sampler = False
+    frozen_ref_client = ref_sampling_client
 
     try:
+        if config.kl_coef > 0.0 and frozen_ref_client is None:
+            frozen_ref_client = resolve_future(
+                training_client.save_weights_and_get_sampling_client(name="ref-step-0"),
+                timeout=config.timeout_seconds,
+            )
+            owns_ref_sampler = True
         for step_idx in range(config.num_steps):
             t0 = time.monotonic()
             step_num = step_idx + 1
@@ -805,6 +917,13 @@ def run_rl_loop(
                 active_groups.append(group)
                 active_advs.append(advs)
 
+            if config.kl_coef > 0.0 and frozen_ref_client is not None and active_groups:
+                active_groups = _attach_reference_logprobs(
+                    active_groups,
+                    frozen_ref_client,
+                    timeout=config.timeout_seconds,
+                )
+
             datums = trajectories_to_datums(
                 active_groups,
                 active_advs,
@@ -907,6 +1026,10 @@ def run_rl_loop(
                 },
             )
     finally:
+        if owns_ref_sampler and frozen_ref_client is not None:
+            close_fn = getattr(frozen_ref_client, "close", None)
+            if callable(close_fn):
+                close_fn()
         wb.finish()
 
     return history

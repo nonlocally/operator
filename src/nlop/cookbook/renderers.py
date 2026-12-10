@@ -105,9 +105,10 @@ class Message:
     def from_dict(cls, data: Mapping[str, Any]) -> Message:
         if not isinstance(data, Mapping):
             raise ValueError(f"Expected mapping for Message, got {type(data).__name__}")
+        raw_content = data.get("content")
         return cls(
             role=str(data["role"]),
-            content=str(data.get("content", "")),
+            content="" if raw_content is None else str(raw_content),
             thinking=data.get("thinking"),
             tool_calls=data.get("tool_calls"),
             tool_call_id=data.get("tool_call_id"),
@@ -383,6 +384,7 @@ class Renderer(ABC):
         *,
         is_last_assistant: bool,
         include_thinking: bool,
+        has_next: bool = False,
     ) -> tuple[str, str, str]:
         """Return ``(header, trainable_body_and_stop, trailing_separator)``."""
 
@@ -429,6 +431,7 @@ class Renderer(ABC):
                 msgs,
                 is_last_assistant=False,
                 include_thinking=include_hist_thinking,
+                has_next=True,
             )
             tokens.extend(_encode_text(self.tokenizer, header))
             tokens.extend(_encode_text(self.tokenizer, body))
@@ -481,6 +484,7 @@ class Renderer(ABC):
                 msgs,
                 is_last_assistant=is_last_asst,
                 include_thinking=include_thinking,
+                has_next=(idx < len(msgs) - 1),
             )
 
             h_toks = _encode_text(self.tokenizer, header)
@@ -532,8 +536,9 @@ class ChatMLRenderer(Renderer):
         *,
         is_last_assistant: bool,
         include_thinking: bool,
+        has_next: bool = False,
     ) -> tuple[str, str, str]:
-        del is_last_assistant
+        del idx, messages, is_last_assistant
         header = f"<|im_start|>{message.role}\n"
         body_chunks: list[str] = []
         if include_thinking and message.thinking:
@@ -546,7 +551,7 @@ class ChatMLRenderer(Renderer):
                 body_chunks.append("\n")
             body_chunks.append(tool_block)
         body = "".join(body_chunks) + "<|im_end|>"
-        sep = "\n" if idx < len(messages) - 1 or message.role != "assistant" else ""
+        sep = "\n" if has_next or message.role != "assistant" else ""
         return header, body, sep
 
     def _render_generation_suffix(self, messages: Sequence[Message], role: str) -> str:
@@ -568,10 +573,10 @@ class ChatMLRenderer(Renderer):
             if marker in text:
                 text = text.split(marker, 1)[0]
         if "<think>" in text or "</think>" in text:
-            parsed = parse_xml_think_trace(raw, prefilled_open=False)
+            parsed = parse_xml_think_trace(text, prefilled_open=False)
             return Message(
                 role="assistant",
-                content=parsed.final_text,
+                content="" if parsed.truncated_in_thinking else parsed.final_text,
                 thinking=parsed.thinking_text or None,
             )
         return Message(role="assistant", content=text.strip())
@@ -608,8 +613,10 @@ class Qwen35Renderer(Renderer):
         *,
         is_last_assistant: bool,
         include_thinking: bool,
+        has_next: bool = False,
     ) -> tuple[str, str, str]:
-        sep = "\n" if idx < len(messages) - 1 or message.role != "assistant" else ""
+        del idx, messages
+        sep = "\n" if has_next or message.role != "assistant" else ""
         if message.role != "assistant":
             return f"<|im_start|>{message.role}\n", f"{message.content}<|im_end|>", sep
 
@@ -618,7 +625,7 @@ class Qwen35Renderer(Renderer):
         if tool_block:
             content = f"{content}\n{tool_block}" if content else tool_block
 
-        if is_last_assistant:
+        if is_last_assistant and not has_next:
             if self.enable_thinking:
                 header = "<|im_start|>assistant\n<think>\n"
                 thought = f"{message.thinking}\n" if message.thinking else "\n"
@@ -698,6 +705,7 @@ class GLM5Renderer(Renderer):
         *,
         is_last_assistant: bool,
         include_thinking: bool,
+        has_next: bool = False,
     ) -> tuple[str, str, str]:
         prev_was_assistant_user_eos = (
             idx > 0
@@ -719,7 +727,7 @@ class GLM5Renderer(Renderer):
         if tool_block:
             content = f"{content}\n{tool_block}" if content else tool_block
 
-        if is_last_assistant:
+        if is_last_assistant and not has_next:
             if self.enable_thinking:
                 header = "<|assistant|>\n<think>\n"
                 thought = f"{message.thinking}\n" if message.thinking else ""
@@ -795,7 +803,11 @@ class InklingRenderer(Renderer):
         return not self.strip_thinking_from_history
 
     def _render_prefix(self, messages: Sequence[Message]) -> str:
-        if messages and messages[0].role == "system":
+        if (
+            messages
+            and messages[0].role == "system"
+            and "Thinking effort level:" in messages[0].content
+        ):
             return ""
         return (
             f"{INKLING_SYSTEM_MARKER}{INKLING_TEXT_MARKER}"
@@ -810,8 +822,9 @@ class InklingRenderer(Renderer):
         *,
         is_last_assistant: bool,
         include_thinking: bool,
+        has_next: bool = False,
     ) -> tuple[str, str, str]:
-        del idx, messages
+        del idx, messages, has_next
         if message.role == "system":
             return (
                 f"{INKLING_SYSTEM_MARKER}{INKLING_TEXT_MARKER}",
@@ -919,8 +932,9 @@ class RoleColonRenderer(Renderer):
         *,
         is_last_assistant: bool,
         include_thinking: bool,
+        has_next: bool = False,
     ) -> tuple[str, str, str]:
-        del idx, messages, is_last_assistant
+        del idx, messages, is_last_assistant, has_next
         header = self._role_label(message.role)
         parts: list[str] = []
         if include_thinking and message.thinking:
@@ -940,7 +954,7 @@ class RoleColonRenderer(Renderer):
 
     def parse_response(self, tokens: Sequence[int]) -> Message:
         raw = self.tokenizer.decode(tokens)
-        text = raw.split(self.stop_sequence, 1)[0]
+        text = raw
         for stop_seq in self.get_stop_sequences():
             if stop_seq in text:
                 text = text.split(stop_seq, 1)[0]

@@ -50,7 +50,12 @@ def cosine_lr_schedule(
     min_lr: float = 0.0,
     warmup_steps: int = 0,
 ) -> float:
-    """Compute linear-warmup + cosine-decay learning rate for 0-indexed ``step``."""
+    """Compute linear-warmup + cosine-decay learning rate for 0-indexed ``step``.
+
+    Places the cosine decay endpoint one step past the final training step so the
+    last step (``step == total_steps - 1``) always receives a positive LR even
+    when ``min_lr == 0.0``.
+    """
     _validate_int(step, "step", minimum=0)
     _validate_int(total_steps, "total_steps", minimum=1)
     _validate_int(warmup_steps, "warmup_steps", minimum=0)
@@ -67,10 +72,10 @@ def cosine_lr_schedule(
     if warmup_steps > 0 and step_1 <= warmup_steps:
         return lr * (step_1 / float(warmup_steps))
     if warmup_steps == 0:
-        progress = min(1.0, max(0.0, step / float(max(1, total_steps - 1))))
+        progress = min(1.0, max(0.0, step / float(total_steps)))
     else:
         decay_steps = max(1, total_steps - warmup_steps)
-        progress = min(1.0, max(0.0, (step_1 - warmup_steps) / float(decay_steps)))
+        progress = min(1.0, max(0.0, (step - warmup_steps + 1) / float(decay_steps + 1)))
     return floor_lr + 0.5 * (lr - floor_lr) * (1.0 + math.cos(math.pi * progress))
 
 

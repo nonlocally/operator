@@ -576,3 +576,70 @@ def test_renderers_handle_tool_calls_and_tool_role_messages(renderer_name: str):
     assert "lookup" in rendered_text
     assert '{"x": 7}' in rendered_text
     assert renderer.parse_response(sup_toks[len(prompt_toks) :]).content == "x equals 7"
+
+
+def test_message_null_content_inkling_effort_role_colon_multiparagraph_and_user_prefix():
+    tok = ByteLevelReferenceTokenizer()
+
+    # 1. Message.from_dict handles "content": None as "" (never "None")
+    null_msg = Message.from_dict(
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"name": "calc", "arguments": {"x": 2}}],
+        }
+    )
+    assert null_msg.content == ""
+    assert null_msg.tool_calls == ({"name": "calc", "arguments": {"x": 2}},)
+
+    # 2. InklingRenderer ALWAYS emits "Thinking effort level:" even with explicit system prompt
+    inkling = InklingRenderer(tok, reasoning_effort="0.2")
+    with_sys = tok.decode(
+        inkling.build_generation_prompt(
+            [
+                Message(role="system", content="Be brief and accurate."),
+                Message(role="user", content="Compute 6 * 7."),
+            ]
+        )
+    )
+    assert "Thinking effort level: 0.2" in with_sys
+    assert "Be brief and accurate." in with_sys
+    # No duplication if system prompt already declares the effort line
+    explicit_effort = tok.decode(
+        inkling.build_generation_prompt(
+            [
+                Message(role="system", content="Thinking effort level: 0.7"),
+                Message(role="user", content="Compute 6 * 7."),
+            ]
+        )
+    )
+    assert explicit_effort.count("Thinking effort level:") == 1
+
+    # 3. RoleColonRenderer preserves multi-paragraph answers and \boxed{} up to "\n\nUser:"
+    role_colon = RoleColonRenderer(tok)
+    multi_para = (
+        "Step 1: Multiply 6 by 7 to get 42.\n\n"
+        "Therefore, the final answer is $\\boxed{42}$.\n\n"
+        "User: Next unrelated prompt"
+    )
+    parsed_rc = role_colon.parse_response(tok.encode(multi_para))
+    assert parsed_rc.content == (
+        "Step 1: Multiply 6 by 7 to get 42.\n\nTherefore, the final answer is $\\boxed{42}$."
+    )
+    assert "\\boxed{42}" in parsed_rc.content
+
+    # 4. ChatMLRenderer.parse_response strips text at/after <|im_end|> before XML think parsing
+    chatml = ChatMLRenderer(tok)
+    trailing_junk = "<think>\n2+2=4\n</think>\n4<|im_end|>\n<|im_start|>user\n<think>unclosed"
+    parsed_chatml = chatml.parse_response(tok.encode(trailing_junk))
+    assert parsed_chatml.content == "4"
+    assert parsed_chatml.thinking == "2+2=4"
+
+    # 5. ChatMLRenderer & Qwen35Renderer build_generation_prompt(..., role="user") separator alignment
+    for cls in (ChatMLRenderer, Qwen35Renderer):
+        r = cls(tok)
+        history = [Message("user", "hi"), Message("assistant", "hello")]
+        user_prompt = r.build_generation_prompt(history, role="user")
+        sup_tokens, _ = r.build_supervised_example([*history, Message("user", "follow-up")])
+        assert sup_tokens[: len(user_prompt)] == user_prompt
+        assert tok.decode(user_prompt).endswith("<|im_end|>\n<|im_start|>user\n")

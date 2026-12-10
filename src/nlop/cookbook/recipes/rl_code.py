@@ -249,7 +249,7 @@ def run_recipe(
     try:
         if training_client is not None:
             return run_rl_loop(training_client, dataset, cfg)
-        with open_service_client(args) as service_client:
+        with open_service_client(args, tokenizer=tok) as service_client:
             with create_training_client_from_args(
                 service_client, args, r3_mode=args.r3_mode
             ) as client:

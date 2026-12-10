@@ -135,7 +135,7 @@ def run_recipe(
             cfg,
         )
 
-    with open_service_client(args) as service_client:
+    with open_service_client(args, tokenizer=tok) as service_client:
         owns_student = student_training_client is None
         student = (
             student_training_client

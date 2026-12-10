@@ -485,16 +485,21 @@ def extract_model_input_tokens(model_input: Any) -> tuple[int, ...]:
     raise TypeError(f"Expected ModelInput or token sequence, got {type(model_input).__name__}")
 
 
+_LOSS_KEYS: tuple[str, ...] = ("loss", "loss:mean", "loss:sum")
+
+
 def extract_metrics_and_loss(output: Any) -> tuple[float, dict[str, float]]:
-    """Extract finite scalar ``loss`` and numeric ``metrics`` from a forward/backward response."""
+    """Extract finite scalar ``loss`` and numeric ``metrics`` from a forward/backward response.
+
+    Searches both top-level keys/attributes and nested ``metrics`` for ``loss``,
+    ``loss:mean``, or ``loss:sum`` (then per-datum scalar ``loss`` in
+    ``loss_fn_outputs``). Fails closed with ``ValueError`` if no finite loss is
+    present rather than silently returning ``0.0``.
+    """
     metrics: dict[str, float] = {}
-    raw_metrics: Any = None
-    if isinstance(output, Mapping):
-        raw_metrics = output.get("metrics")
-        if raw_metrics is None:
-            raw_metrics = output
-    else:
-        raw_metrics = getattr(output, "metrics", None)
+    is_map = isinstance(output, Mapping)
+    nested_metrics = output.get("metrics") if is_map else getattr(output, "metrics", None)
+    raw_metrics = nested_metrics if isinstance(nested_metrics, Mapping) else (output if is_map else None)
 
     if isinstance(raw_metrics, Mapping):
         for key, val in raw_metrics.items():
@@ -505,37 +510,43 @@ def extract_metrics_and_loss(output: Any) -> tuple[float, dict[str, float]]:
                 metrics[str(key)] = fval
 
     loss_val: Any = None
-    if isinstance(output, Mapping):
-        loss_val = output.get("loss")
-        if loss_val is None and isinstance(output.get("metrics"), Mapping):
-            loss_val = output["metrics"].get("loss")
-    else:
-        if hasattr(output, "loss") and getattr(output, "loss") is not None:
-            loss_val = getattr(output, "loss")
-        elif "loss" in metrics:
-            loss_val = metrics["loss"]
-        elif "loss:mean" in metrics:
-            loss_val = metrics["loss:mean"]
-        elif "loss:sum" in metrics:
-            loss_val = metrics["loss:sum"]
+    # 1. Explicit top-level keys/attributes ("loss", "loss:mean", "loss:sum")
+    for key in _LOSS_KEYS:
+        candidate = output.get(key) if is_map else getattr(output, key, None)
+        if candidate is not None:
+            loss_val = candidate
+            break
 
+    # 2. Nested metrics map ("loss", "loss:mean", "loss:sum")
     if loss_val is None:
-        # Check loss_fn_outputs list/tuple for per-datum loss keys
+        for key in _LOSS_KEYS:
+            if key in metrics:
+                loss_val = metrics[key]
+                break
+
+    # 3. Per-datum scalar loss in loss_fn_outputs
+    if loss_val is None:
         outputs = (
             output.get("loss_fn_outputs")
-            if isinstance(output, Mapping)
+            if is_map
             else getattr(output, "loss_fn_outputs", None)
         )
-        if isinstance(outputs, Sequence) and outputs:
+        if isinstance(outputs, Sequence) and not isinstance(outputs, (str, bytes, bytearray)):
             losses: list[float] = []
             for item in outputs:
-                if isinstance(item, Mapping) and "loss" in item:
-                    losses.append(_validate_finite_float(item["loss"], "loss"))
+                if isinstance(item, Mapping):
+                    for key in _LOSS_KEYS:
+                        if key in item and item[key] is not None:
+                            losses.append(_validate_finite_float(item[key], key))
+                            break
             if losses:
                 loss_val = math.fsum(losses) / len(losses)
 
     if loss_val is None:
-        loss_val = metrics.get("loss", 0.0)
+        raise ValueError(
+            "Forward/backward response missing a finite scalar loss "
+            f"(expected one of {_LOSS_KEYS} in response or metrics)"
+        )
 
     loss = _validate_finite_float(loss_val, "loss")
     metrics.setdefault("loss", loss)
