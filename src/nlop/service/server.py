@@ -1,0 +1,2171 @@
+"""Lease-fenced, idempotent, strictly ordered HTTP/UDS ``OperatorServiceServer``."""
+
+from __future__ import annotations
+
+import collections
+import datetime
+import errno
+import hmac
+import ipaddress
+import os
+import signal
+import socket
+import socketserver
+import stat
+import sys
+import threading
+import time
+import urllib.parse
+import uuid
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Literal
+
+from nlop.service.checkpoints import (
+    CheckpointStore,
+    _read_regular_file_nofollow,
+    verify_checkpoint_dir,
+)
+from nlop.service.engine_base import ReferenceCPUEngine, TrainingBackendEngine
+from nlop.service.protocol import (
+    BLOB_URI_PREFIX,
+    DEFAULT_MAX_INLINE_RESPONSE_BYTES,
+    DEFAULT_MAX_REQUEST_BYTES,
+    HEADER_EMERGENCY_CHECKPOINT,
+    HEADER_FENCING_TOKEN,
+    HEADER_IDEMPOTENCY_KEY,
+    HEADER_LEASE_ID,
+    HEADER_NLPROP_FENCING_TOKEN,
+    HEADER_NLPROP_LEASE_ID,
+    HEADER_NLPROP_REQUEST_ID,
+    HEADER_PROTOCOL_VERSION,
+    HEADER_SEQ,
+    HEADER_SESSION_EPOCH,
+    MIN_NON_LOOPBACK_TOKEN_LEN,
+    SERVICE_PROTOCOL_VERSION,
+    BlobRef,
+    bytes_sha256,
+    canonical_digest,
+    decode_base64_bytes,
+    dump_strict_json,
+    error_to_http_payload,
+    is_loopback_host,
+    is_safe_id,
+    is_sha256_hex,
+    parse_optional_nonneg_int,
+    parse_strict_json,
+    redact_secrets,
+    resolve_blob_envelopes,
+    validate_compute_logprobs_request,
+    validate_create_model_request,
+    validate_create_sampler_request,
+    validate_forward_request,
+    validate_lease_fence_request,
+    validate_load_state_request,
+    validate_optim_step_request,
+    validate_sample_request,
+    validate_save_state_request,
+    validate_save_weights_request,
+    verify_blob_bytes,
+)
+from nlop.service.types import (
+    CheckpointInfo,
+    CheckpointIntegrityError,
+    IdempotencyConflictError,
+    LeaseFencedError,
+    SequenceOrderError,
+    ServerCapabilities,
+    ServiceAuthError,
+    ServiceError,
+    ServiceUnavailableError,
+    ServiceValidationError,
+    SessionEpochChangedError,
+)
+from nlop.telemetry import atomic_write_bytes
+
+_UMASK_LOCK = threading.Lock()
+
+
+class LeaseFence:
+    """Thread-safe lease/fencing-token verifier with revocation and optional file/env watcher.
+
+    When neither ``lease_id``, ``fencing_token``, ``lease_file``, nor ``lease_env_prefix`` is
+    configured (and the fence has not been revoked), standalone local operation is permitted
+    without mandatory lease headers. Once configured or revoked, every mutating call is verified
+    fail-closed (HTTP 409 :class:`LeaseFencedError`).
+    """
+
+    def __init__(
+        self,
+        *,
+        lease_id: str | None = None,
+        fencing_token: int | None = None,
+        lease_file: Path | str | None = None,
+        lease_env_prefix: str | None = None,
+    ) -> None:
+        if lease_id is not None and (not isinstance(lease_id, str) or not lease_id.strip()):
+            raise ServiceValidationError("lease_id must be a non-empty string when provided")
+        if fencing_token is not None and (
+            isinstance(fencing_token, bool)
+            or not isinstance(fencing_token, int)
+            or fencing_token < 0
+        ):
+            raise ServiceValidationError("fencing_token must be a non-negative integer")
+
+        self._lock = threading.RLock()
+        self._lease_id: str | None = lease_id.strip() if isinstance(lease_id, str) else None
+        self._fencing_token: int | None = fencing_token
+        self._revoked: bool = False
+        self._revoked_reason: str | None = None
+        self._lease_file: Path | None = Path(lease_file) if lease_file is not None else None
+        self._lease_env_prefix: str | None = (
+            lease_env_prefix.strip() if isinstance(lease_env_prefix, str) and lease_env_prefix.strip() else None
+        )
+
+    def _refresh_locked(self) -> None:
+        if self._lease_file is not None:
+            path = self._lease_file
+            if path.is_symlink() or not path.is_file():
+                self._revoked = True
+                self._revoked_reason = "lease_file_missing_or_symlink"
+                return
+            try:
+                raw = _read_regular_file_nofollow(path)
+                doc = parse_strict_json(raw)
+            except ServiceError:
+                self._revoked = True
+                self._revoked_reason = "lease_file_unreadable"
+                return
+            if not isinstance(doc, Mapping):
+                self._revoked = True
+                self._revoked_reason = "lease_file_invalid"
+                return
+            if doc.get("revoked") is True:
+                self._revoked = True
+                self._revoked_reason = str(doc.get("reason") or "lease_file_revoked")
+                return
+            file_lid = doc.get("lease_id")
+            if isinstance(file_lid, str) and file_lid.strip():
+                self._lease_id = file_lid.strip()
+            file_tok = doc.get("fencing_token")
+            if isinstance(file_tok, int) and not isinstance(file_tok, bool) and file_tok >= 0:
+                if self._fencing_token is None or file_tok >= self._fencing_token:
+                    self._fencing_token = file_tok
+
+        if self._lease_env_prefix is not None:
+            prefix = self._lease_env_prefix
+            rev = os.environ.get(f"{prefix}_REVOKED", "").strip().lower()
+            if rev in ("1", "true", "yes"):
+                self._revoked = True
+                self._revoked_reason = "lease_env_revoked"
+                return
+            env_lid = os.environ.get(f"{prefix}_LEASE_ID", "").strip()
+            if env_lid:
+                self._lease_id = env_lid
+            env_tok = os.environ.get(f"{prefix}_FENCING_TOKEN", "").strip()
+            if env_tok and env_tok.isdigit():
+                tok_val = int(env_tok)
+                if self._fencing_token is None or tok_val >= self._fencing_token:
+                    self._fencing_token = tok_val
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            self._refresh_locked()
+            return {
+                "active": bool(
+                    self._revoked
+                    or self._lease_id is not None
+                    or self._fencing_token is not None
+                ),
+                "lease_id": self._lease_id,
+                "fencing_token": self._fencing_token,
+                "revoked": self._revoked,
+                "revoked_reason": self._revoked_reason,
+            }
+
+    def verify(self, req_lease_id: str | None, req_fencing_token: int | None) -> None:
+        """Fail closed with :class:`LeaseFencedError` if lease/token is stale, wrong, or revoked."""
+        with self._lock:
+            self._refresh_locked()
+            if self._revoked:
+                raise LeaseFencedError(
+                    f"Lease is revoked ({self._revoked_reason or 'revoked'})",
+                    details={"revoked": True},
+                )
+            if self._lease_id is None and self._fencing_token is None:
+                return
+            if self._lease_id is not None:
+                if not req_lease_id or not hmac.compare_digest(req_lease_id, self._lease_id):
+                    raise LeaseFencedError(
+                        "Missing or mismatched lease_id for leased server",
+                        details={"lease_mismatch": True},
+                    )
+            if self._fencing_token is not None:
+                if req_fencing_token is None:
+                    raise LeaseFencedError(
+                        "Missing fencing_token for leased server",
+                        details={"fencing_token_missing": True},
+                    )
+                if req_fencing_token != self._fencing_token:
+                    raise LeaseFencedError(
+                        f"Stale or mismatched fencing_token {req_fencing_token} != "
+                        f"active token {self._fencing_token}",
+                        details={
+                            "observed_fencing_token": req_fencing_token,
+                            "active_fencing_token": self._fencing_token,
+                        },
+                    )
+
+    def update(
+        self,
+        *,
+        revoke: bool = False,
+        lease_id: str | None = None,
+        fencing_token: int | None = None,
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        """Revoke the current lease or atomically advance the active lease fence."""
+        with self._lock:
+            if revoke:
+                self._revoked = True
+                self._revoked_reason = reason or "revoked"
+            else:
+                if fencing_token is not None:
+                    if self._fencing_token is not None and fencing_token < self._fencing_token:
+                        raise LeaseFencedError(
+                            f"Cannot regress fencing_token from {self._fencing_token} "
+                            f"to {fencing_token}"
+                        )
+                    self._fencing_token = fencing_token
+                if lease_id is not None:
+                    self._lease_id = lease_id
+                self._revoked = False
+                self._revoked_reason = None
+            return self.snapshot()
+
+
+@dataclass
+class _IdempotencyEntry:
+    request_sha256: str
+    done_event: threading.Event = field(default_factory=threading.Event)
+    completed: bool = False
+    succeeded: bool = False
+    status_code: int = 500
+    response_bytes: bytes = b""
+
+
+class IdempotencyStore:
+    """Bounded LRU idempotency cache with in-flight duplicate join and payload conflict detection."""
+
+    def __init__(self, *, max_entries: int = 1024) -> None:
+        if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries < 1:
+            raise ServiceValidationError("max_entries must be a positive integer")
+        self._max_entries = max_entries
+        self._lock = threading.Lock()
+        self._entries: collections.OrderedDict[tuple[str, str, int, str], _IdempotencyEntry] = (
+            collections.OrderedDict()
+        )
+
+    def begin(
+        self,
+        key: tuple[str, str, int, str],
+        request_sha256: str,
+    ) -> tuple[Literal["execute", "cached", "wait"], _IdempotencyEntry]:
+        with self._lock:
+            existing = self._entries.get(key)
+            if existing is not None:
+                self._entries.move_to_end(key)
+                if not hmac.compare_digest(existing.request_sha256, request_sha256):
+                    raise IdempotencyConflictError(
+                        "Idempotency key reused with a different request payload",
+                        details={"idempotency_key": key[3]},
+                    )
+                if existing.completed:
+                    return "cached", existing
+                return "wait", existing
+
+            # Evict oldest completed entries if full (never evict active in-flight entries).
+            if len(self._entries) >= self._max_entries:
+                to_drop: list[tuple[str, str, int, str]] = []
+                for k, entry in self._entries.items():
+                    if entry.completed:
+                        to_drop.append(k)
+                        if len(self._entries) - len(to_drop) < self._max_entries:
+                            break
+                for k in to_drop:
+                    self._entries.pop(k, None)
+
+            created = _IdempotencyEntry(request_sha256=request_sha256)
+            self._entries[key] = created
+            return "execute", created
+
+    def complete_success(
+        self,
+        key: tuple[str, str, int, str],
+        entry: _IdempotencyEntry,
+        status_code: int,
+        response_bytes: bytes,
+    ) -> None:
+        with self._lock:
+            entry.status_code = status_code
+            entry.response_bytes = response_bytes
+            entry.succeeded = True
+            entry.completed = True
+            entry.done_event.set()
+
+    def complete_failure(
+        self,
+        key: tuple[str, str, int, str],
+        entry: _IdempotencyEntry,
+        status_code: int,
+        response_bytes: bytes,
+    ) -> None:
+        with self._lock:
+            entry.status_code = status_code
+            entry.response_bytes = response_bytes
+            entry.succeeded = False
+            entry.completed = True
+            if self._entries.get(key) is entry:
+                self._entries.pop(key, None)
+            entry.done_event.set()
+
+
+@dataclass
+class _ModelSession:
+    model_id: str
+    base_model: str
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    session_epoch: int = 1
+    next_seq: int = 1
+    step: int = 0
+    restored_step: int = 0
+
+
+def _parse_bind_host(host: str) -> tuple[str, bool]:
+    if not isinstance(host, str) or not host.strip():
+        raise ServiceValidationError("host must be a non-empty string")
+    stripped = host.strip()
+    bracketed = stripped.startswith("[") and stripped.endswith("]")
+    unbracketed = stripped[1:-1] if bracketed else stripped
+    if not unbracketed:
+        raise ServiceValidationError("host must be a non-empty string")
+    try:
+        addr = ipaddress.ip_address(unbracketed)
+    except ValueError:
+        if bracketed:
+            raise ServiceValidationError(f"Invalid bracketed IPv6 host {host!r}") from None
+        return unbracketed, False
+    if bracketed and addr.version != 6:
+        raise ServiceValidationError(f"Bracketed host {host!r} is not an IPv6 address")
+    return unbracketed, addr.version == 6
+
+
+def _validate_tcp_bind_security(
+    host: str,
+    auth_token: str | None,
+    allow_non_loopback: bool,
+) -> tuple[str, bool]:
+    unbracketed, is_ipv6 = _parse_bind_host(host)
+    if auth_token is not None and (not isinstance(auth_token, str) or not auth_token):
+        raise ServiceValidationError("auth_token must be a non-empty string when provided")
+    if not is_loopback_host(unbracketed):
+        if not allow_non_loopback:
+            raise ServiceValidationError(
+                f"Refusing to bind OperatorServiceServer to non-loopback host {host!r} "
+                "without allow_non_loopback=True"
+            )
+        if not auth_token or len(auth_token) < MIN_NON_LOOPBACK_TOKEN_LEN:
+            raise ServiceValidationError(
+                f"Non-loopback OperatorServiceServer requires auth_token of at least "
+                f"{MIN_NON_LOOPBACK_TOKEN_LEN} characters"
+            )
+    return unbracketed, is_ipv6
+
+
+def _prepare_uds_path(uds_path: Path) -> None:
+    """Create restrictive parent dir (0700), refuse symlinks/non-sockets, safely clean stale UDS."""
+    if not str(uds_path) or "\x00" in str(uds_path):
+        raise ServiceValidationError("Invalid uds_path")
+    max_uds_bytes = 103 if sys.platform == "darwin" else 107
+    if len(os.fsencode(str(uds_path))) > max_uds_bytes:
+        raise ServiceValidationError(
+            f"uds_path exceeds OS AF_UNIX limit ({max_uds_bytes} bytes): {uds_path}"
+        )
+
+    # Refuse symlink target itself.
+    try:
+        target_st = os.lstat(uds_path)
+    except FileNotFoundError:
+        target_st = None
+    except OSError as exc:
+        raise ServiceError(f"Cannot inspect uds_path {uds_path}: {exc}") from exc
+
+    parent = uds_path.parent
+    # Verify no existing parent component at the immediate parent is a symlink.
+    if parent.is_symlink():
+        raise ServiceError(f"Refusing to bind UDS inside symlink directory: {parent}")
+
+    # Create missing parent directories with strict 0o700 mode.
+    missing: list[Path] = []
+    cur = parent
+    while not cur.exists():
+        if cur.is_symlink():
+            raise ServiceError(f"Refusing to bind UDS under symlink ancestor: {cur}")
+        missing.append(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    if cur.is_symlink() or not cur.is_dir():
+        raise ServiceError(f"UDS parent path is not a real directory: {cur}")
+    for directory in reversed(missing):
+        directory.mkdir(mode=0o700)
+        os.chmod(directory, 0o700)
+
+    if target_st is not None:
+        if stat.S_ISLNK(target_st.st_mode):
+            raise ServiceError(f"Refusing to bind UDS over symlink: {uds_path}")
+        if not stat.S_ISSOCK(target_st.st_mode):
+            raise ServiceError(f"Refusing to bind UDS over non-socket path: {uds_path}")
+        # Probe existing socket with non-blocking connect: ONLY unlink on ECONNREFUSED!
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            probe.setblocking(False)
+            try:
+                probe.connect(str(uds_path))
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                if exc.errno == errno.ECONNREFUSED:
+                    try:
+                        os.unlink(uds_path)
+                    except FileNotFoundError:
+                        return
+                elif exc.errno in (
+                    errno.EISCONN,
+                    errno.EAGAIN,
+                    errno.EWOULDBLOCK,
+                    errno.EINPROGRESS,
+                ):
+                    raise ServiceError(
+                        f"Refusing to unlink active UDS socket with live listener: {uds_path}"
+                    ) from exc
+                else:
+                    raise ServiceError(
+                        f"Cannot safely probe existing UDS socket {uds_path}: {exc}"
+                    ) from exc
+            else:
+                raise ServiceError(
+                    f"Refusing to unlink active UDS socket with live listener: {uds_path}"
+                )
+        finally:
+            probe.close()
+
+
+class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+class _ReusableThreadingHTTPServerV6(_ReusableThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
+class _ThreadingUnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    server_name = "localhost"
+    server_port = 0
+
+
+def _parse_deadline_epoch(raw: Any) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ServiceValidationError("deadline_at must be a Unix timestamp or ISO-8601 string")
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if not (val == val and abs(val) != float("inf")):
+            raise ServiceValidationError("deadline_at must be finite")
+        return val
+    if isinstance(raw, str) and raw.strip():
+        text = raw.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.datetime.fromisoformat(text)
+        except ValueError as exc:
+            raise ServiceValidationError(f"Invalid ISO-8601 deadline_at: {raw!r}") from exc
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.timestamp()
+    raise ServiceValidationError("deadline_at must be a Unix timestamp or ISO-8601 string")
+
+
+def _extract_header_pair(
+    norm_headers: Mapping[str, str],
+    primary: str,
+    alias: str | None = None,
+    *,
+    conflict_error_cls: type[ServiceError] = ServiceValidationError,
+    label: str = "header",
+) -> str | None:
+    v1 = norm_headers.get(primary.lower())
+    v2 = norm_headers.get(alias.lower()) if alias is not None else None
+    v1 = v1.strip() if isinstance(v1, str) and v1.strip() else None
+    v2 = v2.strip() if isinstance(v2, str) and v2.strip() else None
+    if v1 is not None and v2 is not None and v1 != v2:
+        raise conflict_error_cls(f"Conflicting {label} headers ({primary} vs {alias})")
+    return v1 if v1 is not None else v2
+
+
+class OperatorServiceServer:
+    """Production lease-fenced, idempotent HTTP/UDS server for LoRA training & sampling."""
+
+    def __init__(
+        self,
+        *,
+        engine: TrainingBackendEngine | None = None,
+        checkpoint_dir: Path | str,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        uds_path: Path | str | None = None,
+        auth_token: str | None = None,
+        allow_non_loopback: bool = False,
+        lease_id: str | None = None,
+        fencing_token: int | None = None,
+        lease_file: Path | str | None = None,
+        lease_env_prefix: str | None = None,
+        max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES,
+        max_inline_response_bytes: int = DEFAULT_MAX_INLINE_RESPONSE_BYTES,
+        idempotency_max_entries: int = 1024,
+        drain_timeout_seconds: float = 30.0,
+        allowed_staged_blob_dir: Path | str | None = None,
+    ) -> None:
+        if (
+            isinstance(max_request_bytes, bool)
+            or not isinstance(max_request_bytes, int)
+            or max_request_bytes <= 0
+        ):
+            raise ServiceValidationError("max_request_bytes must be a positive integer")
+        if (
+            isinstance(max_inline_response_bytes, bool)
+            or not isinstance(max_inline_response_bytes, int)
+            or max_inline_response_bytes <= 0
+        ):
+            raise ServiceValidationError("max_inline_response_bytes must be a positive integer")
+        if (
+            isinstance(drain_timeout_seconds, bool)
+            or not isinstance(drain_timeout_seconds, (int, float))
+            or drain_timeout_seconds < 0.0
+        ):
+            raise ServiceValidationError("drain_timeout_seconds must be a non-negative number")
+
+        self.uds_path: Path | None = Path(uds_path).absolute() if uds_path is not None else None
+        if self.uds_path is None:
+            bind_host, is_ipv6 = _validate_tcp_bind_security(host, auth_token, allow_non_loopback)
+            self._bind_host = bind_host
+            self._is_ipv6 = is_ipv6
+            if isinstance(port, bool) or not isinstance(port, int) or not (0 <= port <= 65535):
+                raise ServiceValidationError("port must be an integer in [0, 65535]")
+            self._bind_port = port
+        else:
+            if auth_token is not None and (not isinstance(auth_token, str) or not auth_token):
+                raise ServiceValidationError("auth_token must be a non-empty string when provided")
+            self._bind_host = ""
+            self._is_ipv6 = False
+            self._bind_port = 0
+
+        self.engine: TrainingBackendEngine = (
+            engine if engine is not None else ReferenceCPUEngine()
+        )
+        self.checkpoint_store = CheckpointStore(checkpoint_dir)
+        self._blob_dir = self.checkpoint_store.root_dir / "_blobs"
+        if self._blob_dir.is_symlink():
+            raise CheckpointIntegrityError("Server blob directory cannot be a symlink")
+        self._blob_dir.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(self._blob_dir, 0o700)
+
+        self._allowed_staged_blob_dir: Path | None = (
+            Path(allowed_staged_blob_dir).resolve()
+            if allowed_staged_blob_dir is not None
+            else None
+        )
+        self._auth_token = auth_token
+        self.max_request_bytes = max_request_bytes
+        self.max_inline_response_bytes = max_inline_response_bytes
+        self.drain_timeout_seconds = float(drain_timeout_seconds)
+
+        self.lease_fence = LeaseFence(
+            lease_id=lease_id,
+            fencing_token=fencing_token,
+            lease_file=lease_file,
+            lease_env_prefix=lease_env_prefix,
+        )
+        self.idempotency_store = IdempotencyStore(max_entries=idempotency_max_entries)
+
+        self._state_lock = threading.RLock()
+        self._create_lock = threading.Lock()
+        self._models: dict[str, _ModelSession] = {}
+        self._samplers: dict[str, dict[str, Any]] = {}
+
+        self._drain_cond = threading.Condition()
+        self._draining = False
+        self._drain_reason: str | None = None
+        self._allow_emergency_save_state = True
+        self._in_flight = 0
+
+        self._httpd: ThreadingHTTPServer | _ThreadingUnixHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self._uds_inode: tuple[int, int] | None = None
+        self._closed = False
+
+    @property
+    def url(self) -> str | None:
+        if self.uds_path is not None:
+            return None
+        if self._httpd is None:
+            host = f"[{self._bind_host}]" if self._is_ipv6 else self._bind_host
+            return f"http://{host}:{self._bind_port}"
+        addr = self._httpd.server_address
+        host = f"[{addr[0]}]" if self._is_ipv6 else str(addr[0])
+        return f"http://{host}:{addr[1]}"
+
+    @property
+    def server_port(self) -> int:
+        if self._httpd is None or self.uds_path is not None:
+            return self._bind_port
+        return int(self._httpd.server_address[1])
+
+    @property
+    def draining(self) -> bool:
+        with self._drain_cond:
+            return self._draining
+
+    def begin_drain(
+        self,
+        reason: str = "shutdown",
+        *,
+        allow_emergency_save_state: bool = True,
+    ) -> None:
+        """Enter graceful drain mode: reject new mutating calls with 503 while in-flight finish."""
+        with self._drain_cond:
+            self._draining = True
+            self._drain_reason = str(reason)
+            self._allow_emergency_save_state = bool(allow_emergency_save_state)
+            self._drain_cond.notify_all()
+
+    def drain_and_wait(self, timeout: float | None = None) -> bool:
+        """Enter drain mode and wait up to ``timeout`` seconds for in-flight calls to finish."""
+        self.begin_drain("drain_and_wait")
+        wait_s = self.drain_timeout_seconds if timeout is None else float(timeout)
+        deadline = time.monotonic() + max(0.0, wait_s)
+        with self._drain_cond:
+            while self._in_flight > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return False
+                self._drain_cond.wait(timeout=min(remaining, 0.25))
+            return True
+
+    def _secrets(self) -> tuple[str, ...]:
+        return (self._auth_token,) if self._auth_token else ()
+
+    def _check_auth(self, norm_headers: Mapping[str, str]) -> None:
+        if not self._auth_token:
+            return
+        header = norm_headers.get("authorization", "")
+        expected = f"Bearer {self._auth_token}"
+        if not hmac.compare_digest(header, expected):
+            raise ServiceAuthError("Missing or invalid Bearer token")
+
+    def _enter_in_flight(self, *, mutating: bool, allow_emergency: bool = False) -> None:
+        with self._drain_cond:
+            if mutating and self._draining:
+                if not (allow_emergency and self._allow_emergency_save_state):
+                    raise ServiceUnavailableError(
+                        f"Server is draining ({self._drain_reason or 'shutdown'}); "
+                        "new mutating requests rejected",
+                        details={"draining": True},
+                    )
+            self._in_flight += 1
+
+    def _leave_in_flight(self) -> None:
+        with self._drain_cond:
+            self._in_flight = max(0, self._in_flight - 1)
+            if self._in_flight == 0:
+                self._drain_cond.notify_all()
+
+    def _store_blob_bytes(self, raw: bytes) -> tuple[str, int]:
+        digest = bytes_sha256(raw)
+        target = self._blob_dir / f"{digest}.bin"
+        if target.is_symlink():
+            raise CheckpointIntegrityError("Refusing to write blob over symlink")
+        if not target.exists():
+            atomic_write_bytes(target, raw, mode=0o600)
+        return digest, len(raw)
+
+    def _read_blob_bytes(self, digest: str) -> bytes:
+        if not is_sha256_hex(digest):
+            raise ServiceValidationError(f"Invalid blob SHA-256 digest: {digest!r}")
+        target = self._blob_dir / f"{digest}.bin"
+        if target.is_symlink():
+            raise CheckpointIntegrityError("Symlink blob entry rejected")
+        if not target.exists():
+            raise KeyError(f"Blob not found: sha256:{digest}")
+        data = _read_regular_file_nofollow(target)
+        actual = bytes_sha256(data)
+        if not hmac.compare_digest(actual, digest):
+            raise CheckpointIntegrityError(
+                f"Blob SHA-256 integrity mismatch for sha256:{digest}"
+            )
+        return data
+
+    def _maybe_spill_result(
+        self,
+        result_dict: dict[str, Any],
+        *,
+        rpc_envelope: bool = False,
+        extra_envelope: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        raw = dump_strict_json(result_dict)
+        if len(raw) <= self.max_inline_response_bytes:
+            if rpc_envelope:
+                env: dict[str, Any] = {"ok": True, "result": result_dict}
+                if extra_envelope:
+                    env.update(extra_envelope)
+                return env
+            return result_dict
+        digest, size = self._store_blob_bytes(raw)
+        spilled: dict[str, Any] = {
+            "ok": True,
+            "result_ref": f"{BLOB_URI_PREFIX}{digest}",
+            "result_size_bytes": size,
+            "result_sha256": digest,
+        }
+        if extra_envelope:
+            spilled.update(extra_envelope)
+        return spilled
+
+    def _extract_lease_and_meta(
+        self,
+        norm_headers: Mapping[str, str],
+        body_obj: Mapping[str, Any] | None = None,
+    ) -> tuple[str | None, int | None, str | None, int | None, int | None]:
+        h_lease = _extract_header_pair(
+            norm_headers,
+            HEADER_LEASE_ID,
+            HEADER_NLPROP_LEASE_ID,
+            conflict_error_cls=LeaseFencedError,
+            label="lease_id",
+        )
+        h_tok_raw = _extract_header_pair(
+            norm_headers,
+            HEADER_FENCING_TOKEN,
+            HEADER_NLPROP_FENCING_TOKEN,
+            conflict_error_cls=LeaseFencedError,
+            label="fencing_token",
+        )
+        h_tok = parse_optional_nonneg_int(h_tok_raw, "fencing_token")
+
+        h_idem = _extract_header_pair(
+            norm_headers,
+            HEADER_IDEMPOTENCY_KEY,
+            HEADER_NLPROP_REQUEST_ID,
+            conflict_error_cls=ServiceValidationError,
+            label="idempotency_key",
+        )
+        h_seq = parse_optional_nonneg_int(norm_headers.get(HEADER_SEQ.lower()), HEADER_SEQ)
+        h_epoch = parse_optional_nonneg_int(
+            norm_headers.get(HEADER_SESSION_EPOCH.lower()), HEADER_SESSION_EPOCH
+        )
+
+        b_lease: str | None = None
+        b_tok: int | None = None
+        b_idem: str | None = None
+        b_seq: int | None = None
+        b_epoch: int | None = None
+        if isinstance(body_obj, Mapping):
+            raw_bl = body_obj.get("lease_id")
+            if raw_bl is not None:
+                if not isinstance(raw_bl, str) or not raw_bl.strip():
+                    raise ServiceValidationError("lease_id must be a non-empty string")
+                b_lease = raw_bl.strip()
+            b_tok = parse_optional_nonneg_int(body_obj.get("fencing_token"), "fencing_token")
+            raw_rid = body_obj.get("request_id")
+            if raw_rid is not None:
+                if not isinstance(raw_rid, str) or not raw_rid.strip():
+                    raise ServiceValidationError("request_id must be a non-empty string")
+                b_idem = raw_rid.strip()
+            b_seq = parse_optional_nonneg_int(body_obj.get("seq"), "seq")
+            b_epoch = parse_optional_nonneg_int(body_obj.get("session_epoch"), "session_epoch")
+
+        if h_lease is not None and b_lease is not None and h_lease != b_lease:
+            raise LeaseFencedError("Conflicting lease_id between header and payload")
+        if h_tok is not None and b_tok is not None and h_tok != b_tok:
+            raise LeaseFencedError("Conflicting fencing_token between header and payload")
+        if h_idem is not None and b_idem is not None and h_idem != b_idem:
+            raise ServiceValidationError("Conflicting request_id between header and payload")
+        if h_seq is not None and b_seq is not None and h_seq != b_seq:
+            raise ServiceValidationError("Conflicting seq between header and payload")
+        if h_epoch is not None and b_epoch is not None and h_epoch != b_epoch:
+            raise ServiceValidationError("Conflicting session_epoch between header and payload")
+
+        lease_id = h_lease if h_lease is not None else b_lease
+        fencing_token = h_tok if h_tok is not None else b_tok
+        idem_key = h_idem if h_idem is not None else b_idem
+        seq = h_seq if h_seq is not None else b_seq
+        epoch = h_epoch if h_epoch is not None else b_epoch
+
+        if seq is not None and seq < 1:
+            raise ServiceValidationError(f"seq must be >= 1, got {seq}")
+        if epoch is not None and epoch < 1:
+            raise ServiceValidationError(f"session_epoch must be >= 1, got {epoch}")
+        return lease_id, fencing_token, idem_key, seq, epoch
+
+    def _run_idempotent_global_mutation(
+        self,
+        *,
+        scope: str,
+        req_sha256: str,
+        lease_id: str | None,
+        fencing_token: int | None,
+        idem_key: str | None,
+        fn: Callable[[], dict[str, Any]],
+    ) -> tuple[int, bytes]:
+        # Pre-lock fence check (fail closed before touching state or idempotency).
+        self.lease_fence.verify(lease_id, fencing_token)
+
+        store_key: tuple[str, str, int, str] | None = None
+        entry: _IdempotencyEntry | None = None
+        if idem_key is not None:
+            store_key = (scope, "", 0, idem_key)
+            mode, entry = self.idempotency_store.begin(store_key, req_sha256)
+            if mode == "cached":
+                return entry.status_code, entry.response_bytes
+            if mode == "wait":
+                entry.done_event.wait()
+                return entry.status_code, entry.response_bytes
+
+        try:
+            with self._create_lock:
+                # Double-check fence AFTER acquiring creation lock!
+                self.lease_fence.verify(lease_id, fencing_token)
+                result = fn()
+            raw = dump_strict_json(result)
+            if store_key is not None and entry is not None:
+                self.idempotency_store.complete_success(store_key, entry, 200, raw)
+            return 200, raw
+        except BaseException as exc:
+            status, payload = error_to_http_payload(exc, extra_secrets=self._secrets())
+            raw = dump_strict_json(payload)
+            if store_key is not None and entry is not None:
+                self.idempotency_store.complete_failure(store_key, entry, status, raw)
+            return status, raw
+
+    def _run_model_mutation(
+        self,
+        *,
+        scope: str,
+        model_id: str,
+        req_sha256: str,
+        lease_id: str | None,
+        fencing_token: int | None,
+        idem_key: str | None,
+        seq: int | None,
+        req_epoch: int | None,
+        is_load_state: bool = False,
+        allow_spill: bool = False,
+        rpc_envelope: bool = False,
+        extra_rpc_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        fn: Callable[[_ModelSession], dict[str, Any]],
+    ) -> tuple[int, bytes]:
+        # Step 1: Pre-lock lease fence check.
+        self.lease_fence.verify(lease_id, fencing_token)
+
+        with self._state_lock:
+            session = self._models.get(model_id)
+            if session is None:
+                raise KeyError(f"Unknown model_id: {model_id!r}")
+            cur_epoch = session.session_epoch
+            cur_restored_step = session.restored_step
+
+        # Step 2: Epoch check BEFORE idempotency hit so stale post-restore replays fail closed!
+        if req_epoch is not None and req_epoch != cur_epoch:
+            raise SessionEpochChangedError(
+                f"Session epoch changed for model {model_id!r}: "
+                f"request carried epoch {req_epoch}, current epoch is {cur_epoch}",
+                restored_step=cur_restored_step,
+                current_epoch=cur_epoch,
+            )
+
+        # Step 3: Idempotency check / in-flight join keyed by (scope, model_id, epoch, key).
+        store_key: tuple[str, str, int, str] | None = None
+        entry: _IdempotencyEntry | None = None
+        if idem_key is not None:
+            store_key = (scope, model_id, cur_epoch, idem_key)
+            mode, entry = self.idempotency_store.begin(store_key, req_sha256)
+            if mode == "cached":
+                return entry.status_code, entry.response_bytes
+            if mode == "wait":
+                entry.done_event.wait()
+                return entry.status_code, entry.response_bytes
+
+        try:
+            with session.lock:
+                # Re-verify model still exists after lock acquisition.
+                with self._state_lock:
+                    if model_id not in self._models:
+                        raise KeyError(f"Unknown model_id: {model_id!r}")
+                    locked_epoch = session.session_epoch
+                    locked_restored = session.restored_step
+
+                # Step 4: Post-lock lease fence check!
+                self.lease_fence.verify(lease_id, fencing_token)
+
+                # Step 5: Post-lock epoch check (in case load_state ran while waiting on lock).
+                if req_epoch is not None and req_epoch != locked_epoch:
+                    raise SessionEpochChangedError(
+                        f"Session epoch changed for model {model_id!r}: "
+                        f"request carried epoch {req_epoch}, current epoch is {locked_epoch}",
+                        restored_step=locked_restored,
+                        current_epoch=locked_epoch,
+                    )
+
+                # Step 6: Strict per-model seq check under lock!
+                if seq is not None and seq != session.next_seq:
+                    raise SequenceOrderError(
+                        f"Out-of-order seq for model {model_id!r}: "
+                        f"expected {session.next_seq}, got {seq}",
+                        details={
+                            "expected_seq": session.next_seq,
+                            "observed_seq": seq,
+                            "session_epoch": session.session_epoch,
+                        },
+                    )
+
+                result_dict = fn(session)
+
+                # Step 7: Advance session state atomically after mutation succeeds.
+                if is_load_state:
+                    with self._state_lock:
+                        session.session_epoch += 1
+                        session.next_seq = 1
+                        session.restored_step = int(result_dict.get("step", 0))
+                        result_dict["session_epoch"] = session.session_epoch
+                        result_dict["next_seq"] = session.next_seq
+                        result_dict["restored_step"] = session.restored_step
+                elif seq is not None:
+                    session.next_seq += 1
+
+            extra_env = extra_rpc_fn(result_dict) if extra_rpc_fn is not None else None
+            if allow_spill:
+                final_obj = self._maybe_spill_result(
+                    result_dict,
+                    rpc_envelope=rpc_envelope,
+                    extra_envelope=extra_env,
+                )
+            elif rpc_envelope:
+                final_obj = {"ok": True, "result": result_dict}
+                if extra_env:
+                    final_obj.update(extra_env)
+            else:
+                final_obj = result_dict
+
+            raw = dump_strict_json(final_obj)
+            if store_key is not None and entry is not None:
+                self.idempotency_store.complete_success(store_key, entry, 200, raw)
+            return 200, raw
+        except BaseException as exc:
+            status, payload = error_to_http_payload(exc, extra_secrets=self._secrets())
+            raw = dump_strict_json(payload)
+            if store_key is not None and entry is not None:
+                self.idempotency_store.complete_failure(store_key, entry, status, raw)
+            return status, raw
+
+    # ------------------------------------------------------------------
+    # Internal operation implementations (shared by REST /v1/* and /rpc)
+    # ------------------------------------------------------------------
+
+    def _op_health(self) -> dict[str, Any]:
+        with self._drain_cond:
+            draining = self._draining
+            drain_reason = self._drain_reason
+            in_flight = self._in_flight
+        with self._state_lock:
+            num_models = len(self._models)
+            num_samplers = len(self._samplers)
+        return {
+            "ok": True,
+            "status": "draining" if draining else "ok",
+            "protocol_version": SERVICE_PROTOCOL_VERSION,
+            "draining": draining,
+            "drain_reason": drain_reason,
+            "in_flight": in_flight,
+            "models": num_models,
+            "samplers": num_samplers,
+            "lease": self.lease_fence.snapshot(),
+        }
+
+    def _op_capabilities(self) -> dict[str, Any]:
+        caps = self.engine.capabilities()
+        if isinstance(caps, ServerCapabilities):
+            doc = caps.to_dict()
+        elif isinstance(caps, Mapping):
+            doc = ServerCapabilities.from_dict(caps).to_dict()
+        else:
+            raise ServiceError("Engine capabilities() returned unsupported type")
+        doc["max_request_bytes"] = self.max_request_bytes
+        doc["extra"] = {
+            **dict(doc.get("extra") or {}),
+            "max_inline_response_bytes": self.max_inline_response_bytes,
+            "uds_active": self.uds_path is not None,
+        }
+        return doc
+
+    def _op_create_model(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        req = validate_create_model_request(payload)
+        model_id = req["model_id"] or f"mdl-{uuid.uuid4().hex[:12]}"
+        init_dir: Path | None = None
+        init_manifest: dict[str, Any] | None = None
+        if req["init_checkpoint_uri"] is not None:
+            info, _contents, ckpt_dir = self.checkpoint_store.verify_and_load(
+                req["init_checkpoint_uri"],
+                expected_kind="state",
+            )
+            init_dir = ckpt_dir
+            init_manifest = {
+                "manifest_sha256": info.manifest_sha256,
+                "metadata": info.metadata,
+            }
+
+        # Create model (with init_checkpoint_dir if load_optimizer=True, else load separately).
+        meta = self.engine.create_model(
+            model_id,
+            req["base_model"],
+            req["lora_config"],
+            model_family=req["model_family"],
+            r3_mode=req["r3_mode"],
+            init_checkpoint_dir=init_dir if (init_dir and req["load_optimizer"]) else None,
+            seed=req["seed"],
+        )
+        if init_dir is not None and not req["load_optimizer"]:
+            try:
+                meta = self.engine.load_state(
+                    model_id,
+                    init_dir,
+                    manifest=init_manifest,
+                    load_optimizer=False,
+                )
+            except Exception:
+                self.engine.close_model(model_id)
+                raise
+
+        initial_epoch = 1
+        restored_step = 0
+        if init_manifest is not None:
+            saved_epoch = init_manifest.get("metadata", {}).get("session_epoch")
+            if isinstance(saved_epoch, int) and not isinstance(saved_epoch, bool) and saved_epoch >= 1:
+                initial_epoch = saved_epoch + 1
+            else:
+                initial_epoch = 2
+            restored_step = meta.step
+
+        session = _ModelSession(
+            model_id=model_id,
+            base_model=meta.base_model,
+            session_epoch=initial_epoch,
+            next_seq=1,
+            step=meta.step,
+            restored_step=restored_step,
+        )
+        with self._state_lock:
+            self._models[model_id] = session
+
+        out = meta.to_dict()
+        out["session_epoch"] = session.session_epoch
+        out["next_seq"] = session.next_seq
+        if init_dir is not None:
+            out["restored_step"] = restored_step
+        return out
+
+    def _op_close_model(self, model_id: str) -> dict[str, Any]:
+        with self._state_lock:
+            session = self._models.get(model_id)
+            if session is None:
+                raise KeyError(f"Unknown model_id: {model_id!r}")
+        with session.lock:
+            self.engine.close_model(model_id)
+            with self._state_lock:
+                self._models.pop(model_id, None)
+        return {"closed": True, "model_id": model_id}
+
+    def _op_forward(self, model_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        req = validate_forward_request(payload)
+        with self._state_lock:
+            session = self._models.get(model_id)
+            if session is None:
+                raise KeyError(f"Unknown model_id: {model_id!r}")
+        with session.lock:
+            out = self.engine.forward(
+                model_id,
+                req["datums"],
+                req["loss_fn"],
+                req["loss_fn_config"],
+            )
+        return out.to_dict()
+
+    def _op_forward_backward(
+        self,
+        session: _ModelSession,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        req = validate_forward_request(payload)
+        out = self.engine.forward_backward(
+            session.model_id,
+            req["datums"],
+            req["loss_fn"],
+            req["loss_fn_config"],
+        )
+        return out.to_dict()
+
+    def _op_optim_step(
+        self,
+        session: _ModelSession,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        req = validate_optim_step_request(payload)
+        out = self.engine.optim_step(session.model_id, req["adam_params"])
+        session.step = out.step
+        return out.to_dict()
+
+    def _op_save_state(
+        self,
+        session: _ModelSession,
+        payload: Mapping[str, Any],
+        *,
+        next_seq_after: int,
+    ) -> tuple[dict[str, Any], Path]:
+        req = validate_save_state_request(payload)
+        ckpt_id = self.checkpoint_store.allocate_checkpoint_id(req["name"], step=session.step)
+        ckpt_dir = self.checkpoint_store.checkpoint_dir("state", ckpt_id)
+        lean_meta = {
+            **req["metadata"],
+            "session_epoch": session.session_epoch,
+            "next_seq": next_seq_after,
+        }
+        # Engines with optional checkpoint_id/metadata kwargs receive lean session metadata;
+        # generic TrainingBackendEngine implementations receive the 3-arg signature cleanly.
+        try:
+            self.engine.save_state(
+                session.model_id,
+                req["name"],
+                ckpt_dir,
+                checkpoint_id=ckpt_id,  # type: ignore[call-arg]
+                metadata=lean_meta,  # type: ignore[call-arg]
+            )
+        except TypeError:
+            self.engine.save_state(session.model_id, req["name"], ckpt_dir)
+
+        info = self.checkpoint_store.register_verified_dir("state", ckpt_id, ckpt_dir)
+        out = info.to_dict()
+        out["session_epoch"] = session.session_epoch
+        out["next_seq"] = next_seq_after
+        return out, ckpt_dir
+
+    def _op_load_state(
+        self,
+        session: _ModelSession,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        req = validate_load_state_request(payload)
+        info, _contents, ckpt_dir = self.checkpoint_store.verify_and_load(
+            req["checkpoint_ref"],
+            expected_kind="state",
+            expected_manifest_sha256=req["expected_manifest_sha256"],
+        )
+        manifest, _ = verify_checkpoint_dir(
+            ckpt_dir,
+            expected_manifest_sha256=info.manifest_sha256,
+            root_dir=self.checkpoint_store.root_dir,
+            expected_kind="state",
+        )
+        meta = self.engine.load_state(
+            session.model_id,
+            ckpt_dir,
+            manifest=manifest,
+            load_optimizer=req["load_optimizer"],
+        )
+        session.step = meta.step
+        out = meta.to_dict()
+        out["checkpoint_uri"] = info.uri
+        out["manifest_sha256"] = info.manifest_sha256
+        return out
+
+    def _op_save_weights_for_sampler(
+        self,
+        session: _ModelSession,
+        payload: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], Path]:
+        req = validate_save_weights_request(payload)
+        ckpt_id = self.checkpoint_store.allocate_checkpoint_id(req["name"], step=session.step)
+        export_dir = self.checkpoint_store.checkpoint_dir("sampler_weights", ckpt_id)
+        try:
+            self.engine.export_sampler_weights(
+                session.model_id,
+                req["name"],
+                export_dir,
+                checkpoint_id=ckpt_id,  # type: ignore[call-arg]
+                metadata=req["metadata"],  # type: ignore[call-arg]
+            )
+        except TypeError:
+            self.engine.export_sampler_weights(session.model_id, req["name"], export_dir)
+
+        info = self.checkpoint_store.register_verified_dir("sampler_weights", ckpt_id, export_dir)
+        return info.to_dict(), export_dir
+
+    def _op_create_sampler(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        req = validate_create_sampler_request(payload)
+        sampler_id = req["sampler_id"] or f"smp-{uuid.uuid4().hex[:12]}"
+        adapter_dir: Path | None = None
+        manifest: dict[str, Any] | None = None
+        base_model = req["base_model"]
+        info: CheckpointInfo | None = None
+
+        if req["checkpoint_ref"] is not None:
+            info, _contents, ckpt_dir = self.checkpoint_store.verify_and_load(
+                req["checkpoint_ref"],
+                expected_manifest_sha256=req["expected_manifest_sha256"],
+            )
+            manifest, _ = verify_checkpoint_dir(
+                ckpt_dir,
+                expected_manifest_sha256=info.manifest_sha256,
+                root_dir=self.checkpoint_store.root_dir,
+            )
+            adapter_dir = ckpt_dir
+            base_model = base_model or info.base_model
+        elif req["model_id"] is not None:
+            with self._state_lock:
+                session = self._models.get(req["model_id"])
+                if session is None:
+                    raise KeyError(f"Unknown model_id: {req['model_id']!r}")
+            with session.lock:
+                exported, export_dir = self._op_save_weights_for_sampler(
+                    session, {"name": f"sampler-{sampler_id}"}
+                )
+            manifest, _ = verify_checkpoint_dir(
+                export_dir,
+                expected_manifest_sha256=exported["manifest_sha256"],
+                root_dir=self.checkpoint_store.root_dir,
+                expected_kind="sampler_weights",
+            )
+            adapter_dir = export_dir
+            base_model = base_model or exported["base_model"]
+
+        if not base_model:
+            raise ServiceValidationError("Could not resolve base_model for sampler")
+
+        meta = self.engine.create_sampler(
+            sampler_id,
+            base_model,
+            adapter_dir=adapter_dir,
+            manifest=manifest,
+        )
+        out = meta.to_dict()
+        if info is not None and not out.get("checkpoint_uri"):
+            out["checkpoint_uri"] = info.uri
+        if info is not None and not out.get("manifest_sha256"):
+            out["manifest_sha256"] = info.manifest_sha256
+        with self._state_lock:
+            self._samplers[sampler_id] = out
+        return out
+
+    def _op_close_sampler(self, sampler_id: str) -> dict[str, Any]:
+        with self._state_lock:
+            if sampler_id not in self._samplers:
+                raise KeyError(f"Unknown sampler_id: {sampler_id!r}")
+        close_fn = getattr(self.engine, "close_sampler", None)
+        if callable(close_fn):
+            close_fn(sampler_id)
+        with self._state_lock:
+            self._samplers.pop(sampler_id, None)
+        return {"closed": True, "sampler_id": sampler_id}
+
+    def _op_sample(self, sampler_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        req = validate_sample_request(payload)
+        with self._state_lock:
+            if sampler_id not in self._samplers:
+                raise KeyError(f"Unknown sampler_id: {sampler_id!r}")
+        resp = self.engine.sample(
+            sampler_id,
+            req["prompt"],
+            num_samples=req["num_samples"],
+            sampling_params=req["sampling_params"],
+            include_prompt_logprobs=req["include_prompt_logprobs"],
+        )
+        return resp.to_dict()
+
+    def _op_compute_logprobs(self, sampler_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        req = validate_compute_logprobs_request(payload)
+        with self._state_lock:
+            if sampler_id not in self._samplers:
+                raise KeyError(f"Unknown sampler_id: {sampler_id!r}")
+        lps = self.engine.compute_logprobs(sampler_id, req["prompt"])
+        return {"logprobs": list(lps), "sampler_id": sampler_id}
+
+    def _resolve_staged_blobs(self, raw_staged: Any) -> dict[str, bytes]:
+        if raw_staged is None:
+            return {}
+        if not isinstance(raw_staged, Mapping):
+            raise ServiceValidationError("staged_blobs must be a JSON object")
+        verified: dict[str, bytes] = {}
+        for raw_key, spec in raw_staged.items():
+            if not isinstance(raw_key, str):
+                raise ServiceValidationError("staged_blobs keys must be strings")
+            if raw_key.startswith(BLOB_URI_PREFIX):
+                ref = BlobRef.parse(raw_key)
+                expected_sha = ref.sha256
+            elif is_sha256_hex(raw_key):
+                expected_sha = raw_key
+                ref = BlobRef(sha256=expected_sha)
+            else:
+                raise ServiceValidationError(
+                    f"staged_blobs key must be 'blob://sha256:<64-hex>' or 64-hex, got {raw_key!r}"
+                )
+
+            data: bytes
+            if isinstance(spec, str):
+                p = Path(spec)
+                if self._allowed_staged_blob_dir is not None:
+                    resolved = p.resolve()
+                    if not resolved.is_relative_to(self._allowed_staged_blob_dir):
+                        raise CheckpointIntegrityError(
+                            "Staged blob path escapes allowed_staged_blob_dir"
+                        )
+                data = _read_regular_file_nofollow(p)
+            elif isinstance(spec, Mapping):
+                declared_sha = spec.get("sha256")
+                if declared_sha is not None and not hmac.compare_digest(
+                    str(declared_sha), expected_sha
+                ):
+                    raise CheckpointIntegrityError("staged_blobs entry sha256 mismatch")
+                if "data_b64" in spec:
+                    data = decode_base64_bytes(spec["data_b64"], "staged_blobs.data_b64")
+                elif "path" in spec and isinstance(spec["path"], str):
+                    p = Path(spec["path"])
+                    if self._allowed_staged_blob_dir is not None:
+                        resolved = p.resolve()
+                        if not resolved.is_relative_to(self._allowed_staged_blob_dir):
+                            raise CheckpointIntegrityError(
+                                "Staged blob path escapes allowed_staged_blob_dir"
+                            )
+                    data = _read_regular_file_nofollow(p)
+                else:
+                    raise ServiceValidationError(
+                        "staged_blobs entry mapping requires 'path' or 'data_b64'"
+                    )
+            else:
+                raise ServiceValidationError("staged_blobs entry must be a file path or object")
+
+            verify_blob_bytes(ref, data)
+            verified[expected_sha] = data
+        return verified
+
+    def _dispatch_rpc(
+        self,
+        norm_headers: Mapping[str, str],
+        raw_body: bytes,
+    ) -> tuple[int, dict[str, str], bytes]:
+        self._check_auth(norm_headers)
+        envelope = parse_strict_json(raw_body)
+        if not isinstance(envelope, Mapping):
+            raise ServiceValidationError("/rpc body must be a JSON object")
+
+        deadline = _parse_deadline_epoch(envelope.get("deadline_at"))
+        if deadline is not None and time.time() > deadline:
+            raise ServiceUnavailableError("RPC deadline_at exceeded before execution")
+
+        method = envelope.get("method")
+        if not isinstance(method, str) or not method.strip():
+            raise ServiceValidationError("/rpc requires non-empty 'method'")
+        method = method.strip()
+
+        call_id = envelope.get("call_id")
+        call_meta: dict[str, Any] = {}
+        if call_id is not None:
+            if not isinstance(call_id, str) or not call_id.strip():
+                raise ServiceValidationError("call_id must be a non-empty string")
+            call_meta["call_id"] = call_id
+
+        lease_id, fencing_token, idem_key, seq, req_epoch = self._extract_lease_and_meta(
+            norm_headers, envelope
+        )
+
+        staged = self._resolve_staged_blobs(envelope.get("staged_blobs"))
+        raw_payload = envelope.get("payload", {})
+        if raw_payload is None:
+            raw_payload = {}
+        if not isinstance(raw_payload, Mapping):
+            raise ServiceValidationError("/rpc 'payload' must be a JSON object")
+
+        def _fetch_blob(ref: BlobRef) -> bytes:
+            if ref.sha256 in staged:
+                return staged[ref.sha256]
+            return self._read_blob_bytes(ref.sha256)
+
+        resolved_payload = resolve_blob_envelopes(dict(raw_payload), fetch_fn=_fetch_blob)
+        if not isinstance(resolved_payload, Mapping):
+            raise ServiceValidationError("Resolved /rpc payload must be a JSON object")
+
+        # Also check seq/session_epoch inside payload if not set on envelope/headers.
+        if seq is None and "seq" in resolved_payload:
+            seq = parse_optional_nonneg_int(resolved_payload.get("seq"), "seq")
+            if seq is not None and seq < 1:
+                raise ServiceValidationError(f"seq must be >= 1, got {seq}")
+        if req_epoch is None and "session_epoch" in resolved_payload:
+            req_epoch = parse_optional_nonneg_int(
+                resolved_payload.get("session_epoch"), "session_epoch"
+            )
+            if req_epoch is not None and req_epoch < 1:
+                raise ServiceValidationError(f"session_epoch must be >= 1, got {req_epoch}")
+
+        mutating_methods = frozenset(
+            {
+                "create_model",
+                "close_model",
+                "forward_backward",
+                "optim_step",
+                "save_state",
+                "load_state",
+                "save_weights_for_sampler",
+                "create_sampler",
+                "close_sampler",
+            }
+        )
+        is_emergency = bool(
+            method == "save_state"
+            and (
+                resolved_payload.get("emergency") is True
+                or norm_headers.get(HEADER_EMERGENCY_CHECKPOINT.lower()) in ("1", "true", "yes")
+            )
+        )
+        self._enter_in_flight(mutating=(method in mutating_methods), allow_emergency=is_emergency)
+        try:
+            req_sha = canonical_digest({"rpc_method": method, "payload": resolved_payload})
+
+            if method == "capabilities":
+                return self._json_reply(200, {"ok": True, "result": self._op_capabilities(), **call_meta})
+
+            if method == "list_checkpoints":
+                kind = resolved_payload.get("kind")
+                mid = resolved_payload.get("model_id")
+                items = [
+                    c.to_dict()
+                    for c in self.checkpoint_store.list_checkpoints(kind=kind, model_id=mid)
+                ]
+                return self._json_reply(
+                    200, {"ok": True, "result": {"checkpoints": items}, **call_meta}
+                )
+
+            if method == "get_checkpoint":
+                cid = resolved_payload.get("checkpoint_id") or resolved_payload.get("checkpoint_uri")
+                if not isinstance(cid, str) or not cid.strip():
+                    raise ServiceValidationError("get_checkpoint requires 'checkpoint_id'")
+                info = self.checkpoint_store.get_checkpoint(cid.strip())
+                return self._json_reply(200, {"ok": True, "result": info.to_dict(), **call_meta})
+
+            if method == "create_model":
+                status, raw = self._run_idempotent_global_mutation(
+                    scope="rpc:create_model",
+                    req_sha256=req_sha,
+                    lease_id=lease_id,
+                    fencing_token=fencing_token,
+                    idem_key=idem_key,
+                    fn=lambda: {"ok": True, "result": self._op_create_model(resolved_payload), **call_meta},
+                )
+                return self._bytes_reply(status, raw)
+
+            if method == "close_model":
+                mid = resolved_payload.get("model_id")
+                if not is_safe_id(mid):
+                    raise ServiceValidationError("close_model requires valid 'model_id'")
+                status, raw = self._run_idempotent_global_mutation(
+                    scope=f"rpc:close_model:{mid}",
+                    req_sha256=req_sha,
+                    lease_id=lease_id,
+                    fencing_token=fencing_token,
+                    idem_key=idem_key,
+                    fn=lambda: {"ok": True, "result": self._op_close_model(str(mid)), **call_meta},
+                )
+                return self._bytes_reply(status, raw)
+
+            if method == "forward":
+                mid = resolved_payload.get("model_id")
+                if not is_safe_id(mid):
+                    raise ServiceValidationError("forward requires valid 'model_id'")
+                res = self._op_forward(str(mid), resolved_payload)
+                return self._json_reply(200, {"ok": True, "result": res, **call_meta})
+
+            if method in (
+                "forward_backward",
+                "optim_step",
+                "save_state",
+                "load_state",
+                "save_weights_for_sampler",
+            ):
+                mid = resolved_payload.get("model_id")
+                if not is_safe_id(mid):
+                    raise ServiceValidationError(f"{method} requires valid 'model_id'")
+                artifact_box: list[dict[str, Any]] = []
+
+                def _exec_model(sess: _ModelSession) -> dict[str, Any]:
+                    if method == "forward_backward":
+                        return self._op_forward_backward(sess, resolved_payload)
+                    if method == "optim_step":
+                        return self._op_optim_step(sess, resolved_payload)
+                    if method == "load_state":
+                        return self._op_load_state(sess, resolved_payload)
+                    if method == "save_state":
+                        next_s = sess.next_seq + (1 if seq is not None else 0)
+                        out, ckpt_dir = self._op_save_state(
+                            sess, resolved_payload, next_seq_after=next_s
+                        )
+                        artifact_box.append(
+                            {
+                                "kind": out["kind"],
+                                "name": out["name"],
+                                "path": str(ckpt_dir),
+                                "checkpoint_id": out["checkpoint_id"],
+                                "uri": out["uri"],
+                                "manifest_sha256": out["manifest_sha256"],
+                                "safetensors_only": True,
+                            }
+                        )
+                        return out
+                    out, export_dir = self._op_save_weights_for_sampler(sess, resolved_payload)
+                    artifact_box.append(
+                        {
+                            "kind": out["kind"],
+                            "name": out["name"],
+                            "path": str(export_dir),
+                            "checkpoint_id": out["checkpoint_id"],
+                            "uri": out["uri"],
+                            "manifest_sha256": out["manifest_sha256"],
+                            "safetensors_only": True,
+                        }
+                    )
+                    return out
+
+                def _extra(_res: dict[str, Any]) -> dict[str, Any]:
+                    extra = dict(call_meta)
+                    if artifact_box:
+                        extra["publish_artifact"] = artifact_box[0]
+                    return extra
+
+                status, raw = self._run_model_mutation(
+                    scope=f"rpc:{method}",
+                    model_id=str(mid),
+                    req_sha256=req_sha,
+                    lease_id=lease_id,
+                    fencing_token=fencing_token,
+                    idem_key=idem_key,
+                    seq=seq,
+                    req_epoch=req_epoch,
+                    is_load_state=(method == "load_state"),
+                    allow_spill=(method == "forward_backward"),
+                    rpc_envelope=True,
+                    extra_rpc_fn=_extra,
+                    fn=_exec_model,
+                )
+                return self._bytes_reply(status, raw)
+
+            if method == "create_sampler":
+                status, raw = self._run_idempotent_global_mutation(
+                    scope="rpc:create_sampler",
+                    req_sha256=req_sha,
+                    lease_id=lease_id,
+                    fencing_token=fencing_token,
+                    idem_key=idem_key,
+                    fn=lambda: {
+                        "ok": True,
+                        "result": self._op_create_sampler(resolved_payload),
+                        **call_meta,
+                    },
+                )
+                return self._bytes_reply(status, raw)
+
+            if method == "close_sampler":
+                sid = resolved_payload.get("sampler_id")
+                if not is_safe_id(sid):
+                    raise ServiceValidationError("close_sampler requires valid 'sampler_id'")
+                status, raw = self._run_idempotent_global_mutation(
+                    scope=f"rpc:close_sampler:{sid}",
+                    req_sha256=req_sha,
+                    lease_id=lease_id,
+                    fencing_token=fencing_token,
+                    idem_key=idem_key,
+                    fn=lambda: {
+                        "ok": True,
+                        "result": self._op_close_sampler(str(sid)),
+                        **call_meta,
+                    },
+                )
+                return self._bytes_reply(status, raw)
+
+            if method == "sample":
+                sid = resolved_payload.get("sampler_id")
+                if not is_safe_id(sid):
+                    raise ServiceValidationError("sample requires valid 'sampler_id'")
+                res = self._op_sample(str(sid), resolved_payload)
+                final_obj = self._maybe_spill_result(
+                    res, rpc_envelope=True, extra_envelope=call_meta
+                )
+                return self._json_reply(200, final_obj)
+
+            if method == "compute_logprobs":
+                sid = resolved_payload.get("sampler_id")
+                if not is_safe_id(sid):
+                    raise ServiceValidationError("compute_logprobs requires valid 'sampler_id'")
+                res = self._op_compute_logprobs(str(sid), resolved_payload)
+                return self._json_reply(200, {"ok": True, "result": res, **call_meta})
+
+            raise ServiceValidationError(f"Unsupported /rpc method: {method!r}")
+        finally:
+            self._leave_in_flight()
+
+    # ------------------------------------------------------------------
+    # Pure HTTP dispatcher (shared by live HTTP/UDS handler and tests)
+    # ------------------------------------------------------------------
+
+    def _json_reply(
+        self, status: int, payload: Mapping[str, Any]
+    ) -> tuple[int, dict[str, str], bytes]:
+        raw = dump_strict_json(payload)
+        return self._bytes_reply(status, raw)
+
+    def _bytes_reply(
+        self,
+        status: int,
+        raw: bytes,
+        *,
+        content_type: str = "application/json; charset=utf-8",
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        headers = {
+            "Content-Type": content_type,
+            "Content-Length": str(len(raw)),
+            "Cache-Control": "no-store",
+            HEADER_PROTOCOL_VERSION: SERVICE_PROTOCOL_VERSION,
+        }
+        if extra_headers:
+            headers.update(extra_headers)
+        return status, headers, raw
+
+    def dispatch(
+        self,
+        *,
+        method: str,
+        path: str,
+        headers: Mapping[str, str] | None = None,
+        body: bytes | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        """Pure protocol dispatcher for all ``/v1/*``, ``/healthz``, and ``/rpc`` routes."""
+        norm_headers = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+        split = urllib.parse.urlsplit(path)
+        route = split.path
+        query = urllib.parse.parse_qs(split.query, keep_blank_values=False)
+        raw_body = body or b""
+
+        try:
+            if len(raw_body) > self.max_request_bytes:
+                raise ServiceValidationError(
+                    f"Request exceeds max_request_bytes ({self.max_request_bytes})",
+                    status_code=413,
+                )
+
+            # Liveness / health routes (accessible even during drain).
+            if method == "GET" and route == "/healthz":
+                return self._json_reply(200, {"ok": True})
+            if method == "GET" and route == "/v1/health":
+                return self._json_reply(200, self._op_health())
+
+            # Propagator UDS worker bridge.
+            if method == "POST" and route == "/rpc":
+                return self._dispatch_rpc(norm_headers, raw_body)
+
+            # All remaining /v1/* routes enforce Bearer auth when configured.
+            self._check_auth(norm_headers)
+
+            if method == "GET" and route == "/v1/capabilities":
+                return self._json_reply(200, self._op_capabilities())
+
+            # Content-addressed spilled blob retrieval.
+            if method == "GET" and route.startswith("/v1/blobs/"):
+                suffix = route[len("/v1/blobs/") :]
+                digest = suffix[len("sha256:") :] if suffix.startswith("sha256:") else suffix
+                blob_bytes = self._read_blob_bytes(digest)
+                return self._bytes_reply(
+                    200,
+                    blob_bytes,
+                    content_type="application/octet-stream",
+                    extra_headers={"X-Nlop-Blob-Sha256": digest},
+                )
+
+            # Admin/control lease revocation & fencing endpoint.
+            if method == "POST" and route == "/v1/lease/fence":
+                payload = parse_strict_json(raw_body)
+                req = validate_lease_fence_request(payload)
+                snap = self.lease_fence.update(
+                    revoke=req["revoke"],
+                    lease_id=req["lease_id"],
+                    fencing_token=req["fencing_token"],
+                    reason=req["reason"],
+                )
+                return self._json_reply(200, {"ok": True, "lease": snap})
+
+            # Checkpoint listing & lookup.
+            if method == "GET" and route == "/v1/checkpoints":
+                kind_q = query.get("kind", [None])[0]
+                mid_q = query.get("model_id", [None])[0]
+                items = [
+                    c.to_dict()
+                    for c in self.checkpoint_store.list_checkpoints(kind=kind_q, model_id=mid_q)
+                ]
+                return self._json_reply(200, {"checkpoints": items})
+
+            if method == "GET" and route.startswith("/v1/checkpoints/"):
+                ckpt_id = urllib.parse.unquote(route[len("/v1/checkpoints/") :])
+                if not is_safe_id(ckpt_id):
+                    raise CheckpointIntegrityError(f"Unsafe checkpoint_id: {ckpt_id!r}")
+                info = self.checkpoint_store.get_checkpoint(ckpt_id)
+                return self._json_reply(200, info.to_dict())
+
+            # Model creation.
+            if method == "POST" and route == "/v1/models":
+                payload = parse_strict_json(raw_body)
+                if not isinstance(payload, Mapping):
+                    raise ServiceValidationError("Request body must be a JSON object")
+                lease_id, fencing_token, idem_key, _, _ = self._extract_lease_and_meta(
+                    norm_headers, payload
+                )
+                self._enter_in_flight(mutating=True)
+                try:
+                    req_sha = canonical_digest({"route": route, "body": payload})
+                    status, raw = self._run_idempotent_global_mutation(
+                        scope="POST:/v1/models",
+                        req_sha256=req_sha,
+                        lease_id=lease_id,
+                        fencing_token=fencing_token,
+                        idem_key=idem_key,
+                        fn=lambda: self._op_create_model(payload),
+                    )
+                    return self._bytes_reply(status, raw)
+                finally:
+                    self._leave_in_flight()
+
+            # Model-scoped routes: /v1/models/{model_id}[/{action}]
+            if route.startswith("/v1/models/"):
+                parts = route[len("/v1/models/") :].split("/")
+                model_id = urllib.parse.unquote(parts[0])
+                if not is_safe_id(model_id):
+                    raise ServiceValidationError(f"Unsafe model_id: {model_id!r}")
+
+                if len(parts) == 1 and method == "DELETE":
+                    lease_id, fencing_token, idem_key, _, _ = self._extract_lease_and_meta(
+                        norm_headers
+                    )
+                    self._enter_in_flight(mutating=True)
+                    try:
+                        req_sha = canonical_digest({"route": route, "method": "DELETE"})
+                        status, raw = self._run_idempotent_global_mutation(
+                            scope=f"DELETE:/v1/models/{model_id}",
+                            req_sha256=req_sha,
+                            lease_id=lease_id,
+                            fencing_token=fencing_token,
+                            idem_key=idem_key,
+                            fn=lambda: self._op_close_model(model_id),
+                        )
+                        return self._bytes_reply(status, raw)
+                    finally:
+                        self._leave_in_flight()
+
+                if len(parts) == 2 and method == "POST":
+                    action = parts[1]
+                    payload = parse_strict_json(raw_body)
+                    if not isinstance(payload, Mapping):
+                        raise ServiceValidationError("Request body must be a JSON object")
+
+                    if action == "forward":
+                        self._enter_in_flight(mutating=False)
+                        try:
+                            res = self._op_forward(model_id, payload)
+                            return self._json_reply(200, res)
+                        finally:
+                            self._leave_in_flight()
+
+                    if action in (
+                        "forward_backward",
+                        "optim_step",
+                        "save_state",
+                        "load_state",
+                        "save_weights_for_sampler",
+                    ):
+                        lease_id, fencing_token, idem_key, seq, req_epoch = (
+                            self._extract_lease_and_meta(norm_headers, payload)
+                        )
+                        is_emergency = bool(
+                            action == "save_state"
+                            and (
+                                payload.get("emergency") is True
+                                or norm_headers.get(HEADER_EMERGENCY_CHECKPOINT.lower())
+                                in ("1", "true", "yes")
+                            )
+                        )
+                        self._enter_in_flight(mutating=True, allow_emergency=is_emergency)
+                        try:
+                            req_sha = canonical_digest({"route": route, "body": payload})
+
+                            def _exec_rest(sess: _ModelSession) -> dict[str, Any]:
+                                if action == "forward_backward":
+                                    return self._op_forward_backward(sess, payload)
+                                if action == "optim_step":
+                                    return self._op_optim_step(sess, payload)
+                                if action == "load_state":
+                                    return self._op_load_state(sess, payload)
+                                if action == "save_state":
+                                    next_s = sess.next_seq + (1 if seq is not None else 0)
+                                    out, _ = self._op_save_state(
+                                        sess, payload, next_seq_after=next_s
+                                    )
+                                    return out
+                                out, _ = self._op_save_weights_for_sampler(sess, payload)
+                                return out
+
+                            status, raw = self._run_model_mutation(
+                                scope=f"POST:/v1/models/{action}",
+                                model_id=model_id,
+                                req_sha256=req_sha,
+                                lease_id=lease_id,
+                                fencing_token=fencing_token,
+                                idem_key=idem_key,
+                                seq=seq,
+                                req_epoch=req_epoch,
+                                is_load_state=(action == "load_state"),
+                                allow_spill=(action == "forward_backward"),
+                                rpc_envelope=False,
+                                fn=_exec_rest,
+                            )
+                            return self._bytes_reply(status, raw)
+                        finally:
+                            self._leave_in_flight()
+
+            # Sampler routes: /v1/samplers[/{sampler_id}[/{action}]]
+            if method == "POST" and route == "/v1/samplers":
+                payload = parse_strict_json(raw_body)
+                if not isinstance(payload, Mapping):
+                    raise ServiceValidationError("Request body must be a JSON object")
+                lease_id, fencing_token, idem_key, _, _ = self._extract_lease_and_meta(
+                    norm_headers, payload
+                )
+                self._enter_in_flight(mutating=True)
+                try:
+                    req_sha = canonical_digest({"route": route, "body": payload})
+                    status, raw = self._run_idempotent_global_mutation(
+                        scope="POST:/v1/samplers",
+                        req_sha256=req_sha,
+                        lease_id=lease_id,
+                        fencing_token=fencing_token,
+                        idem_key=idem_key,
+                        fn=lambda: self._op_create_sampler(payload),
+                    )
+                    return self._bytes_reply(status, raw)
+                finally:
+                    self._leave_in_flight()
+
+            if route.startswith("/v1/samplers/"):
+                parts = route[len("/v1/samplers/") :].split("/")
+                sampler_id = urllib.parse.unquote(parts[0])
+                if not is_safe_id(sampler_id):
+                    raise ServiceValidationError(f"Unsafe sampler_id: {sampler_id!r}")
+
+                if len(parts) == 1 and method == "DELETE":
+                    lease_id, fencing_token, idem_key, _, _ = self._extract_lease_and_meta(
+                        norm_headers
+                    )
+                    self._enter_in_flight(mutating=True)
+                    try:
+                        req_sha = canonical_digest({"route": route, "method": "DELETE"})
+                        status, raw = self._run_idempotent_global_mutation(
+                            scope=f"DELETE:/v1/samplers/{sampler_id}",
+                            req_sha256=req_sha,
+                            lease_id=lease_id,
+                            fencing_token=fencing_token,
+                            idem_key=idem_key,
+                            fn=lambda: self._op_close_sampler(sampler_id),
+                        )
+                        return self._bytes_reply(status, raw)
+                    finally:
+                        self._leave_in_flight()
+
+                if len(parts) == 2 and method == "POST":
+                    action = parts[1]
+                    payload = parse_strict_json(raw_body)
+                    if not isinstance(payload, Mapping):
+                        raise ServiceValidationError("Request body must be a JSON object")
+                    if action == "sample":
+                        self._enter_in_flight(mutating=False)
+                        try:
+                            res = self._op_sample(sampler_id, payload)
+                            return self._json_reply(
+                                200, self._maybe_spill_result(res, rpc_envelope=False)
+                            )
+                        finally:
+                            self._leave_in_flight()
+                    if action == "compute_logprobs":
+                        self._enter_in_flight(mutating=False)
+                        try:
+                            res = self._op_compute_logprobs(sampler_id, payload)
+                            return self._json_reply(200, res)
+                        finally:
+                            self._leave_in_flight()
+
+            return self._json_reply(
+                404,
+                {
+                    "ok": False,
+                    "error": "not_found",
+                    "message": redact_secrets(
+                        f"Unknown endpoint {method} {route}", extra_secrets=self._secrets()
+                    ),
+                },
+            )
+        except BaseException as exc:
+            status, err_payload = error_to_http_payload(exc, extra_secrets=self._secrets())
+            return self._json_reply(status, err_payload)
+
+    # ------------------------------------------------------------------
+    # HTTP / UDS server lifecycle
+    # ------------------------------------------------------------------
+
+    def _make_handler(self) -> type[BaseHTTPRequestHandler]:
+        service_server = self
+
+        class _ServiceHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def address_string(self) -> str:
+                if isinstance(self.client_address, tuple) and self.client_address:
+                    return str(self.client_address[0])
+                return "uds"
+
+            def _write_reply(
+                self,
+                status: int,
+                headers: Mapping[str, str],
+                raw: bytes,
+                *,
+                close_connection: bool = False,
+            ) -> None:
+                if close_connection:
+                    self.close_connection = True
+                self.send_response(status)
+                for key, value in headers.items():
+                    self.send_header(key, value)
+                if close_connection and not any(k.lower() == "connection" for k in headers):
+                    self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _read_body_strict(self) -> tuple[bytes | None, bool]:
+                cl_values = self.headers.get_all("Content-Length") or []
+                if len(cl_values) > 1:
+                    status, headers, raw = service_server._json_reply(
+                        400,
+                        {"ok": False, "error": "validation_error", "message": "Duplicate Content-Length"},
+                    )
+                    self._write_reply(status, headers, raw, close_connection=True)
+                    return None, False
+                raw_len = cl_values[0] if cl_values else None
+                if raw_len is None:
+                    status, headers, raw = service_server._json_reply(
+                        411,
+                        {
+                            "ok": False,
+                            "error": "validation_error",
+                            "message": "Content-Length header is required",
+                        },
+                    )
+                    self._write_reply(status, headers, raw, close_connection=True)
+                    return None, False
+                try:
+                    length = int(raw_len)
+                except ValueError:
+                    status, headers, raw = service_server._json_reply(
+                        400,
+                        {"ok": False, "error": "validation_error", "message": "Invalid Content-Length"},
+                    )
+                    self._write_reply(status, headers, raw, close_connection=True)
+                    return None, False
+                if length < 0:
+                    status, headers, raw = service_server._json_reply(
+                        400,
+                        {"ok": False, "error": "validation_error", "message": "Negative Content-Length"},
+                    )
+                    self._write_reply(status, headers, raw, close_connection=True)
+                    return None, False
+                if length > service_server.max_request_bytes:
+                    status, headers, raw = service_server._json_reply(
+                        413,
+                        {
+                            "ok": False,
+                            "error": "validation_error",
+                            "message": f"Request exceeds {service_server.max_request_bytes} bytes",
+                        },
+                    )
+                    self._write_reply(status, headers, raw, close_connection=True)
+                    return None, False
+                return self.rfile.read(length), True
+
+            def _handle_method(self, method: str, *, has_body: bool = False) -> None:
+                body: bytes | None = None
+                if has_body:
+                    body, ok = self._read_body_strict()
+                    if not ok:
+                        return
+                status, headers, raw = service_server.dispatch(
+                    method=method,
+                    path=self.path,
+                    headers=dict(self.headers.items()),
+                    body=body,
+                )
+                self._write_reply(status, headers, raw)
+
+            def do_GET(self) -> None:  # noqa: N802
+                self._handle_method("GET")
+
+            def do_POST(self) -> None:  # noqa: N802
+                self._handle_method("POST", has_body=True)
+
+            def do_DELETE(self) -> None:  # noqa: N802
+                self._handle_method("DELETE")
+
+            def do_PUT(self) -> None:  # noqa: N802
+                self._handle_method("PUT")
+
+            def do_PATCH(self) -> None:  # noqa: N802
+                self._handle_method("PATCH")
+
+        return _ServiceHandler
+
+    def _bind_server(self) -> None:
+        if self._httpd is not None:
+            return
+        handler = self._make_handler()
+        if self.uds_path is not None:
+            _prepare_uds_path(self.uds_path)
+            with _UMASK_LOCK:
+                old_umask = os.umask(0o177)
+                try:
+                    httpd = _ThreadingUnixHTTPServer(str(self.uds_path), handler)
+                finally:
+                    os.umask(old_umask)
+            os.chmod(self.uds_path, 0o600)
+            st = os.lstat(self.uds_path)
+            self._uds_inode = (st.st_dev, st.st_ino)
+            self._httpd = httpd
+        else:
+            server_cls = (
+                _ReusableThreadingHTTPServerV6 if self._is_ipv6 else _ReusableThreadingHTTPServer
+            )
+            self._httpd = server_cls((self._bind_host, self._bind_port), handler)
+
+    def start(self) -> OperatorServiceServer:
+        """Bind socket and start serving in a background daemon thread."""
+        self._bind_server()
+        assert self._httpd is not None
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = threading.Thread(
+                target=self._httpd.serve_forever,
+                kwargs={"poll_interval": 0.1},
+                name="nlop-service-server",
+                daemon=True,
+            )
+            self._thread.start()
+        return self
+
+    def serve_forever(self, *, install_signals: bool = True) -> None:
+        """Bind socket and serve until interrupted or ``SIGTERM`` triggers graceful drain."""
+        self._bind_server()
+        assert self._httpd is not None
+
+        prev_sigterm = None
+        prev_sigint = None
+        can_install = install_signals and threading.current_thread() is threading.main_thread()
+
+        def _on_signal(signum: int, _frame: Any) -> None:
+            self.begin_drain(f"signal_{signum}")
+
+            def _stop() -> None:
+                self.drain_and_wait(self.drain_timeout_seconds)
+                if self._httpd is not None:
+                    self._httpd.shutdown()
+
+            threading.Thread(target=_stop, name="nlop-service-drain", daemon=True).start()
+
+        if can_install:
+            prev_sigterm = signal.signal(signal.SIGTERM, _on_signal)
+            prev_sigint = signal.signal(signal.SIGINT, _on_signal)
+        try:
+            self._httpd.serve_forever(poll_interval=0.2)
+        finally:
+            if can_install:
+                if prev_sigterm is not None:
+                    signal.signal(signal.SIGTERM, prev_sigterm)
+                if prev_sigint is not None:
+                    signal.signal(signal.SIGINT, prev_sigint)
+            self.close()
+
+    def close(self) -> None:
+        """Gracefully drain, close HTTP/UDS server, unlink owned UDS inode, and shutdown engine."""
+        if self._closed:
+            return
+        self._closed = True
+        self.drain_and_wait(timeout=min(self.drain_timeout_seconds, 5.0))
+        httpd = self._httpd
+        self._httpd = None
+        if httpd is not None:
+            try:
+                httpd.shutdown()
+            except Exception:
+                pass
+            try:
+                httpd.server_close()
+            except Exception:
+                pass
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        self._thread = None
+
+        # Remove UDS file ONLY if its (st_dev, st_ino) matches the socket WE created!
+        if self.uds_path is not None and self._uds_inode is not None:
+            try:
+                st = os.lstat(self.uds_path)
+                if stat.S_ISSOCK(st.st_mode) and (st.st_dev, st.st_ino) == self._uds_inode:
+                    os.unlink(self.uds_path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+            finally:
+                self._uds_inode = None
+
+        self.engine.shutdown()
+
+    def __enter__(self) -> OperatorServiceServer:
+        return self.start()
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()

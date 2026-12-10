@@ -27,6 +27,7 @@ examples = ["numpy>=1.26"]
 [project.scripts]
 nlop-workflows = "nlop.workflows:main"
 nlop-reward-server = "nlop.rewards.server:main"
+nlop-service = "nlop.service.service_cli:main"
 nlop-sft = "nlop.sft_lora.train:main"
 nlop-rl = "nlop.rl_lora.train:main"
 nlop-rl-vllm = "nlop.rl_lora.vllm_train:main"
