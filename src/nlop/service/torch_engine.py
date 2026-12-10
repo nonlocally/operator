@@ -974,6 +974,17 @@ def _copy_adapter_tensors_into_handle(
             param.copy_(loaded_tensors[key].to(device=param.device, dtype=param.dtype))
 
 
+def _restore_params_from_cpu(
+    torch: Any,
+    trainable_params: Sequence[tuple[str, Any]],
+    saved_params: Sequence[Any],
+) -> None:
+    """Restore trainable parameter tensors in-place from CPU snapshots."""
+    with torch.no_grad():
+        for (_, param), saved_t in zip(trainable_params, saved_params, strict=True):
+            param.copy_(saved_t.to(device=param.device, dtype=param.dtype))
+
+
 def _load_config_keys_match(
     handle_key: tuple[Any, ...],
     req_key: tuple[Any, ...],
@@ -2944,6 +2955,8 @@ class TorchLoRAEngine:
                                 "Refusing optim_step: non-finite grad norm"
                             )
 
+                # Pessimistically advance resident generation before any weight mutation.
+                handle.generation += 1
                 try:
                     slot.optimizer.step()
                 except (OverflowError, FloatingPointError) as exc:
@@ -2972,15 +2985,18 @@ class TorchLoRAEngine:
                         "rolled back trainable parameters and AdamW state"
                     )
             except BaseException:
-                with torch.no_grad():
-                    for (_, param), saved_t in zip(
-                        handle.trainable_params, saved_params, strict=True
-                    ):
-                        param.copy_(saved_t.to(device=param.device, dtype=param.dtype))
-                slot.optimizer.load_state_dict(saved_opt_state)
-                slot.optimizer.zero_grad(set_to_none=True)
-                slot.accumulated_microbatches = 0
-                slot.has_pending_grads = False
+                try:
+                    _restore_params_from_cpu(torch, handle.trainable_params, saved_params)
+                    slot.optimizer.load_state_dict(saved_opt_state)
+                    slot.optimizer.zero_grad(set_to_none=True)
+                    slot.accumulated_microbatches = 0
+                    slot.has_pending_grads = False
+                except BaseException as restore_exc:
+                    handle.poisoned = True
+                    raise ServiceUnavailableError(
+                        "Failed to restore trainable parameters or AdamW state after "
+                        f"optim_step error ({restore_exc}); handle has been poisoned"
+                    ) from restore_exc
                 raise
 
             slot.optimizer.zero_grad(set_to_none=True)
@@ -2989,7 +3005,6 @@ class TorchLoRAEngine:
             slot.has_pending_grads = False
             slot.step += 1
             slot.weight_version += 1
-            handle.generation += 1
 
             metrics = {
                 "step": float(slot.step),
@@ -3275,9 +3290,11 @@ class TorchLoRAEngine:
                         f"Optimizer state is incompatible with live optimizer: {exc}"
                     ) from exc
 
-            # Snapshot active resident LoRA weights before applying loaded tensors so a
-            # partial copy failure restores bit-identically (and poisons on restore failure).
+            # Snapshot active resident LoRA weights and pessimistically advance generation
+            # before any weight mutation so partial copy failure restores bit-identically
+            # (and poisons on restore failure).
             prev_adapter = _snapshot_handle_adapter_cpu(handle)
+            handle.generation += 1
             try:
                 _copy_adapter_tensors_into_handle(torch, handle, adapter_tensors)
                 if load_optimizer and opt_state_dict is not None:
@@ -3324,8 +3341,6 @@ class TorchLoRAEngine:
                 slot.step = restored_step
                 slot.weight_version += 1
 
-            # Monotonically advance resident generation on every load_state mutation.
-            handle.generation += 1
             slot.accumulated_microbatches = 0
             slot.has_pending_grads = False
             return self._build_model_metadata(slot)
@@ -4000,8 +4015,8 @@ class TorchLoRAEngine:
                 refcount=1,
             )
             if adapter_cpu_tensors is not None:
-                _copy_adapter_tensors_into_handle(torch, handle, adapter_cpu_tensors)
                 handle.generation += 1
+                _copy_adapter_tensors_into_handle(torch, handle, adapter_cpu_tensors)
             slot_source_handle_id = handle.handle_id
             slot_source_handle_gen = handle.generation
             exact_dtype_match = True
@@ -4102,7 +4117,7 @@ class TorchLoRAEngine:
         """Activate sampler LoRA weights onto the shared resident base model safely.
 
         - N4 zero-copy fast path: skips snapshot/swap/restore completely when the
-          sampler's ``(model_id, weight_version)`` already matches the live
+          sampler's ``(handle_id, generation)`` already matches the live
           resident weights (on-policy sampling).
         - N1 transactional swap & poison-on-restore-failure: snapshots live
           weights BEFORE entering ``try:``, applies sampler weights INSIDE

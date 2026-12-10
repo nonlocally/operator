@@ -2695,7 +2695,7 @@ def test_load_state_mid_copy_failure_restores_weights_and_restore_failure_poison
 
     assert calls == 2
     assert handle.poisoned is False
-    assert handle.generation == gen_before
+    assert handle.generation == gen_before + 1  # pessimistically bumped before mutation attempt
     assert slot.step == 3
     for orig_w, (_, cur_p) in zip(step3_weights, slot.trainable_params, strict=True):
         assert torch.equal(orig_w, cur_p.detach())
@@ -2714,5 +2714,77 @@ def test_load_state_mid_copy_failure_restores_weights_and_restore_failure_poison
         engine.forward("m-ls", [datum], "cross_entropy")
     with pytest.raises(ServiceUnavailableError, match="poisoned"):
         engine.optim_step("m-ls", TorchAdamParams(learning_rate=1e-2))
+
+    engine.shutdown()
+
+
+def test_optim_step_rollback_copy_failure_poisons_handle_and_blocks_export_and_sampling(
+    tmp_path: Path, monkeypatch
+):
+    import nlop.service.torch_engine as te_mod
+
+    engine = TorchLoRAEngine(device="cpu", model_factory=_make_tiny_lora_factory(seed=241))
+    engine.create_model("m-opt-poison", "tiny/lm", TorchLoraConfig(rank=4, alpha=8), seed=241)
+    datum = TorchDatum(
+        model_input=TorchModelInput.from_ints([1, 2, 3, 4]),
+        loss_fn_inputs={
+            "target_tokens": TorchTensorData((2, 3, 4, 5), dtype="int64"),
+            "weights": TorchTensorData((0.0, 1.0, 1.0, 1.0), dtype="float32"),
+        },
+    )
+
+    # Step 1 -> export on-policy shared sampler s-v1 at generation=1
+    engine.forward_backward("m-opt-poison", [datum], "cross_entropy")
+    engine.optim_step("m-opt-poison", TorchAdamParams(learning_rate=2e-2, weight_decay=1e-2))
+    exp_v1 = tmp_path / "opt-poison-v1"
+    engine.export_sampler_weights("m-opt-poison", "v1", exp_v1)
+    engine.create_sampler("s-v1", "tiny/lm", adapter_dir=exp_v1)
+
+    slot = engine._models["m-opt-poison"]
+    handle = slot.handle
+    assert handle is not None
+    assert engine._samplers["s-v1"].handle is handle
+    assert handle.generation == 1
+
+    # Accumulate grads for step 2, then fail partway through optim_step rollback copy!
+    engine.forward_backward("m-opt-poison", [datum], "cross_entropy")
+    gen_before = handle.generation
+
+    def _fail_halfway_rollback(torch_arg, trainable_params, saved_params):
+        # Partially restore param 0, then fail before restoring remaining parameters.
+        with torch_arg.no_grad():
+            _, p0 = trainable_params[0]
+            p0.copy_(saved_params[0].to(device=p0.device, dtype=p0.dtype))
+        raise RuntimeError("simulated mid-rollback copy crash")
+
+    monkeypatch.setattr(te_mod, "_restore_params_from_cpu", _fail_halfway_rollback)
+
+    with pytest.raises(ServiceUnavailableError, match="poisoned") as exc_info:
+        engine.optim_step(
+            "m-opt-poison",
+            TorchAdamParams(learning_rate=3e38, beta1=0.0, beta2=0.95, weight_decay=1.0),
+        )
+    assert isinstance(exc_info.value.__cause__, RuntimeError)
+    assert "simulated mid-rollback copy crash" in str(exc_info.value.__cause__)
+
+    # Handle MUST be poisoned and generation MUST have bumped pessimistically!
+    assert handle.poisoned is True
+    assert handle.generation == gen_before + 1
+
+    # Export, save_state, training, AND sampler paths MUST all refuse the poisoned handle!
+    with pytest.raises(ServiceUnavailableError, match="poisoned"):
+        engine.export_sampler_weights("m-opt-poison", "corrupt", tmp_path / "corrupt-exp")
+    with pytest.raises(ServiceUnavailableError, match="poisoned"):
+        engine.save_state("m-opt-poison", "corrupt-state", tmp_path / "corrupt-state")
+    with pytest.raises(ServiceUnavailableError, match="poisoned"):
+        engine.forward("m-opt-poison", [datum], "cross_entropy")
+    with pytest.raises(ServiceUnavailableError, match="poisoned"):
+        engine.forward_backward("m-opt-poison", [datum], "cross_entropy")
+    with pytest.raises(ServiceUnavailableError, match="poisoned"):
+        engine.optim_step("m-opt-poison", TorchAdamParams(learning_rate=1e-2))
+    with pytest.raises(ServiceUnavailableError, match="poisoned"):
+        engine.sample("s-v1", [1, 2, 3], num_samples=1)
+    with pytest.raises(ServiceUnavailableError, match="poisoned"):
+        engine.compute_logprobs("s-v1", [1, 2, 3])
 
     engine.shutdown()
