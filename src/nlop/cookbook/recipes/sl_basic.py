@@ -147,14 +147,14 @@ def run_recipe(
         )
 
     with open_service_client(args) as service_client:
-        client = create_training_client_from_args(service_client, args)
-        return run_supervised_loop(
-            client,
-            train_rows,
-            renderer,
-            cfg,
-            eval_dataset=eval_rows or None,
-        )
+        with create_training_client_from_args(service_client, args) as client:
+            return run_supervised_loop(
+                client,
+                train_rows,
+                renderer,
+                cfg,
+                eval_dataset=eval_rows or None,
+            )
 
 
 def main(argv: Sequence[str] | None = None) -> int:

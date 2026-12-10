@@ -143,14 +143,14 @@ def run_recipe(
         )
 
     with open_service_client(args) as service_client:
-        client = create_training_client_from_args(service_client, args)
-        return run_dpo_loop(
-            client,
-            pairs,
-            renderer,
-            cfg,
-            reference_client=reference_client,
-        )
+        with create_training_client_from_args(service_client, args) as client:
+            return run_dpo_loop(
+                client,
+                pairs,
+                renderer,
+                cfg,
+                reference_client=reference_client,
+            )
 
 
 def main(argv: Sequence[str] | None = None) -> int:

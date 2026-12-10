@@ -934,11 +934,16 @@ class RoleColonRenderer(Renderer):
         return self._role_label(role)
 
     def get_stop_sequences(self) -> tuple[str, ...]:
-        return (self.stop_sequence,)
+        if self.stop_sequence.strip():
+            return (self.stop_sequence,)
+        return ("\n\nUser:",)
 
     def parse_response(self, tokens: Sequence[int]) -> Message:
         raw = self.tokenizer.decode(tokens)
         text = raw.split(self.stop_sequence, 1)[0]
+        for stop_seq in self.get_stop_sequences():
+            if stop_seq in text:
+                text = text.split(stop_seq, 1)[0]
         if "<think>" in text or "</think>" in text:
             parsed = parse_xml_think_trace(text, prefilled_open=False)
             return Message(

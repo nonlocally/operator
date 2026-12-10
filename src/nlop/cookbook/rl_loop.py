@@ -286,47 +286,79 @@ def compute_group_advantages(
     return [c / denom for c in centered], True
 
 
-def _coerce_routed_experts_tensor(raw: Any) -> Any:
-    """Normalize captured ``routed_experts`` into a ``TensorData`` payload."""
+def _coerce_routed_experts_tensor(
+    raw: Any,
+    *,
+    seq_len: int | None = None,
+    action_len: int | None = None,
+    prompt_pad: int = 0,
+) -> Any:
+    """Normalize captured ``routed_experts`` into a ``TensorData`` aligned to ``seq_len``.
+
+    When ``raw`` contains one routing row per generated action token (length ``action_len``)
+    and ``prompt_pad > 0`` (``seq_len == prompt_pad + action_len``), left-pads the
+    zero-weight prompt prefix with ``prompt_pad`` zero-filled rows so the resulting
+    tensor has exact shape ``(seq_len, *per_token_dims)`` matching ``model_input``.
+    """
     if hasattr(raw, "data") and hasattr(raw, "dtype"):
-        return raw
-    if isinstance(raw, Mapping) and "data" in raw and "dtype" in raw:
-        shape = tuple(int(d) for d in raw["shape"]) if raw.get("shape") is not None else None
-        return make_tensor_data(raw["data"], dtype=raw["dtype"], shape=shape)
+        flat_vals = [int(v) for v in raw.data]
+        dtype = str(raw.dtype)
+        shape = tuple(int(d) for d in raw.shape) if getattr(raw, "shape", None) else (len(flat_vals),)
+    elif isinstance(raw, Mapping) and "data" in raw and "dtype" in raw:
+        flat_vals = [int(v) for v in raw["data"]]
+        dtype = str(raw["dtype"])
+        shape = (
+            tuple(int(d) for d in raw["shape"])
+            if raw.get("shape") is not None
+            else (len(flat_vals),)
+        )
+    else:
+        shape_dims: list[int] = []
+        cur: Any = raw
+        while isinstance(cur, Sequence) and not isinstance(cur, (str, bytes, bytearray)):
+            shape_dims.append(len(cur))
+            if not cur:
+                break
+            cur = cur[0]
 
-    # Flatten nested int sequences while inferring shape.
-    shape_dims: list[int] = []
-    cur: Any = raw
-    while isinstance(cur, Sequence) and not isinstance(cur, (str, bytes, bytearray)):
-        shape_dims.append(len(cur))
-        if not cur:
-            break
-        cur = cur[0]
+        flat_vals = []
 
-    flat: list[int] = []
+        def _walk(node: Any) -> None:
+            if isinstance(node, Sequence) and not isinstance(node, (str, bytes, bytearray)):
+                for child in node:
+                    _walk(child)
+            else:
+                if isinstance(node, bool) or not isinstance(node, int):
+                    raise ValueError(f"routed_experts entries must be ints, got {node!r}")
+                flat_vals.append(node)
 
-    def _walk(node: Any) -> None:
-        if isinstance(node, Sequence) and not isinstance(node, (str, bytes, bytearray)):
-            for child in node:
-                _walk(child)
-        else:
-            if isinstance(node, bool) or not isinstance(node, int):
-                raise ValueError(f"routed_experts entries must be ints, got {node!r}")
-            flat.append(node)
+        _walk(raw)
+        if not flat_vals:
+            return make_tensor_data((), dtype="uint8", shape=tuple(shape_dims) or (0,))
+        max_val = max(flat_vals)
+        min_val = min(flat_vals)
+        if min_val < 0:
+            raise ValueError(f"routed_experts expert index cannot be negative: {min_val}")
+        dtype = "uint8" if max_val <= 255 else "uint16"
+        expected = math.prod(shape_dims) if shape_dims else 0
+        shape = tuple(shape_dims) if expected == len(flat_vals) else (len(flat_vals),)
 
-    _walk(raw)
-    if not flat:
-        return make_tensor_data((), dtype="uint8", shape=tuple(shape_dims) or (0,))
-    max_val = max(flat)
-    min_val = min(flat)
-    if min_val < 0:
-        raise ValueError(f"routed_experts expert index cannot be negative: {min_val}")
-    dtype = "uint8" if max_val <= 255 else "uint16"
-    expected = 1
-    for dim in shape_dims:
-        expected *= dim
-    inferred_shape = tuple(shape_dims) if expected == len(flat) else (len(flat),)
-    return make_tensor_data(flat, dtype=dtype, shape=inferred_shape)
+    if seq_len is not None and shape and shape[0] != seq_len:
+        row_width = math.prod(shape[1:]) if len(shape) > 1 else 1
+        if (
+            action_len is not None
+            and shape[0] == action_len
+            and prompt_pad > 0
+            and prompt_pad + action_len == seq_len
+        ):
+            pad_elems = [0] * (prompt_pad * row_width)
+            flat_vals = pad_elems + flat_vals
+            shape = (seq_len, *shape[1:])
+        elif prompt_pad == 0 and action_len is not None and shape[0] == action_len and seq_len == action_len - 1:
+            flat_vals = flat_vals[: seq_len * row_width]
+            shape = (seq_len, *shape[1:])
+
+    return make_tensor_data(flat_vals, dtype=dtype, shape=shape)  # type: ignore[arg-type]
 
 
 def trajectories_to_datums(
@@ -434,11 +466,35 @@ def trajectories_to_datums(
                 }
                 if include_routed_experts and transition.routed_experts is not None:
                     loss_inputs["routed_experts"] = _coerce_routed_experts_tensor(
-                        transition.routed_experts
+                        transition.routed_experts,
+                        seq_len=len(input_tokens),
+                        action_len=len(action_tokens),
+                        prompt_pad=len(prompt_tokens) - 1 if prompt_tokens else 0,
                     )
                 datums.append(make_datum(make_model_input(input_tokens), loss_inputs))
 
     return datums
+
+
+def _complete_with_optional_seed(
+    completer: TokenCompleter,
+    obs: Any,
+    stop_cond: Sequence[int | str],
+    seed: int | None,
+) -> Any:
+    if seed is None:
+        return completer.complete(obs, stop=stop_cond)
+    fn = completer.complete
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(obs, stop=stop_cond)
+    accepts_seed = "seed" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+    if accepts_seed:
+        return fn(obs, stop=stop_cond, seed=seed)
+    return fn(obs, stop=stop_cond)
 
 
 def rollout_env(
@@ -446,14 +502,16 @@ def rollout_env(
     completer: TokenCompleter,
     *,
     max_turns: int = 32,
+    rollout_seed: int | None = None,
 ) -> Trajectory:
     """Execute one episode of ``env`` using ``completer``."""
     _validate_int(max_turns, "max_turns", minimum=1)
     obs, stop_cond = env.initial_observation()
     transitions: list[Transition] = []
 
-    for _ in range(max_turns):
-        completion = completer.complete(obs, stop=stop_cond)
+    for turn_idx in range(max_turns):
+        turn_seed = (rollout_seed + turn_idx * 997) if rollout_seed is not None else None
+        completion = _complete_with_optional_seed(completer, obs, stop_cond, turn_seed)
         step_res = env.step(completion.tokens)
         transitions.append(
             Transition(
@@ -512,19 +570,28 @@ def rollout_group(
     max_turns: int = 32,
     step: int | None = None,
     policy_version: int | None = None,
+    group_seed: int | None = None,
 ) -> TrajectoryGroup:
     """Roll out every ``Env`` in ``builder`` (concurrently) and score the resulting group."""
     envs = list(builder.make_envs())
     if not envs:
         raise ValueError("EnvGroupBuilder.make_envs() returned zero environments")
 
+    rollout_seeds = [
+        (group_seed + idx * 1_000_003) if group_seed is not None else None
+        for idx in range(len(envs))
+    ]
     workers = min(max(1, int(max_workers)), len(envs))
     if workers <= 1 or len(envs) == 1:
-        trajectories = [rollout_env(env, completer, max_turns=max_turns) for env in envs]
+        trajectories = [
+            rollout_env(env, completer, max_turns=max_turns, rollout_seed=r_seed)
+            for env, r_seed in zip(envs, rollout_seeds)
+        ]
     else:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [
-                pool.submit(rollout_env, env, completer, max_turns=max_turns) for env in envs
+                pool.submit(rollout_env, env, completer, max_turns=max_turns, rollout_seed=r_seed)
+                for env, r_seed in zip(envs, rollout_seeds)
             ]
             trajectories = [fut.result() for fut in futures]
 
@@ -562,6 +629,8 @@ def _build_rl_loss_fn_config(config: RLConfig) -> dict[str, Any]:
         "r3_mode": config.r3_mode,
         "max_tokens": config.max_tokens,
     }
+    if config.loss_fn == "dr_grpo":
+        cfg["max_completion_tokens"] = config.max_tokens
     if config.tis_cap is not None:
         cfg["tis_cap"] = config.tis_cap
     cfg.update(config.loss_fn_config)
@@ -632,28 +701,29 @@ def run_rl_loop(
                 ),
                 timeout=config.timeout_seconds,
             )
-            sampling_params = make_sampling_params(
-                max_tokens=config.max_tokens,
-                temperature=config.temperature,
-                top_p=config.top_p,
-                top_k=config.top_k,
-                seed=config.seed + step_idx,
-                logprobs=True,
-                return_routed_experts=(config.r3_mode == "replay"),
-            )
-            completer = ServiceTokenCompleter(
-                sampling_client,
-                sampling_params,
-                timeout=config.timeout_seconds,
-            )
-
-            builders = list(dataset.get_batch(step_idx))
-            if not builders:
-                raise ValueError(f"RLDataset.get_batch({step_idx}) returned zero builders")
-
             groups: list[TrajectoryGroup] = []
             try:
-                for builder in builders:
+                sampling_params = make_sampling_params(
+                    max_tokens=config.max_tokens,
+                    temperature=config.temperature,
+                    top_p=config.top_p,
+                    top_k=config.top_k,
+                    seed=config.seed + step_idx,
+                    logprobs=True,
+                    return_routed_experts=(config.r3_mode == "replay"),
+                )
+                completer = ServiceTokenCompleter(
+                    sampling_client,
+                    sampling_params,
+                    timeout=config.timeout_seconds,
+                )
+
+                builders = list(dataset.get_batch(step_idx))
+                if not builders:
+                    raise ValueError(f"RLDataset.get_batch({step_idx}) returned zero builders")
+
+                for group_idx, builder in enumerate(builders):
+                    group_seed = config.seed + step_idx * 100_000_007 + group_idx * 100_003
                     groups.append(
                         rollout_group(
                             builder,
@@ -662,6 +732,7 @@ def run_rl_loop(
                             max_turns=config.max_turns_per_episode,
                             step=step_num,
                             policy_version=policy_version,
+                            group_seed=group_seed,
                         )
                     )
             except RewardMeasurementFault:
@@ -691,6 +762,9 @@ def run_rl_loop(
                 if metrics_jsonl is not None:
                     append_jsonl(metrics_jsonl, record)
                 continue
+            finally:
+                if hasattr(sampling_client, "close") and callable(sampling_client.close):
+                    sampling_client.close()
 
             consecutive_faults = 0
 

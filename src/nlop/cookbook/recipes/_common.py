@@ -7,6 +7,7 @@ import contextlib
 import importlib
 import json
 import os
+import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -186,26 +187,48 @@ def open_service_client(args: argparse.Namespace) -> Iterator[Any]:
         )
         transport = prop_mod.PropagatorSessionTransport(prop_client, session_cfg)
         with transport:
-            client = service_client_cls(transport=transport)
-            yield client
+            with service_client_cls(transport=transport) as client:
+                yield client
         return
 
     if getattr(args, "in_process_reference", False):
         server_mod = importlib.import_module("nlop.service.server")
         engine_mod = importlib.import_module("nlop.service.engine_base")
-        engine = engine_mod.ReferenceCPUEngine()
-        with server_mod.OperatorServiceServer(engine=engine, host="127.0.0.1", port=0) as srv:
-            yield service_client_cls(base_url=srv.url)
+        tok_spec = str(getattr(args, "tokenizer", "reference")).strip().lower()
+        vocab_size = (
+            ByteLevelReferenceTokenizer().vocab_size
+            if tok_spec in ("reference", "byte", "byte-level", "byte_level")
+            else 256
+        )
+        engine = engine_mod.ReferenceCPUEngine(vocab_size=vocab_size)
+        out_dir = getattr(args, "output_dir", None)
+        with contextlib.ExitStack() as stack:
+            if out_dir is not None:
+                ckpt_dir = Path(out_dir) / "checkpoints"
+            else:
+                ckpt_dir = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            srv = stack.enter_context(
+                server_mod.OperatorServiceServer(
+                    engine=engine,
+                    checkpoint_dir=ckpt_dir,
+                    host="127.0.0.1",
+                    port=0,
+                )
+            )
+            client = stack.enter_context(service_client_cls(base_url=srv.url))
+            yield client
         return
 
     auth_token = _read_env_secret(getattr(args, "auth_token_env", None))
     uds_path = getattr(args, "uds_path", None)
-    service_url = getattr(args, "service_url", None) or "http://127.0.0.1:8080"
+    service_url = getattr(args, "service_url", None) or "http://127.0.0.1:8790"
 
     if uds_path is not None:
-        yield service_client_cls(uds_path=str(uds_path), auth_token=auth_token)
+        with service_client_cls(uds_path=str(uds_path), auth_token=auth_token) as client:
+            yield client
     else:
-        yield service_client_cls(base_url=service_url, auth_token=auth_token)
+        with service_client_cls(base_url=service_url, auth_token=auth_token) as client:
+            yield client
 
 
 def create_training_client_from_args(
@@ -229,4 +252,5 @@ def create_training_client_from_args(
     return service_client.create_lora_training_client(
         base_model=args.base_model,
         lora_config=lora_cfg,
+        r3_mode=r3_mode,
     )

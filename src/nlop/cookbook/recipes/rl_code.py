@@ -250,8 +250,10 @@ def run_recipe(
         if training_client is not None:
             return run_rl_loop(training_client, dataset, cfg)
         with open_service_client(args) as service_client:
-            client = create_training_client_from_args(service_client, args, r3_mode=args.r3_mode)
-            return run_rl_loop(client, dataset, cfg)
+            with create_training_client_from_args(
+                service_client, args, r3_mode=args.r3_mode
+            ) as client:
+                return run_rl_loop(client, dataset, cfg)
     finally:
         if owns_backend and hasattr(backend, "close") and callable(backend.close):
             backend.close()

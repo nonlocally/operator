@@ -136,11 +136,13 @@ def run_recipe(
         )
 
     with open_service_client(args) as service_client:
+        owns_student = student_training_client is None
         student = (
             student_training_client
             if student_training_client is not None
             else create_training_client_from_args(service_client, args)
         )
+        owns_teacher = teacher_sampling_client is None
         if teacher_sampling_client is not None:
             teacher = teacher_sampling_client
         else:
@@ -152,13 +154,19 @@ def run_recipe(
                 )
             else:
                 teacher = service_client.create_sampling_client(base_model=teacher_model)
-        return run_on_policy_distillation_loop(
-            student,
-            teacher,
-            prompts,
-            renderer,
-            cfg,
-        )
+        try:
+            return run_on_policy_distillation_loop(
+                student,
+                teacher,
+                prompts,
+                renderer,
+                cfg,
+            )
+        finally:
+            if owns_teacher and hasattr(teacher, "close") and callable(teacher.close):
+                teacher.close()
+            if owns_student and hasattr(student, "close") and callable(student.close):
+                student.close()
 
 
 def main(argv: Sequence[str] | None = None) -> int:

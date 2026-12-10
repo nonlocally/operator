@@ -140,7 +140,7 @@ class DPOConfig:
     eps: float = 1e-8
     weight_decay: float = 0.0
     grad_clip_norm: float = 1.0
-    ref_logprobs_key: str = "reference_logprobs"
+    ref_logprobs_key: str = "ref_logprobs"
     save_every: int = 0
     publish_every: int = 0
     log_dir: Path | str | None = None
@@ -223,7 +223,7 @@ def build_dpo_pair_datums(
     renderer: Renderer,
     reference_client: SamplingClientProtocol,
     *,
-    ref_logprobs_key: str = "reference_logprobs",
+    ref_logprobs_key: str = "ref_logprobs",
     timeout: float | None = None,
 ) -> tuple[Any, Any, float, float]:
     """Render ``(chosen, rejected)`` DPO datums with frozen reference logprobs.
@@ -304,6 +304,7 @@ def run_dpo_loop(
         raise ValueError("DPO dataset must be non-empty")
 
     pairs = [PreferencePair.from_raw(item) for item in dataset]
+    owns_reference = reference_client is None
     if reference_client is None:
         reference_client = resolve_future(
             training_client.save_weights_and_get_sampling_client(name="dpo-reference"),
@@ -459,6 +460,8 @@ def run_dpo_loop(
                 },
             )
     finally:
+        if owns_reference and hasattr(reference_client, "close") and callable(reference_client.close):
+            reference_client.close()
         wb.finish()
 
     return history
@@ -674,44 +677,48 @@ def run_on_policy_distillation_loop(
                 ),
                 timeout=config.timeout_seconds,
             )
-            sampling_params = make_sampling_params(
-                max_tokens=config.max_tokens,
-                temperature=config.temperature,
-                top_p=config.top_p,
-                top_k=config.top_k,
-                stop=stop_strings,
-                stop_token_ids=stop_ids,
-                seed=config.seed + step_idx,
-                logprobs=True,
-                return_routed_experts=False,
-            )
-            student_completer = ServiceTokenCompleter(
-                student_sampler,
-                sampling_params,
-                timeout=config.timeout_seconds,
-            )
-
-            # Collect student rollouts and dispatch teacher logprob scoring.
             pending_teacher: list[tuple[list[int], Any, Any]] = []
-            for p_idx, p_toks in enumerate(batch_prompt_tokens):
-                prompt_mi = make_model_input(p_toks)
-                completions = student_completer.sample_many(
-                    prompt_mi,
-                    num_samples=config.group_size,
-                    seed=config.seed + step_idx * 1000 + p_idx,
+            try:
+                sampling_params = make_sampling_params(
+                    max_tokens=config.max_tokens,
+                    temperature=config.temperature,
+                    top_p=config.top_p,
+                    top_k=config.top_k,
+                    stop=stop_strings,
+                    stop_token_ids=stop_ids,
+                    seed=config.seed + step_idx,
+                    logprobs=True,
+                    return_routed_experts=False,
                 )
-                for comp in completions:
-                    if not comp.tokens:
-                        continue
-                    if comp.logprobs is None or len(comp.logprobs) != len(comp.tokens):
-                        raise ValueError(
-                            "On-policy distillation requires per-token student logprobs"
-                        )
-                    full_tokens = [*p_toks, *comp.tokens]
-                    teacher_fut = teacher_sampling_client.compute_logprobs(
-                        make_model_input(full_tokens)
+                student_completer = ServiceTokenCompleter(
+                    student_sampler,
+                    sampling_params,
+                    timeout=config.timeout_seconds,
+                )
+
+                # Collect student rollouts and dispatch teacher logprob scoring.
+                for p_idx, p_toks in enumerate(batch_prompt_tokens):
+                    prompt_mi = make_model_input(p_toks)
+                    completions = student_completer.sample_many(
+                        prompt_mi,
+                        num_samples=config.group_size,
+                        seed=config.seed + step_idx * 1000 + p_idx,
                     )
-                    pending_teacher.append((p_toks, comp, teacher_fut))
+                    for comp in completions:
+                        if not comp.tokens:
+                            continue
+                        if comp.logprobs is None or len(comp.logprobs) != len(comp.tokens):
+                            raise ValueError(
+                                "On-policy distillation requires per-token student logprobs"
+                            )
+                        full_tokens = [*p_toks, *comp.tokens]
+                        teacher_fut = teacher_sampling_client.compute_logprobs(
+                            make_model_input(full_tokens)
+                        )
+                        pending_teacher.append((p_toks, comp, teacher_fut))
+            finally:
+                if hasattr(student_sampler, "close") and callable(student_sampler.close):
+                    student_sampler.close()
 
             groups: list[TrajectoryGroup] = []
             per_group_advs: list[list[list[float]]] = []

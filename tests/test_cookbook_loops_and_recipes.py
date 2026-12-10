@@ -370,8 +370,8 @@ def test_trajectories_to_datums_alignment_and_r3_routed_experts():
     assert d.loss_fn_inputs["logprobs"].data == pytest.approx((0.0, 0.0, -0.1, -0.2, -0.3))
     assert d.loss_fn_inputs["advantages"].data == pytest.approx((0.0, 0.0, 0.75, 0.75, 0.75))
     assert d.loss_fn_inputs["routed_experts"].dtype == "uint8"
-    assert d.loss_fn_inputs["routed_experts"].shape == (3, 2)
-    assert d.loss_fn_inputs["routed_experts"].data == (1, 2, 3, 4, 5, 6)
+    assert d.loss_fn_inputs["routed_experts"].shape == (5, 2)
+    assert d.loss_fn_inputs["routed_experts"].data == (0, 0, 0, 0, 1, 2, 3, 4, 5, 6)
 
     # Per-token advantages (used by on-policy distillation)
     per_tok_datums = trajectories_to_datums(
@@ -677,8 +677,8 @@ def test_dpo_loop_reference_snapshot_and_paired_datums(tmp_path: Path):
     batch_datums = client.fb_calls[0]["data"]
     assert len(batch_datums) == 4
     for d in batch_datums:
-        assert "reference_logprobs" in d.loss_fn_inputs
-        assert len(d.loss_fn_inputs["reference_logprobs"].data) == d.model_input.length
+        assert "ref_logprobs" in d.loss_fn_inputs
+        assert len(d.loss_fn_inputs["ref_logprobs"].data) == d.model_input.length
     assert (log_dir / "summary.json").exists()
 
 
