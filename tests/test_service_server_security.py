@@ -2434,6 +2434,8 @@ def test_r5_n1_double_timeout_on_move_on_never_drops_second_op(tmp_path: Path):
             "short_timeout_fb": False,
             "short_timeout_opt": False,
             "strip_committed_key": False,
+            "drop_fb_before_send": False,
+            "drop_opt_after_commit": False,
         }
         observed_keys: dict[str, list[str]] = {"fb": [], "opt": []}
 
@@ -2442,11 +2444,19 @@ def test_r5_n1_double_timeout_on_move_on_never_drops_second_op(tmp_path: Path):
                 idem = (headers or {}).get(HEADER_IDEMPOTENCY_KEY, "")
                 if method == "POST" and path.endswith("/forward_backward"):
                     observed_keys["fb"].append(idem)
+                    if script["drop_fb_before_send"]:
+                        script["drop_fb_before_send"] = False
+                        raise TimeoutError("simulated pre-send drop of A")
                     if script["short_timeout_fb"]:
                         script["short_timeout_fb"] = False
                         return real_t.request(method, path, payload, headers, timeout=0.15)
                 if method == "POST" and path.endswith("/optim_step"):
                     observed_keys["opt"].append(idem)
+                    if script["drop_opt_after_commit"]:
+                        script["drop_opt_after_commit"] = False
+                        st_ok, _raw_ok = real_t.request(method, path, payload, headers, timeout)
+                        assert st_ok == 200
+                        raise TimeoutError("simulated post-commit response drop of B")
                     if script["short_timeout_opt"]:
                         script["short_timeout_opt"] = False
                         return real_t.request(method, path, payload, headers, timeout=0.15)
@@ -2606,6 +2616,44 @@ def test_r5_n1_double_timeout_on_move_on_never_drops_second_op(tmp_path: Path):
                 ckpt_c = tc.save_state("after-double-timeout").result(timeout=5.0)
                 assert ckpt_c.kind == "state"
                 assert tc.next_seq == 7
+
+                # --- Case 4: A lost pre-send, B commits under shared_seq=True, B's response
+                #     drops and B's idempotency entry is evicted while committed_seq_keys still
+                #     records B's key -> exact retry trusts committed_idempotency_key == idem_key
+                #     and raises AmbiguousCommitError(committed=True, current_op_sent=True)! ---
+                script["drop_fb_before_send"] = True
+                with pytest.raises(TimeoutError):
+                    tc.forward_backward([datum], "cross_entropy").result(timeout=5.0)
+                assert tc.next_seq == 7
+                assert fb_calls == 3
+
+                script["drop_opt_after_commit"] = True
+                with pytest.raises(TimeoutError):
+                    tc.optim_step(adam).result(timeout=5.0)
+                key_b4 = observed_keys["opt"][-1]
+                assert opt_calls == 3  # B committed on server!
+                assert tc._pending_ambiguous is not None
+                assert tc._pending_ambiguous.idem_key == key_b4
+                assert tc._pending_ambiguous.shared_seq is True
+
+                # Evict B's IdempotencyStore entry while committed_seq_keys[7] still holds key_b4.
+                with srv.idempotency_store._lock:
+                    srv.idempotency_store._entries.clear()
+
+                # Exact retry of B MUST report current_op_sent=True / current_op_applied=True
+                # and MUST NOT re-execute B!
+                with pytest.raises(AmbiguousCommitError) as amb4:
+                    tc.optim_step(adam).result(timeout=5.0)
+                assert observed_keys["opt"][-1] == key_b4
+                assert amb4.value.committed is True
+                assert amb4.value.current_op_sent is True
+                assert amb4.value.current_op_applied is True
+                assert amb4.value.seq == 7
+                assert amb4.value.expected_seq == 8
+                assert amb4.value.details.get("committed_idempotency_key") == key_b4
+                assert opt_calls == 3  # Zero double-apply!
+                assert tc.next_seq == 8
+                assert tc._pending_ambiguous is None
 
 
 

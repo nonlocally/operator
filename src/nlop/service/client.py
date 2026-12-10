@@ -625,44 +625,35 @@ class TrainingClient:
                 else None
             )
             if has_valid_expected and expected_seq > cur_seq:
-                different_key_committed = committed_key is not None and committed_key != idem_key
                 pending_shared = pending is not None and pending.shared_seq
-                if (
-                    different_key_committed
+                in_recovery = (
+                    committed_key is not None
                     or pending_shared
                     or (self._pending_moved_on and pending is not None)
-                ):
+                    or (is_exact_retry and expected_seq == cur_seq + 1)
+                )
+                if in_recovery:
+                    if committed_key is not None:
+                        applied = committed_key == idem_key
+                    elif pending_shared or (self._pending_moved_on and pending is not None):
+                        applied = False
+                    else:
+                        applied = is_exact_retry
                     self._next_seq = expected_seq
                     self._pending_ambiguous = None
                     self._pending_moved_on = False
-                    raise AmbiguousCommitError(
-                        f"An earlier mutation at seq {cur_seq} committed on server "
-                        f"(expected_seq={expected_seq}); current operation was not applied",
-                        committed=True,
-                        current_op_sent=False,
-                        seq=cur_seq,
-                        expected_seq=expected_seq,
-                        details=(
-                            {"committed_idempotency_key": committed_key}
-                            if committed_key is not None
-                            else None
-                        ),
-                    ) from exc
-                if (
-                    is_exact_retry
-                    and expected_seq == cur_seq + 1
-                    and not pending_shared
-                    and (committed_key is None or committed_key == idem_key)
-                ):
-                    self._next_seq = expected_seq
-                    self._pending_ambiguous = None
-                    self._pending_moved_on = False
-                    raise AmbiguousCommitError(
+                    msg = (
                         f"Mutation at seq {cur_seq} committed on server "
                         f"(expected_seq={expected_seq}), "
-                        "but its cached response was evicted before retry",
+                        "but its cached response was evicted before retry"
+                        if applied
+                        else f"An earlier mutation at seq {cur_seq} committed on server "
+                        f"(expected_seq={expected_seq}); current operation was not applied"
+                    )
+                    raise AmbiguousCommitError(
+                        msg,
                         committed=True,
-                        current_op_sent=True,
+                        current_op_sent=applied,
                         seq=cur_seq,
                         expected_seq=expected_seq,
                         details=(
