@@ -6,6 +6,7 @@ import collections
 import datetime
 import errno
 import hmac
+import inspect
 import ipaddress
 import os
 import signal
@@ -33,6 +34,7 @@ from nlop.service.protocol import (
     BLOB_URI_PREFIX,
     DEFAULT_MAX_INLINE_RESPONSE_BYTES,
     DEFAULT_MAX_REQUEST_BYTES,
+    HEADER_ADMIN_TOKEN,
     HEADER_EMERGENCY_CHECKPOINT,
     HEADER_FENCING_TOKEN,
     HEADER_IDEMPOTENCY_KEY,
@@ -86,6 +88,58 @@ from nlop.service.types import (
 from nlop.telemetry import atomic_write_bytes
 
 _UMASK_LOCK = threading.Lock()
+DEFAULT_STAGED_BLOBS_DIR = "/workspace/.nlprop_blobs"
+DEFAULT_MAX_STAGED_BLOB_BYTES = 64 * 1024 * 1024
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def _method_accepts_params(fn: Any, required: tuple[str, ...]) -> bool:
+    """Inspect ``fn`` signature once to detect optional keyword parameters cleanly."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    return all(name in params for name in required)
+
+
+def _read_regular_file_capped_nofollow(path: Path, max_bytes: int) -> bytes:
+    """Open ``path`` with ``O_NOFOLLOW``, enforce ``max_bytes`` BEFORE full read, return bytes."""
+    try:
+        fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
+    except OSError as exc:
+        raise CheckpointIntegrityError("Staged blob path rejected") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise CheckpointIntegrityError("Staged blob path rejected")
+        if st.st_size > max_bytes:
+            raise ServiceValidationError(
+                f"Staged blob exceeds max_staged_blob_bytes ({max_bytes})",
+                status_code=413,
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ServiceValidationError(
+                    f"Staged blob exceeds max_staged_blob_bytes ({max_bytes})",
+                    status_code=413,
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except (CheckpointIntegrityError, ServiceValidationError):
+        raise
+    except OSError as exc:
+        raise CheckpointIntegrityError("Staged blob path rejected") from exc
+    finally:
+        os.close(fd)
 
 
 class LeaseFence:
@@ -118,56 +172,118 @@ class LeaseFence:
         self._lease_id: str | None = lease_id.strip() if isinstance(lease_id, str) else None
         self._fencing_token: int | None = fencing_token
         self._revoked: bool = False
+        self._revoked_at_token: int | None = None
         self._revoked_reason: str | None = None
+        self._file_unreadable: bool = False
+        self._file_unreadable_reason: str | None = None
         self._lease_file: Path | None = Path(lease_file) if lease_file is not None else None
         self._lease_env_prefix: str | None = (
-            lease_env_prefix.strip() if isinstance(lease_env_prefix, str) and lease_env_prefix.strip() else None
+            lease_env_prefix.strip()
+            if isinstance(lease_env_prefix, str) and lease_env_prefix.strip()
+            else None
         )
+
+    def _read_lease_file_doc(self, path: Path) -> Mapping[str, Any] | None:
+        """Read ``lease_file`` safely, tolerating transient mid-write empty/partial reads."""
+        for attempt in range(3):
+            if path.is_symlink() or not path.is_file():
+                self._file_unreadable = True
+                self._file_unreadable_reason = "lease_file_missing_or_symlink"
+                return None
+            try:
+                raw = _read_regular_file_nofollow(path)
+                if not raw.strip():
+                    if attempt < 2:
+                        time.sleep(0.01)
+                        continue
+                    self._file_unreadable = True
+                    self._file_unreadable_reason = "lease_file_empty"
+                    return None
+                doc = parse_strict_json(raw)
+            except ServiceError:
+                if attempt < 2:
+                    time.sleep(0.01)
+                    continue
+                self._file_unreadable = True
+                self._file_unreadable_reason = "lease_file_unreadable"
+                return None
+            if not isinstance(doc, Mapping):
+                self._file_unreadable = True
+                self._file_unreadable_reason = "lease_file_invalid"
+                return None
+            self._file_unreadable = False
+            self._file_unreadable_reason = None
+            return doc
+        return None
 
     def _refresh_locked(self) -> None:
         if self._lease_file is not None:
-            path = self._lease_file
-            if path.is_symlink() or not path.is_file():
-                self._revoked = True
-                self._revoked_reason = "lease_file_missing_or_symlink"
-                return
-            try:
-                raw = _read_regular_file_nofollow(path)
-                doc = parse_strict_json(raw)
-            except ServiceError:
-                self._revoked = True
-                self._revoked_reason = "lease_file_unreadable"
-                return
-            if not isinstance(doc, Mapping):
-                self._revoked = True
-                self._revoked_reason = "lease_file_invalid"
-                return
-            if doc.get("revoked") is True:
-                self._revoked = True
-                self._revoked_reason = str(doc.get("reason") or "lease_file_revoked")
-                return
-            file_lid = doc.get("lease_id")
-            if isinstance(file_lid, str) and file_lid.strip():
-                self._lease_id = file_lid.strip()
-            file_tok = doc.get("fencing_token")
-            if isinstance(file_tok, int) and not isinstance(file_tok, bool) and file_tok >= 0:
-                if self._fencing_token is None or file_tok >= self._fencing_token:
-                    self._fencing_token = file_tok
+            doc = self._read_lease_file_doc(self._lease_file)
+            if doc is not None:
+                file_lid = doc.get("lease_id")
+                file_tok_raw = doc.get("fencing_token")
+                file_tok = (
+                    file_tok_raw
+                    if isinstance(file_tok_raw, int)
+                    and not isinstance(file_tok_raw, bool)
+                    and file_tok_raw >= 0
+                    else None
+                )
+                file_revoked = doc.get("revoked") is True
+                if file_revoked:
+                    if file_tok is not None and (
+                        self._fencing_token is None or file_tok >= self._fencing_token
+                    ):
+                        self._fencing_token = file_tok
+                    self._revoked = True
+                    self._revoked_at_token = self._fencing_token
+                    self._revoked_reason = str(doc.get("reason") or "lease_file_revoked")
+                else:
+                    if self._revoked:
+                        # Valid rotated lease file can un-revoke ONLY with strictly higher token!
+                        if (
+                            file_tok is not None
+                            and self._revoked_at_token is not None
+                            and file_tok > self._revoked_at_token
+                        ):
+                            self._fencing_token = file_tok
+                            if isinstance(file_lid, str) and file_lid.strip():
+                                self._lease_id = file_lid.strip()
+                            self._revoked = False
+                            self._revoked_at_token = None
+                            self._revoked_reason = None
+                    else:
+                        if file_tok is not None and (
+                            self._fencing_token is None or file_tok >= self._fencing_token
+                        ):
+                            self._fencing_token = file_tok
+                            if isinstance(file_lid, str) and file_lid.strip():
+                                self._lease_id = file_lid.strip()
+                        elif (
+                            file_tok is None
+                            and isinstance(file_lid, str)
+                            and file_lid.strip()
+                            and self._lease_id is None
+                        ):
+                            self._lease_id = file_lid.strip()
 
         if self._lease_env_prefix is not None:
             prefix = self._lease_env_prefix
             rev = os.environ.get(f"{prefix}_REVOKED", "").strip().lower()
             if rev in ("1", "true", "yes"):
                 self._revoked = True
+                self._revoked_at_token = self._fencing_token
                 self._revoked_reason = "lease_env_revoked"
                 return
             env_lid = os.environ.get(f"{prefix}_LEASE_ID", "").strip()
-            if env_lid:
-                self._lease_id = env_lid
             env_tok = os.environ.get(f"{prefix}_FENCING_TOKEN", "").strip()
-            if env_tok and env_tok.isdigit():
-                tok_val = int(env_tok)
-                if self._fencing_token is None or tok_val >= self._fencing_token:
+            tok_val = int(env_tok) if (env_tok and env_tok.isdigit()) else None
+            if not self._revoked:
+                if env_lid:
+                    self._lease_id = env_lid
+                if tok_val is not None and (
+                    self._fencing_token is None or tok_val >= self._fencing_token
+                ):
                     self._fencing_token = tok_val
 
     def snapshot(self) -> dict[str, Any]:
@@ -176,22 +292,36 @@ class LeaseFence:
             return {
                 "active": bool(
                     self._revoked
+                    or self._file_unreadable
                     or self._lease_id is not None
                     or self._fencing_token is not None
                 ),
                 "lease_id": self._lease_id,
                 "fencing_token": self._fencing_token,
-                "revoked": self._revoked,
-                "revoked_reason": self._revoked_reason,
+                "revoked": bool(self._revoked or self._file_unreadable),
+                "revoked_reason": self._revoked_reason or self._file_unreadable_reason,
             }
+
+    def public_status(self) -> dict[str, bool]:
+        """Return safe unauthenticated status booleans with ZERO token/ID disclosure."""
+        snap = self.snapshot()
+        return {
+            "active": bool(snap["active"]),
+            "revoked": bool(snap["revoked"]),
+        }
 
     def verify(self, req_lease_id: str | None, req_fencing_token: int | None) -> None:
         """Fail closed with :class:`LeaseFencedError` if lease/token is stale, wrong, or revoked."""
         with self._lock:
             self._refresh_locked()
+            if self._file_unreadable:
+                raise LeaseFencedError(
+                    "Lease file is missing, symlinked, or unreadable",
+                    details={"revoked": True},
+                )
             if self._revoked:
                 raise LeaseFencedError(
-                    f"Lease is revoked ({self._revoked_reason or 'revoked'})",
+                    "Lease is revoked",
                     details={"revoked": True},
                 )
             if self._lease_id is None and self._fencing_token is None:
@@ -210,12 +340,8 @@ class LeaseFence:
                     )
                 if req_fencing_token != self._fencing_token:
                     raise LeaseFencedError(
-                        f"Stale or mismatched fencing_token {req_fencing_token} != "
-                        f"active token {self._fencing_token}",
-                        details={
-                            "observed_fencing_token": req_fencing_token,
-                            "active_fencing_token": self._fencing_token,
-                        },
+                        "Stale or mismatched fencing_token for leased server",
+                        details={"fencing_token_mismatch": True},
                     )
 
     def update(
@@ -225,25 +351,63 @@ class LeaseFence:
         lease_id: str | None = None,
         fencing_token: int | None = None,
         reason: str | None = None,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
-        """Revoke the current lease or atomically advance the active lease fence."""
+        """Strictly monotonic lease fence: revoke permanently or advance with higher token."""
         with self._lock:
+            self._refresh_locked()
             if revoke:
                 self._revoked = True
-                self._revoked_reason = reason or "revoked"
-            else:
-                if fencing_token is not None:
-                    if self._fencing_token is not None and fencing_token < self._fencing_token:
-                        raise LeaseFencedError(
-                            f"Cannot regress fencing_token from {self._fencing_token} "
-                            f"to {fencing_token}"
-                        )
-                    self._fencing_token = fencing_token
+                if self._fencing_token is not None:
+                    self._revoked_at_token = (
+                        self._fencing_token
+                        if self._revoked_at_token is None
+                        else max(self._revoked_at_token, self._fencing_token)
+                    )
+                self._revoked_reason = self._revoked_reason or reason or "revoked"
+                return self.public_status()
+
+            if self._revoked:
+                # Once revoked, clearing revocation requires BOTH admin auth AND strictly higher token!
+                min_prev = (
+                    self._revoked_at_token
+                    if self._revoked_at_token is not None
+                    else self._fencing_token
+                )
+                if not is_admin or fencing_token is None or (
+                    min_prev is not None and fencing_token <= min_prev
+                ):
+                    raise LeaseFencedError(
+                        "Cannot un-revoke a revoked lease without admin auth and strictly "
+                        "higher fencing_token",
+                        details={"revoked": True},
+                    )
+                self._fencing_token = fencing_token
                 if lease_id is not None:
                     self._lease_id = lease_id
                 self._revoked = False
+                self._revoked_at_token = None
                 self._revoked_reason = None
-            return self.snapshot()
+                return self.public_status()
+
+            if fencing_token is not None:
+                if self._fencing_token is not None and fencing_token < self._fencing_token:
+                    raise LeaseFencedError(
+                        "Cannot regress fencing_token on an active lease",
+                        details={"fencing_token_regression": True},
+                    )
+                self._fencing_token = fencing_token
+            if lease_id is not None:
+                if (
+                    self._lease_id is not None
+                    and not hmac.compare_digest(lease_id, self._lease_id)
+                ):
+                    if fencing_token is None:
+                        raise LeaseFencedError(
+                            "Changing lease_id requires advancing fencing_token"
+                        )
+                self._lease_id = lease_id
+            return self.public_status()
 
 
 @dataclass
@@ -252,12 +416,15 @@ class _IdempotencyEntry:
     done_event: threading.Event = field(default_factory=threading.Event)
     completed: bool = False
     succeeded: bool = False
+    in_flight: bool = True
+    committed_result: dict[str, Any] | None = None
+    committed_extra: dict[str, Any] | None = None
     status_code: int = 500
     response_bytes: bytes = b""
 
 
 class IdempotencyStore:
-    """Bounded LRU idempotency cache with in-flight duplicate join and payload conflict detection."""
+    """Bounded LRU idempotency cache with in-flight join, committed redelivery, and conflict detection."""
 
     def __init__(self, *, max_entries: int = 1024) -> None:
         if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries < 1:
@@ -272,7 +439,7 @@ class IdempotencyStore:
         self,
         key: tuple[str, str, int, str],
         request_sha256: str,
-    ) -> tuple[Literal["execute", "cached", "wait"], _IdempotencyEntry]:
+    ) -> tuple[Literal["execute", "cached", "wait", "redeliver"], _IdempotencyEntry]:
         with self._lock:
             existing = self._entries.get(key)
             if existing is not None:
@@ -282,24 +449,43 @@ class IdempotencyStore:
                         "Idempotency key reused with a different request payload",
                         details={"idempotency_key": key[3]},
                     )
-                if existing.completed:
+                if existing.completed and existing.succeeded:
                     return "cached", existing
+                if existing.in_flight:
+                    return "wait", existing
+                if existing.committed_result is not None:
+                    # Previous mutation committed on engine, but response delivery/spill failed!
+                    # Retry delivery ONLY (never re-execute engine mutation or fail seq check).
+                    existing.in_flight = True
+                    existing.done_event = threading.Event()
+                    return "redeliver", existing
                 return "wait", existing
 
             # Evict oldest completed entries if full (never evict active in-flight entries).
             if len(self._entries) >= self._max_entries:
                 to_drop: list[tuple[str, str, int, str]] = []
                 for k, entry in self._entries.items():
-                    if entry.completed:
+                    if entry.completed and not entry.in_flight:
                         to_drop.append(k)
                         if len(self._entries) - len(to_drop) < self._max_entries:
                             break
                 for k in to_drop:
                     self._entries.pop(k, None)
 
-            created = _IdempotencyEntry(request_sha256=request_sha256)
+            created = _IdempotencyEntry(request_sha256=request_sha256, in_flight=True)
             self._entries[key] = created
             return "execute", created
+
+    def mark_committed(
+        self,
+        entry: _IdempotencyEntry,
+        result_dict: dict[str, Any],
+        extra_env: dict[str, Any] | None = None,
+    ) -> None:
+        """Persist committed engine result in memory BEFORE fallible spill/serialization."""
+        with self._lock:
+            entry.committed_result = result_dict
+            entry.committed_extra = extra_env
 
     def complete_success(
         self,
@@ -313,6 +499,9 @@ class IdempotencyStore:
             entry.response_bytes = response_bytes
             entry.succeeded = True
             entry.completed = True
+            entry.in_flight = False
+            entry.committed_result = None
+            entry.committed_extra = None
             entry.done_event.set()
 
     def complete_failure(
@@ -326,9 +515,14 @@ class IdempotencyStore:
             entry.status_code = status_code
             entry.response_bytes = response_bytes
             entry.succeeded = False
-            entry.completed = True
-            if self._entries.get(key) is entry:
-                self._entries.pop(key, None)
+            entry.in_flight = False
+            if entry.committed_result is not None:
+                # KEEP entry in store so same-key retry redelivers without re-mutating!
+                entry.completed = False
+            else:
+                entry.completed = True
+                if self._entries.get(key) is entry:
+                    self._entries.pop(key, None)
             entry.done_event.set()
 
 
@@ -340,6 +534,7 @@ class _ModelSession:
     session_epoch: int = 1
     next_seq: int = 1
     step: int = 0
+    weight_version: int = 0
     restored_step: int = 0
 
 
@@ -531,6 +726,7 @@ class OperatorServiceServer:
         port: int = 0,
         uds_path: Path | str | None = None,
         auth_token: str | None = None,
+        admin_token: str | None = None,
         allow_non_loopback: bool = False,
         lease_id: str | None = None,
         fencing_token: int | None = None,
@@ -538,8 +734,12 @@ class OperatorServiceServer:
         lease_env_prefix: str | None = None,
         max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES,
         max_inline_response_bytes: int = DEFAULT_MAX_INLINE_RESPONSE_BYTES,
+        max_staged_blob_bytes: int = DEFAULT_MAX_STAGED_BLOB_BYTES,
+        max_spilled_blobs: int = 256,
+        spilled_blob_ttl_seconds: float = 3600.0,
         idempotency_max_entries: int = 1024,
         drain_timeout_seconds: float = 30.0,
+        staged_blobs_dir: Path | str | None = None,
         allowed_staged_blob_dir: Path | str | None = None,
     ) -> None:
         if (
@@ -555,11 +755,31 @@ class OperatorServiceServer:
         ):
             raise ServiceValidationError("max_inline_response_bytes must be a positive integer")
         if (
+            isinstance(max_staged_blob_bytes, bool)
+            or not isinstance(max_staged_blob_bytes, int)
+            or max_staged_blob_bytes <= 0
+        ):
+            raise ServiceValidationError("max_staged_blob_bytes must be a positive integer")
+        if (
+            isinstance(max_spilled_blobs, bool)
+            or not isinstance(max_spilled_blobs, int)
+            or max_spilled_blobs < 1
+        ):
+            raise ServiceValidationError("max_spilled_blobs must be a positive integer")
+        if (
+            isinstance(spilled_blob_ttl_seconds, bool)
+            or not isinstance(spilled_blob_ttl_seconds, (int, float))
+            or spilled_blob_ttl_seconds <= 0.0
+        ):
+            raise ServiceValidationError("spilled_blob_ttl_seconds must be positive")
+        if (
             isinstance(drain_timeout_seconds, bool)
             or not isinstance(drain_timeout_seconds, (int, float))
             or drain_timeout_seconds < 0.0
         ):
             raise ServiceValidationError("drain_timeout_seconds must be a non-negative number")
+        if admin_token is not None and (not isinstance(admin_token, str) or not admin_token):
+            raise ServiceValidationError("admin_token must be a non-empty string when provided")
 
         self.uds_path: Path | None = Path(uds_path).absolute() if uds_path is not None else None
         if self.uds_path is None:
@@ -579,19 +799,35 @@ class OperatorServiceServer:
         self.engine: TrainingBackendEngine = (
             engine if engine is not None else ReferenceCPUEngine()
         )
+        self._save_state_accepts_extra = _method_accepts_params(
+            self.engine.save_state, ("checkpoint_id", "metadata")
+        )
+        self._export_sampler_accepts_extra = _method_accepts_params(
+            self.engine.export_sampler_weights, ("checkpoint_id", "metadata")
+        )
         self.checkpoint_store = CheckpointStore(checkpoint_dir)
         self._blob_dir = self.checkpoint_store.root_dir / "_blobs"
         if self._blob_dir.is_symlink():
             raise CheckpointIntegrityError("Server blob directory cannot be a symlink")
         self._blob_dir.mkdir(mode=0o700, exist_ok=True)
         os.chmod(self._blob_dir, 0o700)
+        self._blob_lock = threading.Lock()
+        self._blob_lru: collections.OrderedDict[str, float] = collections.OrderedDict()
+        self._max_spilled_blobs = max_spilled_blobs
+        self._spilled_blob_ttl_seconds = float(spilled_blob_ttl_seconds)
 
-        self._allowed_staged_blob_dir: Path | None = (
-            Path(allowed_staged_blob_dir).resolve()
-            if allowed_staged_blob_dir is not None
-            else None
+        raw_staged_dir = (
+            staged_blobs_dir
+            if staged_blobs_dir is not None
+            else allowed_staged_blob_dir
         )
+        # Refuse path-based staged_blobs unless explicitly configured (B1).
+        self._staged_blobs_dir: Path | None = (
+            Path(raw_staged_dir).absolute() if raw_staged_dir is not None else None
+        )
+        self._max_staged_blob_bytes = max_staged_blob_bytes
         self._auth_token = auth_token
+        self._admin_token = admin_token
         self.max_request_bytes = max_request_bytes
         self.max_inline_response_bytes = max_inline_response_bytes
         self.drain_timeout_seconds = float(drain_timeout_seconds)
@@ -669,7 +905,12 @@ class OperatorServiceServer:
             return True
 
     def _secrets(self) -> tuple[str, ...]:
-        return (self._auth_token,) if self._auth_token else ()
+        items: list[str] = []
+        if self._auth_token:
+            items.append(self._auth_token)
+        if self._admin_token:
+            items.append(self._admin_token)
+        return tuple(items)
 
     def _check_auth(self, norm_headers: Mapping[str, str]) -> None:
         if not self._auth_token:
@@ -678,6 +919,18 @@ class OperatorServiceServer:
         expected = f"Bearer {self._auth_token}"
         if not hmac.compare_digest(header, expected):
             raise ServiceAuthError("Missing or invalid Bearer token")
+
+    def _check_admin_auth(self, norm_headers: Mapping[str, str]) -> bool:
+        """Check ``admin_token`` via ``X-Nlop-Admin-Token`` or ``Authorization: Bearer``."""
+        if not self._admin_token:
+            return False
+        hdr_admin = norm_headers.get(HEADER_ADMIN_TOKEN.lower(), "")
+        if hdr_admin and hmac.compare_digest(hdr_admin, self._admin_token):
+            return True
+        hdr_auth = norm_headers.get("authorization", "")
+        if hdr_auth and hmac.compare_digest(hdr_auth, f"Bearer {self._admin_token}"):
+            return True
+        return False
 
     def _enter_in_flight(self, *, mutating: bool, allow_emergency: bool = False) -> None:
         with self._drain_cond:
@@ -696,13 +949,31 @@ class OperatorServiceServer:
             if self._in_flight == 0:
                 self._drain_cond.notify_all()
 
+    def _evict_spilled_blobs_locked(self, now: float) -> None:
+        expired = [
+            d
+            for d, ts in self._blob_lru.items()
+            if (now - ts) > self._spilled_blob_ttl_seconds
+        ]
+        for digest in expired:
+            self._blob_lru.pop(digest, None)
+            (self._blob_dir / f"{digest}.bin").unlink(missing_ok=True)
+        while len(self._blob_lru) > self._max_spilled_blobs:
+            old_digest, _ = self._blob_lru.popitem(last=False)
+            (self._blob_dir / f"{old_digest}.bin").unlink(missing_ok=True)
+
     def _store_blob_bytes(self, raw: bytes) -> tuple[str, int]:
         digest = bytes_sha256(raw)
         target = self._blob_dir / f"{digest}.bin"
         if target.is_symlink():
             raise CheckpointIntegrityError("Refusing to write blob over symlink")
-        if not target.exists():
-            atomic_write_bytes(target, raw, mode=0o600)
+        with self._blob_lock:
+            now = time.monotonic()
+            if not target.exists():
+                atomic_write_bytes(target, raw, mode=0o600)
+            self._blob_lru[digest] = now
+            self._blob_lru.move_to_end(digest)
+            self._evict_spilled_blobs_locked(now)
         return digest, len(raw)
 
     def _read_blob_bytes(self, digest: str) -> bytes:
@@ -711,9 +982,13 @@ class OperatorServiceServer:
         target = self._blob_dir / f"{digest}.bin"
         if target.is_symlink():
             raise CheckpointIntegrityError("Symlink blob entry rejected")
-        if not target.exists():
-            raise KeyError(f"Blob not found: sha256:{digest}")
-        data = _read_regular_file_nofollow(target)
+        with self._blob_lock:
+            if not target.exists():
+                raise KeyError(f"Blob not found: sha256:{digest}")
+            data = _read_regular_file_nofollow(target)
+            if digest in self._blob_lru:
+                self._blob_lru[digest] = time.monotonic()
+                self._blob_lru.move_to_end(digest)
         actual = bytes_sha256(data)
         if not hmac.compare_digest(actual, digest):
             raise CheckpointIntegrityError(
@@ -899,9 +1174,11 @@ class OperatorServiceServer:
                 current_epoch=cur_epoch,
             )
 
-        # Step 3: Idempotency check / in-flight join keyed by (scope, model_id, epoch, key).
+        # Step 3: Idempotency check / in-flight join / committed redelivery keyed by
+        # (scope, model_id, epoch, key).
         store_key: tuple[str, str, int, str] | None = None
         entry: _IdempotencyEntry | None = None
+        redeliver = False
         if idem_key is not None:
             store_key = (scope, model_id, cur_epoch, idem_key)
             mode, entry = self.idempotency_store.begin(store_key, req_sha256)
@@ -910,55 +1187,65 @@ class OperatorServiceServer:
             if mode == "wait":
                 entry.done_event.wait()
                 return entry.status_code, entry.response_bytes
+            if mode == "redeliver":
+                redeliver = True
 
         try:
-            with session.lock:
-                # Re-verify model still exists after lock acquisition.
-                with self._state_lock:
-                    if model_id not in self._models:
-                        raise KeyError(f"Unknown model_id: {model_id!r}")
-                    locked_epoch = session.session_epoch
-                    locked_restored = session.restored_step
-
-                # Step 4: Post-lock lease fence check!
-                self.lease_fence.verify(lease_id, fencing_token)
-
-                # Step 5: Post-lock epoch check (in case load_state ran while waiting on lock).
-                if req_epoch is not None and req_epoch != locked_epoch:
-                    raise SessionEpochChangedError(
-                        f"Session epoch changed for model {model_id!r}: "
-                        f"request carried epoch {req_epoch}, current epoch is {locked_epoch}",
-                        restored_step=locked_restored,
-                        current_epoch=locked_epoch,
-                    )
-
-                # Step 6: Strict per-model seq check under lock!
-                if seq is not None and seq != session.next_seq:
-                    raise SequenceOrderError(
-                        f"Out-of-order seq for model {model_id!r}: "
-                        f"expected {session.next_seq}, got {seq}",
-                        details={
-                            "expected_seq": session.next_seq,
-                            "observed_seq": seq,
-                            "session_epoch": session.session_epoch,
-                        },
-                    )
-
-                result_dict = fn(session)
-
-                # Step 7: Advance session state atomically after mutation succeeds.
-                if is_load_state:
+            if redeliver and entry is not None and entry.committed_result is not None:
+                result_dict = entry.committed_result
+                extra_env = entry.committed_extra
+            else:
+                with session.lock:
+                    # Re-verify exact session identity after lock acquisition (Important 1)!
                     with self._state_lock:
-                        session.session_epoch += 1
-                        session.next_seq = 1
-                        session.restored_step = int(result_dict.get("step", 0))
-                        result_dict["session_epoch"] = session.session_epoch
-                        result_dict["next_seq"] = session.next_seq
-                        result_dict["restored_step"] = session.restored_step
-                elif seq is not None:
-                    session.next_seq += 1
+                        if self._models.get(model_id) is not session:
+                            raise KeyError(f"Unknown model_id: {model_id!r}")
+                        locked_epoch = session.session_epoch
+                        locked_restored = session.restored_step
 
-            extra_env = extra_rpc_fn(result_dict) if extra_rpc_fn is not None else None
+                    # Step 4: Post-lock lease fence check!
+                    self.lease_fence.verify(lease_id, fencing_token)
+
+                    # Step 5: Post-lock epoch check (in case load_state ran while waiting on lock).
+                    if req_epoch is not None and req_epoch != locked_epoch:
+                        raise SessionEpochChangedError(
+                            f"Session epoch changed for model {model_id!r}: "
+                            f"request carried epoch {req_epoch}, current epoch is {locked_epoch}",
+                            restored_step=locked_restored,
+                            current_epoch=locked_epoch,
+                        )
+
+                    # Step 6: Strict per-model seq check under lock!
+                    if seq is not None and seq != session.next_seq:
+                        raise SequenceOrderError(
+                            f"Out-of-order seq for model {model_id!r}: "
+                            f"expected {session.next_seq}, got {seq}",
+                            details={
+                                "expected_seq": session.next_seq,
+                                "observed_seq": seq,
+                                "session_epoch": session.session_epoch,
+                            },
+                        )
+
+                    result_dict = fn(session)
+
+                    # Step 7: Advance session state atomically after mutation succeeds.
+                    if is_load_state:
+                        with self._state_lock:
+                            session.session_epoch += 1
+                            session.next_seq = 1
+                            session.restored_step = int(result_dict.get("step", 0))
+                            result_dict["session_epoch"] = session.session_epoch
+                            result_dict["next_seq"] = session.next_seq
+                            result_dict["restored_step"] = session.restored_step
+                    elif seq is not None:
+                        session.next_seq += 1
+
+                extra_env = extra_rpc_fn(result_dict) if extra_rpc_fn is not None else None
+                # B5: Record committed outcome in IdempotencyStore BEFORE fallible spill/disk write!
+                if store_key is not None and entry is not None:
+                    self.idempotency_store.mark_committed(entry, result_dict, extra_env)
+
             if allow_spill:
                 final_obj = self._maybe_spill_result(
                     result_dict,
@@ -995,6 +1282,7 @@ class OperatorServiceServer:
         with self._state_lock:
             num_models = len(self._models)
             num_samplers = len(self._samplers)
+        lease_status = self.lease_fence.public_status()
         return {
             "ok": True,
             "status": "draining" if draining else "ok",
@@ -1004,8 +1292,25 @@ class OperatorServiceServer:
             "in_flight": in_flight,
             "models": num_models,
             "samplers": num_samplers,
-            "lease": self.lease_fence.snapshot(),
+            "lease": lease_status,
+            "lease_active": lease_status["active"],
+            "lease_revoked": lease_status["revoked"],
         }
+
+    def _op_get_model(self, model_id: str) -> dict[str, Any]:
+        with self._state_lock:
+            session = self._models.get(model_id)
+            if session is None:
+                raise KeyError(f"Unknown model_id: {model_id!r}")
+            return {
+                "model_id": session.model_id,
+                "base_model": session.base_model,
+                "step": session.step,
+                "weight_version": session.weight_version,
+                "session_epoch": session.session_epoch,
+                "next_seq": session.next_seq,
+                "restored_step": session.restored_step,
+            }
 
     def _op_capabilities(self) -> dict[str, Any]:
         caps = self.engine.capabilities()
@@ -1077,6 +1382,7 @@ class OperatorServiceServer:
             session_epoch=initial_epoch,
             next_seq=1,
             step=meta.step,
+            weight_version=meta.weight_version,
             restored_step=restored_step,
         )
         with self._state_lock:
@@ -1095,9 +1401,13 @@ class OperatorServiceServer:
             if session is None:
                 raise KeyError(f"Unknown model_id: {model_id!r}")
         with session.lock:
+            with self._state_lock:
+                if self._models.get(model_id) is not session:
+                    raise KeyError(f"Unknown model_id: {model_id!r}")
             self.engine.close_model(model_id)
             with self._state_lock:
-                self._models.pop(model_id, None)
+                if self._models.get(model_id) is session:
+                    self._models.pop(model_id, None)
         return {"closed": True, "model_id": model_id}
 
     def _op_forward(self, model_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -1107,6 +1417,9 @@ class OperatorServiceServer:
             if session is None:
                 raise KeyError(f"Unknown model_id: {model_id!r}")
         with session.lock:
+            with self._state_lock:
+                if self._models.get(model_id) is not session:
+                    raise KeyError(f"Unknown model_id: {model_id!r}")
             out = self.engine.forward(
                 model_id,
                 req["datums"],
@@ -1137,6 +1450,7 @@ class OperatorServiceServer:
         req = validate_optim_step_request(payload)
         out = self.engine.optim_step(session.model_id, req["adam_params"])
         session.step = out.step
+        session.weight_version = out.weight_version
         return out.to_dict()
 
     def _op_save_state(
@@ -1154,9 +1468,7 @@ class OperatorServiceServer:
             "session_epoch": session.session_epoch,
             "next_seq": next_seq_after,
         }
-        # Engines with optional checkpoint_id/metadata kwargs receive lean session metadata;
-        # generic TrainingBackendEngine implementations receive the 3-arg signature cleanly.
-        try:
+        if self._save_state_accepts_extra:
             self.engine.save_state(
                 session.model_id,
                 req["name"],
@@ -1164,7 +1476,7 @@ class OperatorServiceServer:
                 checkpoint_id=ckpt_id,  # type: ignore[call-arg]
                 metadata=lean_meta,  # type: ignore[call-arg]
             )
-        except TypeError:
+        else:
             self.engine.save_state(session.model_id, req["name"], ckpt_dir)
 
         info = self.checkpoint_store.register_verified_dir("state", ckpt_id, ckpt_dir)
@@ -1197,6 +1509,7 @@ class OperatorServiceServer:
             load_optimizer=req["load_optimizer"],
         )
         session.step = meta.step
+        session.weight_version = meta.weight_version
         out = meta.to_dict()
         out["checkpoint_uri"] = info.uri
         out["manifest_sha256"] = info.manifest_sha256
@@ -1210,7 +1523,7 @@ class OperatorServiceServer:
         req = validate_save_weights_request(payload)
         ckpt_id = self.checkpoint_store.allocate_checkpoint_id(req["name"], step=session.step)
         export_dir = self.checkpoint_store.checkpoint_dir("sampler_weights", ckpt_id)
-        try:
+        if self._export_sampler_accepts_extra:
             self.engine.export_sampler_weights(
                 session.model_id,
                 req["name"],
@@ -1218,7 +1531,7 @@ class OperatorServiceServer:
                 checkpoint_id=ckpt_id,  # type: ignore[call-arg]
                 metadata=req["metadata"],  # type: ignore[call-arg]
             )
-        except TypeError:
+        else:
             self.engine.export_sampler_weights(session.model_id, req["name"], export_dir)
 
         info = self.checkpoint_store.register_verified_dir("sampler_weights", ckpt_id, export_dir)
@@ -1250,6 +1563,9 @@ class OperatorServiceServer:
                 if session is None:
                     raise KeyError(f"Unknown model_id: {req['model_id']!r}")
             with session.lock:
+                with self._state_lock:
+                    if self._models.get(req["model_id"]) is not session:
+                        raise KeyError(f"Unknown model_id: {req['model_id']!r}")
                 exported, export_dir = self._op_save_weights_for_sampler(
                     session, {"name": f"sampler-{sampler_id}"}
                 )
@@ -1313,6 +1629,57 @@ class OperatorServiceServer:
         lps = self.engine.compute_logprobs(sampler_id, req["prompt"])
         return {"logprobs": list(lps), "sampler_id": sampler_id}
 
+    def _read_confined_staged_blob(self, raw_path: str, expected_sha: str) -> bytes:
+        """Strictly confine staged blob reads inside ``allowed_staged_blob_dir`` with zero oracle leak."""
+        if self._staged_blobs_dir is None:
+            raise ServiceError(
+                "Path-based staged_blobs are disabled unless allowed_staged_blob_dir is configured",
+                status_code=403,
+                error_code="staged_blobs_forbidden",
+            )
+        if not isinstance(raw_path, str) or not raw_path or "\x00" in raw_path:
+            raise CheckpointIntegrityError("Staged blob path rejected")
+        root = self._staged_blobs_dir
+        if root.is_symlink() or not root.is_dir():
+            raise CheckpointIntegrityError("Staged blobs directory is unavailable")
+        resolved_root = root.resolve()
+
+        candidate = Path(raw_path)
+        if not candidate.is_absolute():
+            candidate = root / candidate
+
+        # Refuse symlink target or symlink components inside allowed_staged_blob_dir.
+        try:
+            rel_parts = candidate.absolute().relative_to(root.absolute()).parts
+        except ValueError as exc:
+            raise CheckpointIntegrityError("Staged blob path rejected") from exc
+        if not rel_parts or any(part in ("", ".", "..") for part in rel_parts):
+            raise CheckpointIntegrityError("Staged blob path rejected")
+
+        cur = root.absolute()
+        for part in rel_parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise CheckpointIntegrityError("Staged blob path rejected")
+
+        resolved_candidate = cur.resolve()
+        if resolved_candidate == resolved_root or not resolved_candidate.is_relative_to(
+            resolved_root
+        ):
+            raise CheckpointIntegrityError("Staged blob path rejected")
+
+        # Filename MUST match the declared 64-hex SHA-256 (optional standard content extension).
+        allowed_names = (
+            expected_sha,
+            f"{expected_sha}.bin",
+            f"{expected_sha}.json",
+            f"{expected_sha}.blob",
+        )
+        if cur.name not in allowed_names:
+            raise CheckpointIntegrityError("Staged blob filename does not match declared sha256")
+
+        return _read_regular_file_capped_nofollow(cur, self._max_staged_blob_bytes)
+
     def _resolve_staged_blobs(self, raw_staged: Any) -> dict[str, bytes]:
         if raw_staged is None:
             return {}
@@ -1335,31 +1702,22 @@ class OperatorServiceServer:
 
             data: bytes
             if isinstance(spec, str):
-                p = Path(spec)
-                if self._allowed_staged_blob_dir is not None:
-                    resolved = p.resolve()
-                    if not resolved.is_relative_to(self._allowed_staged_blob_dir):
-                        raise CheckpointIntegrityError(
-                            "Staged blob path escapes allowed_staged_blob_dir"
-                        )
-                data = _read_regular_file_nofollow(p)
+                data = self._read_confined_staged_blob(spec, expected_sha)
             elif isinstance(spec, Mapping):
                 declared_sha = spec.get("sha256")
                 if declared_sha is not None and not hmac.compare_digest(
                     str(declared_sha), expected_sha
                 ):
-                    raise CheckpointIntegrityError("staged_blobs entry sha256 mismatch")
+                    raise CheckpointIntegrityError("Staged blob integrity verification failed")
                 if "data_b64" in spec:
                     data = decode_base64_bytes(spec["data_b64"], "staged_blobs.data_b64")
+                    if len(data) > self._max_staged_blob_bytes:
+                        raise ServiceValidationError(
+                            f"Staged blob exceeds max_staged_blob_bytes ({self._max_staged_blob_bytes})",
+                            status_code=413,
+                        )
                 elif "path" in spec and isinstance(spec["path"], str):
-                    p = Path(spec["path"])
-                    if self._allowed_staged_blob_dir is not None:
-                        resolved = p.resolve()
-                        if not resolved.is_relative_to(self._allowed_staged_blob_dir):
-                            raise CheckpointIntegrityError(
-                                "Staged blob path escapes allowed_staged_blob_dir"
-                            )
-                    data = _read_regular_file_nofollow(p)
+                    data = self._read_confined_staged_blob(spec["path"], expected_sha)
                 else:
                     raise ServiceValidationError(
                         "staged_blobs entry mapping requires 'path' or 'data_b64'"
@@ -1367,7 +1725,10 @@ class OperatorServiceServer:
             else:
                 raise ServiceValidationError("staged_blobs entry must be a file path or object")
 
-            verify_blob_bytes(ref, data)
+            try:
+                verify_blob_bytes(ref, data)
+            except CheckpointIntegrityError as exc:
+                raise CheckpointIntegrityError("Staged blob integrity verification failed") from exc
             verified[expected_sha] = data
         return verified
 
@@ -1455,6 +1816,14 @@ class OperatorServiceServer:
 
             if method == "capabilities":
                 return self._json_reply(200, {"ok": True, "result": self._op_capabilities(), **call_meta})
+
+            if method == "get_model":
+                mid = resolved_payload.get("model_id")
+                if not is_safe_id(mid):
+                    raise ServiceValidationError("get_model requires valid 'model_id'")
+                return self._json_reply(
+                    200, {"ok": True, "result": self._op_get_model(str(mid)), **call_meta}
+                )
 
             if method == "list_checkpoints":
                 kind = resolved_payload.get("kind")
@@ -1693,6 +2062,36 @@ class OperatorServiceServer:
             if method == "POST" and route == "/rpc":
                 return self._dispatch_rpc(norm_headers, raw_body)
 
+            # Admin/control lease revocation & fencing endpoint (B2).
+            if method == "POST" and route == "/v1/lease/fence":
+                is_admin = self._check_admin_auth(norm_headers)
+                if self._admin_token is not None:
+                    if not is_admin:
+                        raise ServiceAuthError(
+                            "POST /v1/lease/fence requires valid admin_token",
+                            status_code=403,
+                        )
+                else:
+                    self._check_auth(norm_headers)
+                payload = parse_strict_json(raw_body)
+                req = validate_lease_fence_request(payload)
+                if self._admin_token is None:
+                    # Without separate admin_token, require active matching lease credentials
+                    # when a lease is configured (and non-admin can NEVER un-revoke!).
+                    lease_snap = self.lease_fence.snapshot()
+                    if lease_snap["active"]:
+                        h_lid, h_tok, _, _, _ = self._extract_lease_and_meta(norm_headers)
+                        if not lease_snap["revoked"]:
+                            self.lease_fence.verify(h_lid, h_tok)
+                lease_status = self.lease_fence.update(
+                    revoke=req["revoke"],
+                    lease_id=req["lease_id"],
+                    fencing_token=req["fencing_token"],
+                    reason=req["reason"],
+                    is_admin=is_admin,
+                )
+                return self._json_reply(200, {"ok": True, "lease": lease_status})
+
             # All remaining /v1/* routes enforce Bearer auth when configured.
             self._check_auth(norm_headers)
 
@@ -1710,18 +2109,6 @@ class OperatorServiceServer:
                     content_type="application/octet-stream",
                     extra_headers={"X-Nlop-Blob-Sha256": digest},
                 )
-
-            # Admin/control lease revocation & fencing endpoint.
-            if method == "POST" and route == "/v1/lease/fence":
-                payload = parse_strict_json(raw_body)
-                req = validate_lease_fence_request(payload)
-                snap = self.lease_fence.update(
-                    revoke=req["revoke"],
-                    lease_id=req["lease_id"],
-                    fencing_token=req["fencing_token"],
-                    reason=req["reason"],
-                )
-                return self._json_reply(200, {"ok": True, "lease": snap})
 
             # Checkpoint listing & lookup.
             if method == "GET" and route == "/v1/checkpoints":
@@ -1769,6 +2156,9 @@ class OperatorServiceServer:
                 model_id = urllib.parse.unquote(parts[0])
                 if not is_safe_id(model_id):
                     raise ServiceValidationError(f"Unsafe model_id: {model_id!r}")
+
+                if len(parts) == 1 and method == "GET":
+                    return self._json_reply(200, self._op_get_model(model_id))
 
                 if len(parts) == 1 and method == "DELETE":
                     lease_id, fencing_token, idem_key, _, _ = self._extract_lease_and_meta(
@@ -1887,6 +2277,9 @@ class OperatorServiceServer:
                 sampler_id = urllib.parse.unquote(parts[0])
                 if not is_safe_id(sampler_id):
                     raise ServiceValidationError(f"Unsafe sampler_id: {sampler_id!r}")
+
+                if len(parts) == 1 and method == "GET":
+                    return self._json_reply(200, self._op_get_model(model_id))
 
                 if len(parts) == 1 and method == "DELETE":
                     lease_id, fencing_token, idem_key, _, _ = self._extract_lease_and_meta(

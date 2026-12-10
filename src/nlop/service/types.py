@@ -13,10 +13,12 @@ from typing import Any, Literal
 from nlop.telemetry import normalize_json_value
 
 TensorDType = Literal["int64", "float32", "uint8", "uint16"]
+LogprobsMode = Literal["raw", "processed"]
 VALID_TENSOR_DTYPES: tuple[str, ...] = ("int64", "float32", "uint8", "uint16")
 VALID_R3_MODES: tuple[str, ...] = ("off", "replay")
 VALID_CHECKPOINT_KINDS: tuple[str, ...] = ("state", "sampler_weights")
 VALID_STOP_REASONS: tuple[str, ...] = ("length", "stop", "eos")
+VALID_LOGPROBS_MODES: tuple[str, ...] = ("raw", "processed")
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _BLOB_REF_RE = re.compile(r"^blob://sha256:[0-9a-f]{64}$")
@@ -197,6 +199,23 @@ def _require_nonempty_str(value: Any, label: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ServiceValidationError(f"{label} must be a non-empty string")
     return value
+
+
+def _require_sequence_field(
+    raw: Mapping[str, Any],
+    key: str,
+    label: str,
+    *,
+    default: tuple[Any, ...] = (),
+) -> tuple[Any, ...]:
+    if key not in raw:
+        return default
+    val = raw[key]
+    if val is None or isinstance(val, (str, bytes, bytearray)) or not isinstance(val, Sequence):
+        raise ServiceValidationError(
+            f"{label}.{key} must be a list/sequence, got {type(val).__name__}"
+        )
+    return tuple(val)
 
 
 def _validate_metrics_map(raw: Mapping[str, Any], label: str = "metrics") -> dict[str, float]:
@@ -621,7 +640,7 @@ class LoraConfig:
             rank=raw.get("rank", 16),
             alpha=raw.get("alpha"),
             dropout=raw.get("dropout", 0.0),
-            target_modules=tuple(raw.get("target_modules", ())),
+            target_modules=_require_sequence_field(raw, "target_modules", "LoraConfig"),
             seed=raw.get("seed"),
             train_mlp=raw.get("train_mlp", True),
             train_attn=raw.get("train_attn", True),
@@ -703,6 +722,7 @@ class SamplingParams:
     stop_token_ids: tuple[int, ...] = ()
     seed: int | None = None
     logprobs: bool = True
+    logprobs_mode: LogprobsMode = "raw"
     return_routed_experts: bool = False
 
     def __post_init__(self) -> None:
@@ -732,6 +752,11 @@ class SamplingParams:
             _require_int(self.seed, "SamplingParams.seed")
         if not isinstance(self.logprobs, bool):
             raise ServiceValidationError("SamplingParams.logprobs must be a boolean")
+        if self.logprobs_mode not in VALID_LOGPROBS_MODES:
+            raise ServiceValidationError(
+                f"SamplingParams.logprobs_mode must be one of {VALID_LOGPROBS_MODES}, "
+                f"got {self.logprobs_mode!r}"
+            )
         if not isinstance(self.return_routed_experts, bool):
             raise ServiceValidationError("SamplingParams.return_routed_experts must be a boolean")
         object.__setattr__(self, "temperature", temp)
@@ -748,6 +773,7 @@ class SamplingParams:
             "stop": list(self.stop),
             "stop_token_ids": list(self.stop_token_ids),
             "logprobs": self.logprobs,
+            "logprobs_mode": self.logprobs_mode,
             "return_routed_experts": self.return_routed_experts,
         }
         if self.seed is not None:
@@ -765,10 +791,11 @@ class SamplingParams:
             temperature=raw.get("temperature", 1.0),
             top_p=raw.get("top_p", 1.0),
             top_k=raw.get("top_k", -1),
-            stop=tuple(raw.get("stop", ())),
-            stop_token_ids=tuple(raw.get("stop_token_ids", ())),
+            stop=_require_sequence_field(raw, "stop", "SamplingParams"),
+            stop_token_ids=_require_sequence_field(raw, "stop_token_ids", "SamplingParams"),
             seed=raw.get("seed"),
             logprobs=raw.get("logprobs", True),
+            logprobs_mode=raw.get("logprobs_mode", "raw"),
             return_routed_experts=raw.get("return_routed_experts", False),
         )
 
@@ -1168,19 +1195,21 @@ class ServerCapabilities:
         return cls(
             protocol_version=raw.get("protocol_version", "nlop-service-v1"),
             engine_name=raw.get("engine_name", "reference"),
-            supported_models=tuple(raw.get("supported_models", ())),
-            supported_loss_fns=tuple(
-                raw.get(
-                    "supported_loss_fns",
-                    (
-                        "cross_entropy",
-                        "importance_sampling",
-                        "ppo",
-                        "dr_grpo",
-                        "cispo",
-                        "dpo",
-                    ),
-                )
+            supported_models=_require_sequence_field(
+                raw, "supported_models", "ServerCapabilities"
+            ),
+            supported_loss_fns=_require_sequence_field(
+                raw,
+                "supported_loss_fns",
+                "ServerCapabilities",
+                default=(
+                    "cross_entropy",
+                    "importance_sampling",
+                    "ppo",
+                    "dr_grpo",
+                    "cispo",
+                    "dpo",
+                ),
             ),
             supports_r3_replay=bool(raw.get("supports_r3_replay", True)),
             supports_multimodal=bool(raw.get("supports_multimodal", False)),

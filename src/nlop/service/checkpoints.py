@@ -363,6 +363,32 @@ def verify_checkpoint_dir(
             f"Checkpoint kind mismatch: expected {expected_kind!r}, got {kind!r}"
         )
 
+    # Validate required manifest identity fields and match against directory name & URI.
+    ckpt_id = manifest.get("checkpoint_id")
+    if not is_safe_id(ckpt_id):
+        raise CheckpointIntegrityError("Checkpoint manifest missing valid checkpoint_id")
+    if ckpt_id != ckpt.name:
+        raise CheckpointIntegrityError(
+            f"Checkpoint directory name {ckpt.name!r} != manifest checkpoint_id {ckpt_id!r}"
+        )
+    expected_uri = build_checkpoint_uri(kind, ckpt_id)
+    declared_uri = manifest.get("uri")
+    if declared_uri != expected_uri:
+        raise CheckpointIntegrityError(
+            f"Checkpoint manifest uri {declared_uri!r} != expected {expected_uri!r}"
+        )
+    for req_str in ("model_id", "base_model", "name"):
+        val = manifest.get(req_str)
+        if not isinstance(val, str) or not val.strip():
+            raise CheckpointIntegrityError(f"Checkpoint manifest missing valid {req_str!r}")
+    for req_int in ("step", "weight_version"):
+        val = manifest.get(req_int)
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise CheckpointIntegrityError(f"Checkpoint manifest missing valid {req_int!r}")
+    created_at = manifest.get("created_at")
+    if isinstance(created_at, bool) or not isinstance(created_at, (int, float)):
+        raise CheckpointIntegrityError("Checkpoint manifest missing valid 'created_at'")
+
     declared_manifest_sha = manifest.get("manifest_sha256")
     if not is_sha256_hex(declared_manifest_sha):
         raise CheckpointIntegrityError("Checkpoint manifest_sha256 must be 64-hex SHA-256")
@@ -697,7 +723,14 @@ class CheckpointStore:
                             child, root_dir=self.root_dir, expected_kind=k
                         )
                         info = self.manifest_to_info(manifest, checkpoint_path=child)
-                    except CheckpointIntegrityError:
+                    except (
+                        CheckpointIntegrityError,
+                        ServiceValidationError,
+                        KeyError,
+                        TypeError,
+                        ValueError,
+                        OSError,
+                    ):
                         continue
                     if model_id is not None and info.model_id != model_id:
                         continue

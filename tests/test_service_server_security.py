@@ -48,6 +48,7 @@ from nlop.service.protocol import (
     HEADER_NLPROP_LEASE_ID,
     HEADER_NLPROP_REQUEST_ID,
     HEADER_NLPROP_SESSION_ID,
+    bytes_sha256,
     encode_blob_envelope,
 )
 
@@ -93,6 +94,14 @@ def test_lease_fencing_pre_and_post_lock_revocation_and_lease_file(tmp_path: Pat
             with pytest.raises(LeaseFencedError):
                 tc.optim_step(AdamParams(learning_rate=0.02)).result()
             assert engine._models[tc.model_id].step == 1
+
+            # One-way latch: POST /v1/lease/fence MUST NEVER un-revoke a revoked lease!
+            with pytest.raises(LeaseFencedError):
+                good_client.fence_lease(
+                    revoke=False, lease_id="lease-alpha", fencing_token=999
+                )
+            with pytest.raises(LeaseFencedError):
+                tc.optim_step(AdamParams(learning_rate=0.02)).result()
             tc.close()
 
     # Post-lock double-check test: revoke lease WHILE call #2 is blocked waiting on per-model lock!
@@ -683,6 +692,8 @@ def test_auth_non_loopback_guard_secret_redaction_and_graceful_drain(tmp_path: P
 def test_propagator_uds_healthz_and_rpc_bridge_fencing_idempotency_staged_blobs_and_artifact(
     tmp_path: Path,
 ):
+    staged_dir = tmp_path / "staged_blobs"
+    staged_dir.mkdir(mode=0o700)
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="nlop-r-") as short_root_str:
         uds_path = Path(short_root_str) / "run" / "w.sock"
         with OperatorServiceServer(
@@ -690,6 +701,7 @@ def test_propagator_uds_healthz_and_rpc_bridge_fencing_idempotency_staged_blobs_
             uds_path=uds_path,
             lease_id="prop-lease-7",
             fencing_token=100,
+            staged_blobs_dir=staged_dir,
         ):
             transport = HTTPServiceTransport(uds_path=uds_path, max_retries=0)
 
@@ -758,10 +770,10 @@ def test_propagator_uds_healthz_and_rpc_bridge_fencing_idempotency_staged_blobs_
             assert st == 200 and doc["ok"] is True
             model_id = doc["result"]["model_id"]
 
-            # forward_backward using staged_blobs ($blob_ref verified by SHA-256!)
+            # forward_backward using staged_blobs ($blob_ref verified by SHA-256 inside staged_dir!)
             datums_bytes = dump_strict_json([_sample_datum().to_dict()])
             blob_ref = BlobRef.from_bytes(datums_bytes, content_type="application/json")
-            staged_file = tmp_path / "staged_datums.json"
+            staged_file = staged_dir / f"{blob_ref.sha256}.json"
             staged_file.write_bytes(datums_bytes)
 
             st, doc = _rpc(
@@ -777,9 +789,60 @@ def test_propagator_uds_healthz_and_rpc_bridge_fencing_idempotency_staged_blobs_
             assert st == 200 and doc["ok"] is True
             assert "loss" in doc["result"]["metrics"]
 
-            # Tampered staged blob fails closed!
-            tampered_file = tmp_path / "tampered_datums.json"
-            tampered_file.write_bytes(datums_bytes + b" ")
+            # Arbitrary outside file read via staged_blobs rejected with ZERO digest/content leak!
+            outside_secret = tmp_path / "outside_secret.txt"
+            outside_bytes = b"TOP_SECRET_CREDENTIAL_CONTENT"
+            outside_secret.write_bytes(outside_bytes)
+            outside_sha = bytes_sha256(outside_bytes)
+            st_out, doc_out = _rpc(
+                "forward_backward",
+                {
+                    "model_id": model_id,
+                    "datums": encode_blob_envelope(blob_ref),
+                    "loss_fn": "cross_entropy",
+                },
+                request_id="req-fb-outside",
+                extra_env={"staged_blobs": {blob_ref.uri: str(outside_secret)}},
+            )
+            assert st_out == 422 and doc_out["error"] == "checkpoint_integrity_error"
+            assert outside_sha not in json.dumps(doc_out)
+            assert "TOP_SECRET" not in json.dumps(doc_out)
+
+            # Symlink inside staged_blobs_dir pointing outside is rejected (O_NOFOLLOW)!
+            sym_blob = staged_dir / f"{outside_sha}.json"
+            sym_blob.symlink_to(outside_secret)
+            st_sym, doc_sym = _rpc(
+                "forward_backward",
+                {
+                    "model_id": model_id,
+                    "datums": encode_blob_envelope(BlobRef(sha256=outside_sha)),
+                    "loss_fn": "cross_entropy",
+                },
+                request_id="req-fb-sym",
+                extra_env={"staged_blobs": {f"blob://sha256:{outside_sha}": str(sym_blob)}},
+            )
+            assert st_sym == 422 and doc_sym["error"] == "checkpoint_integrity_error"
+            sym_blob.unlink()
+
+            # Filename mismatch inside staged_blobs_dir rejected!
+            wrong_name = staged_dir / "not_the_hash.json"
+            wrong_name.write_bytes(datums_bytes)
+            st_wn, doc_wn = _rpc(
+                "forward_backward",
+                {
+                    "model_id": model_id,
+                    "datums": encode_blob_envelope(blob_ref),
+                    "loss_fn": "cross_entropy",
+                },
+                request_id="req-fb-wrongname",
+                extra_env={"staged_blobs": {blob_ref.uri: str(wrong_name)}},
+            )
+            assert st_wn == 422 and doc_wn["error"] == "checkpoint_integrity_error"
+
+            # Tampered staged blob fails closed and NEVER echoes the file's actual SHA-256!
+            tampered_bytes = datums_bytes + b" "
+            tampered_sha = bytes_sha256(tampered_bytes)
+            staged_file.write_bytes(tampered_bytes)
             st_tamp, doc_tamp = _rpc(
                 "forward_backward",
                 {
@@ -788,9 +851,11 @@ def test_propagator_uds_healthz_and_rpc_bridge_fencing_idempotency_staged_blobs_
                     "loss_fn": "cross_entropy",
                 },
                 request_id="req-fb-bad",
-                extra_env={"staged_blobs": {blob_ref.uri: str(tampered_file)}},
+                extra_env={"staged_blobs": {blob_ref.uri: str(staged_file)}},
             )
             assert st_tamp == 422 and doc_tamp["error"] == "checkpoint_integrity_error"
+            assert tampered_sha not in json.dumps(doc_tamp)
+            staged_file.write_bytes(datums_bytes)
 
             # optim_step with request_id idempotency replay -> step stays 1!
             opt_payload = {
@@ -838,3 +903,497 @@ def test_propagator_uds_healthz_and_rpc_bridge_fencing_idempotency_staged_blobs_
             )
             assert st_s == 200 and doc_s["ok"] is True
             assert len(doc_s["result"]["sequences"][0]["tokens"]) == 4
+
+
+def test_health_and_fence_errors_never_leak_fencing_token_and_fence_is_one_way(tmp_path: Path):
+    secret_lease_id = "secret-lease-id-9988"
+    secret_token = 777123
+    bearer = "super-secret-bearer-token-9988"
+    admin_tok = "separate-admin-fence-secret-2026"
+    lease_file = tmp_path / "lease_watch.json"
+    lease_file.write_bytes(
+        dump_strict_json({"lease_id": secret_lease_id, "fencing_token": secret_token})
+    )
+
+    with OperatorServiceServer(
+        checkpoint_dir=tmp_path / "ckpts_noleak",
+        auth_token=bearer,
+        admin_token=admin_tok,
+        lease_file=lease_file,
+    ) as srv:
+        # Unauthenticated GET /v1/health MUST NOT leak fencing_token or lease_id!
+        unauth = HTTPServiceTransport(base_url=srv.url, max_retries=0)
+        st_h, raw_h = unauth.request("GET", "/v1/health")
+        assert st_h == 200
+        health = parse_strict_json(raw_h)
+        assert health["lease"] == {"active": True, "revoked": False}
+        assert "fencing_token" not in health
+        assert "lease_id" not in health
+        assert str(secret_token) not in raw_h.decode("utf-8")
+        assert secret_lease_id not in raw_h.decode("utf-8")
+
+        # 409 LeaseFencedError MUST NOT echo active fencing_token or lease_id!
+        authed = HTTPServiceTransport(base_url=srv.url, auth_token=bearer, max_retries=0)
+        st_bad, raw_bad = authed.request(
+            "POST",
+            "/v1/models",
+            {"base_model": "ref-small", "lora_config": {"rank": 4}},
+            {HEADER_LEASE_ID: secret_lease_id, HEADER_FENCING_TOKEN: "1"},
+        )
+        assert st_bad == 409
+        assert str(secret_token) not in raw_bad.decode("utf-8")
+        assert secret_lease_id not in raw_bad.decode("utf-8")
+
+        # POST /v1/lease/fence without admin_token MUST fail with 403 ServiceAuthError!
+        with ServiceClient(
+            srv.url,
+            auth_token=bearer,
+            lease_id=secret_lease_id,
+            fencing_token=secret_token,
+        ) as non_admin_client:
+            with pytest.raises(ServiceAuthError):
+                non_admin_client.fence_lease(revoke=True)
+
+        # With admin_token: decreasing fencing_token MUST fail closed with 409!
+        with ServiceClient(
+            srv.url,
+            auth_token=bearer,
+            admin_token=admin_tok,
+            lease_id=secret_lease_id,
+            fencing_token=secret_token,
+        ) as client:
+            with pytest.raises(LeaseFencedError):
+                client.fence_lease(fencing_token=secret_token - 1)
+
+            # Revoke via admin_token -> non-increasing un-revoke MUST stay revoked (409)!
+            client.fence_lease(revoke=True, reason="preempted")
+            with pytest.raises(LeaseFencedError):
+                client.fence_lease(
+                    revoke=False,
+                    lease_id=secret_lease_id,
+                    fencing_token=secret_token,
+                )
+            with pytest.raises(LeaseFencedError):
+                client.create_lora_training_client("ref-small", rank=4)
+
+            # Admin with STRICTLY higher fencing_token CAN cleanly rotate to new lease epoch!
+            client.fence_lease(
+                revoke=False,
+                lease_id="rotated-lease-id",
+                fencing_token=secret_token + 1,
+            )
+            # Old token still rejected!
+            with pytest.raises(LeaseFencedError):
+                client.create_lora_training_client("ref-small", rank=4)
+            # New rotated lease succeeds!
+            client.update_lease("rotated-lease-id", secret_token + 1)
+            tc = client.create_lora_training_client("ref-small", rank=4)
+            tc.close()
+
+            # Lease file rotation: revoke at token+2, same-token cannot un-revoke, token+3 rotates!
+            lease_file.write_bytes(
+                dump_strict_json(
+                    {
+                        "lease_id": "rotated-lease-id",
+                        "fencing_token": secret_token + 2,
+                        "revoked": True,
+                    }
+                )
+            )
+            with pytest.raises(LeaseFencedError):
+                client.create_lora_training_client("ref-small", rank=4)
+
+            # Same token non-revoked stays revoked!
+            lease_file.write_bytes(
+                dump_strict_json(
+                    {
+                        "lease_id": "rotated-lease-id",
+                        "fencing_token": secret_token + 2,
+                        "revoked": False,
+                    }
+                )
+            )
+            with pytest.raises(LeaseFencedError):
+                client.create_lora_training_client("ref-small", rank=4)
+
+            # Strictly higher token in lease_file rotates cleanly!
+            lease_file.write_bytes(
+                dump_strict_json(
+                    {
+                        "lease_id": "file-rotated-lease",
+                        "fencing_token": secret_token + 3,
+                        "revoked": False,
+                    }
+                )
+            )
+            client.update_lease("file-rotated-lease", secret_token + 3)
+            tc2 = client.create_lora_training_client("ref-small", rank=4)
+            tc2.close()
+
+
+def test_training_client_timeout_retries_with_same_key_and_seq_and_never_wedges(tmp_path: Path):
+    # Case 1: Transient TimeoutError after server commits -> transport retries same (key, seq)!
+    engine1 = ReferenceCPUEngine(vocab_size=32, hidden_dim=8)
+    with OperatorServiceServer(engine=engine1, checkpoint_dir=tmp_path / "ckpts_t1") as srv:
+        orig_open = HTTPServiceTransport._open_connection
+        seen_attempts: list[tuple[str, str]] = []
+        timeout_once = {"flag": True}
+
+        def _timeout_open(self, timeout):
+            conn = orig_open(self, timeout)
+            orig_req = conn.request
+            orig_get = conn.getresponse
+
+            def _w_req(method, url, body=None, headers=None, **kw):
+                conn._last_url = url  # type: ignore[attr-defined]
+                if url.endswith("/optim_step") and headers:
+                    seen_attempts.append((headers[HEADER_IDEMPOTENCY_KEY], headers[HEADER_SEQ]))
+                return orig_req(method, url, body=body, headers=headers or {}, **kw)
+
+            def _w_get():
+                resp = orig_get()
+                if timeout_once["flag"] and getattr(conn, "_last_url", "").endswith("/optim_step"):
+                    timeout_once["flag"] = False
+                    resp.read()
+                    raise TimeoutError("simulated read timeout after server applied optim_step")
+                return resp
+
+            conn.request = _w_req  # type: ignore[method-assign]
+            conn.getresponse = _w_get  # type: ignore[method-assign]
+            return conn
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(HTTPServiceTransport, "_open_connection", _timeout_open)
+            with ServiceClient(srv.url, max_retries=2, retry_backoff_seconds=0.0) as client:
+                with client.create_lora_training_client("ref-small", rank=4) as tc:
+                    tc.forward_backward([_sample_datum()], "cross_entropy").result()
+                    res1 = tc.optim_step(AdamParams(learning_rate=0.02)).result()
+                    assert res1.step == 1
+                    assert len(seen_attempts) == 2
+                    assert seen_attempts[0] == seen_attempts[1]
+                    # Subsequent calls stay perfectly in sync.
+                    tc.forward_backward([_sample_datum()], "cross_entropy").result()
+                    res2 = tc.optim_step(AdamParams(learning_rate=0.02)).result()
+                    assert res2.step == 2
+
+    # Case 2 & 3: Hard caller-visible TimeoutError (max_retries=0) does NOT permanently wedge client!
+    engine2 = ReferenceCPUEngine(vocab_size=32, hidden_dim=8)
+    with OperatorServiceServer(engine=engine2, checkpoint_dir=tmp_path / "ckpts_t2") as srv:
+        real_t = HTTPServiceTransport(base_url=srv.url, max_retries=0)
+        mode = {"behavior": "pass"}
+        recorded_opt_headers: list[tuple[str, str]] = []
+
+        class _ScriptedTimeoutTransport:
+            def request(self, method, path, payload=None, headers=None, timeout=None):
+                if path.endswith("/optim_step"):
+                    hdrs = dict(headers or {})
+                    recorded_opt_headers.append(
+                        (hdrs[HEADER_IDEMPOTENCY_KEY], hdrs[HEADER_SEQ])
+                    )
+                    if mode["behavior"] == "timeout_after_commit":
+                        mode["behavior"] = "pass"
+                        real_t.request(method, path, payload, headers, timeout)
+                        raise ServiceUnavailableError("timeout after commit")
+                    if mode["behavior"] == "timeout_before_send":
+                        mode["behavior"] = "pass"
+                        raise ServiceUnavailableError("timeout before send")
+                return real_t.request(method, path, payload, headers, timeout)
+
+            def close(self) -> None:
+                real_t.close()
+
+        with ServiceClient(transport=_ScriptedTimeoutTransport()) as client:
+            with client.create_lora_training_client("ref-small", rank=4) as tc:
+                tc.forward_backward([_sample_datum()], "cross_entropy").result()
+
+                # 2a: Timeout AFTER commit -> caller retries SAME optim_step -> reuses (key, seq)!
+                adam = AdamParams(learning_rate=0.02)
+                mode["behavior"] = "timeout_after_commit"
+                with pytest.raises(ServiceUnavailableError):
+                    tc.optim_step(adam).result()
+                assert engine2._models[tc.model_id].step == 1
+
+                recovered = tc.optim_step(adam).result()
+                assert recovered.step == 1
+                assert engine2._models[tc.model_id].step == 1
+                assert len(recorded_opt_headers) == 2
+                assert recorded_opt_headers[0] == recorded_opt_headers[1]
+
+                # 2b: Timeout AFTER commit -> caller moves on to a DIFFERENT op (forward_backward)!
+                tc.forward_backward([_sample_datum()], "cross_entropy").result()
+                mode["behavior"] = "timeout_after_commit"
+                with pytest.raises(ServiceUnavailableError):
+                    tc.optim_step(adam).result()
+                assert engine2._models[tc.model_id].step == 2
+
+                # TrainingClient reconciles authoritative next_seq from server and is NOT wedged!
+                tc.forward_backward([_sample_datum()], "cross_entropy").result()
+                step3 = tc.optim_step(adam).result()
+                assert step3.step == 3
+
+                # 2c: Timeout BEFORE reaching server -> caller moves on cleanly without wedging!
+                tc.forward_backward([_sample_datum()], "cross_entropy").result()
+                mode["behavior"] = "timeout_before_send"
+                with pytest.raises(ServiceUnavailableError):
+                    tc.optim_step(adam).result()
+                assert engine2._models[tc.model_id].step == 3
+
+                tc.forward_backward([_sample_datum()], "cross_entropy").result()
+                step4 = tc.optim_step(adam).result()
+                assert step4.step == 4
+
+
+def test_staged_blobs_disabled_when_unconfigured_and_size_cap_enforced(tmp_path: Path):
+    """Required Test 1 (B1): path-based staged_blobs refused when allowed_staged_blob_dir=None."""
+    staged_file = tmp_path / "any.json"
+    datums_bytes = dump_strict_json([_sample_datum().to_dict()])
+    ref = BlobRef.from_bytes(datums_bytes, content_type="application/json")
+    staged_file.write_bytes(datums_bytes)
+
+    # Default OperatorServiceServer has allowed_staged_blob_dir=None -> refuses ALL path staged_blobs!
+    with OperatorServiceServer(checkpoint_dir=tmp_path / "ckpts_none") as srv:
+        t = HTTPServiceTransport(base_url=srv.url, max_retries=0)
+        st_m, raw_m = t.request(
+            "POST",
+            "/rpc",
+            {"method": "create_model", "payload": {"base_model": "ref-small", "lora_config": {"rank": 4}}},
+        )
+        assert st_m == 200
+        model_id = parse_strict_json(raw_m)["result"]["model_id"]
+
+        st_forb, raw_forb = t.request(
+            "POST",
+            "/rpc",
+            {
+                "method": "forward_backward",
+                "payload": {
+                    "model_id": model_id,
+                    "datums": encode_blob_envelope(ref),
+                    "loss_fn": "cross_entropy",
+                },
+                "staged_blobs": {ref.uri: str(staged_file)},
+            },
+        )
+        assert st_forb == 403
+        assert parse_strict_json(raw_forb)["error"] == "staged_blobs_forbidden"
+
+    # Size cap enforced BEFORE reading full blob!
+    staged_dir = tmp_path / "staged_cap"
+    staged_dir.mkdir(mode=0o700)
+    big_bytes = b"A" * 1024
+    big_ref = BlobRef.from_bytes(big_bytes, content_type="application/json")
+    big_file = staged_dir / f"{big_ref.sha256}.json"
+    big_file.write_bytes(big_bytes)
+
+    with OperatorServiceServer(
+        checkpoint_dir=tmp_path / "ckpts_cap",
+        allowed_staged_blob_dir=staged_dir,
+        max_staged_blob_bytes=256,
+    ) as srv:
+        t = HTTPServiceTransport(base_url=srv.url, max_retries=0)
+        st_m, raw_m = t.request(
+            "POST",
+            "/rpc",
+            {"method": "create_model", "payload": {"base_model": "ref-small", "lora_config": {"rank": 4}}},
+        )
+        model_id = parse_strict_json(raw_m)["result"]["model_id"]
+        st_cap, _ = t.request(
+            "POST",
+            "/rpc",
+            {
+                "method": "forward_backward",
+                "payload": {
+                    "model_id": model_id,
+                    "datums": encode_blob_envelope(big_ref),
+                    "loss_fn": "cross_entropy",
+                },
+                "staged_blobs": {big_ref.uri: str(big_file)},
+            },
+        )
+        assert st_cap == 413
+
+
+def test_real_slow_engine_short_timeout_forward_backward_retries_same_key_and_seq(tmp_path: Path):
+    """Required Test 3 (B4): real slow forward_backward + short timeout retries same key & seq."""
+    fb_calls = 0
+
+    class _SlowFirstFBEngine(ReferenceCPUEngine):
+        def forward_backward(self, model_id, datums, loss_fn, loss_fn_config=None):
+            nonlocal fb_calls
+            fb_calls += 1
+            if fb_calls == 1:
+                time.sleep(0.25)
+            return super().forward_backward(model_id, datums, loss_fn, loss_fn_config)
+
+    engine = _SlowFirstFBEngine(vocab_size=32, hidden_dim=8)
+    with OperatorServiceServer(engine=engine, checkpoint_dir=tmp_path / "ckpts_slow") as srv:
+        # Short 0.12s socket timeout triggers real TimeoutError on attempt 1 while attempt 1 is
+        # still running on the server; attempt 2 joins in-flight / hits cache with same (key, seq)!
+        with ServiceClient(
+            srv.url,
+            timeout_seconds=0.12,
+            max_retries=3,
+            retry_backoff_seconds=0.05,
+        ) as client:
+            with client.create_lora_training_client("ref-small", rank=4) as tc:
+                fb = tc.forward_backward([_sample_datum()], "cross_entropy").result()
+                assert "loss" in fb.metrics
+                assert fb_calls == 1
+                # Subsequent mutations proceed without wedging!
+                step1 = tc.optim_step(AdamParams(learning_rate=0.02)).result()
+                assert step1.step == 1
+
+        # Relay-gap 409 sequence_out_of_order WITHOUT details.expected_seq MUST NOT silently resync!
+        class _RelayGapTransport:
+            def __init__(self, inner: HTTPServiceTransport) -> None:
+                self._inner = inner
+                self._fail_next_fb = False
+
+            def request(self, method, path, payload=None, headers=None, timeout=None):
+                if path.endswith("/forward_backward") and self._fail_next_fb:
+                    self._fail_next_fb = False
+                    return 409, dump_strict_json(
+                        {"ok": False, "error": "sequence_out_of_order", "message": "relay gap"}
+                    )
+                return self._inner.request(method, path, payload, headers, timeout)
+
+            def close(self) -> None:
+                self._inner.close()
+
+        relay_t = _RelayGapTransport(HTTPServiceTransport(base_url=srv.url, max_retries=0))
+        with ServiceClient(transport=relay_t) as client:
+            with client.create_lora_training_client("ref-small", rank=4) as tc:
+                relay_t._fail_next_fb = True
+                with pytest.raises(SequenceOrderError) as exc_info:
+                    tc.forward_backward([_sample_datum()], "cross_entropy").result()
+                assert "expected_seq" not in exc_info.value.details
+
+
+def test_commit_then_spill_failure_redelivers_committed_result_without_remutating(tmp_path: Path):
+    """Required Test 4 (B5): simulated spill failure after commit redelivers & keeps next_seq intact."""
+    fb_calls = 0
+
+    class _CountFBEngine(ReferenceCPUEngine):
+        def forward_backward(self, model_id, datums, loss_fn, loss_fn_config=None):
+            nonlocal fb_calls
+            fb_calls += 1
+            return super().forward_backward(model_id, datums, loss_fn, loss_fn_config)
+
+    engine = _CountFBEngine(vocab_size=32, hidden_dim=8)
+    with OperatorServiceServer(
+        engine=engine,
+        checkpoint_dir=tmp_path / "ckpts_b5",
+        max_inline_response_bytes=64,
+    ) as srv:
+        orig_store = srv._store_blob_bytes
+        fail_once = {"flag": True}
+
+        def _flaky_store(raw: bytes) -> tuple[str, int]:
+            if fail_once["flag"]:
+                fail_once["flag"] = False
+                raise OSError("simulated disk full during spill write")
+            return orig_store(raw)
+
+        srv._store_blob_bytes = _flaky_store  # type: ignore[method-assign]
+        t = HTTPServiceTransport(base_url=srv.url, max_retries=0)
+        st_m, raw_m = t.request(
+            "POST",
+            "/v1/models",
+            {"base_model": "ref-small", "lora_config": {"rank": 4}},
+        )
+        assert st_m == 200
+        model_id = parse_strict_json(raw_m)["model_id"]
+
+        fb_payload = {"datums": [_sample_datum().to_dict()], "loss_fn": "cross_entropy"}
+        fb_headers = {
+            HEADER_IDEMPOTENCY_KEY: "b5-key-1",
+            HEADER_SEQ: "1",
+            HEADER_SESSION_EPOCH: "1",
+        }
+        # Attempt 1: engine commits forward_backward & advances next_seq -> 2, then spill fails 500!
+        st1, _ = t.request("POST", f"/v1/models/{model_id}/forward_backward", fb_payload, fb_headers)
+        assert st1 == 500
+        assert fb_calls == 1
+
+        # Attempt 2 with SAME key & seq: redelivers committed result WITHOUT re-running engine!
+        st2, raw2 = t.request(
+            "POST", f"/v1/models/{model_id}/forward_backward", fb_payload, fb_headers
+        )
+        assert st2 == 200
+        assert parse_strict_json(raw2)["result_ref"].startswith("blob://sha256:")
+        assert fb_calls == 1
+
+        # Next optim_step with seq=2 succeeds cleanly!
+        st_opt, raw_opt = t.request(
+            "POST",
+            f"/v1/models/{model_id}/optim_step",
+            {"adam_params": AdamParams(learning_rate=0.02).to_dict()},
+            {
+                HEADER_IDEMPOTENCY_KEY: "b5-opt-2",
+                HEADER_SEQ: "2",
+                HEADER_SESSION_EPOCH: "1",
+            },
+        )
+        assert st_opt == 200
+        assert parse_strict_json(raw_opt)["step"] == 1
+
+
+def test_http_validation_string_stop_spilled_blob_lru_and_corrupt_checkpoint_listing(
+    tmp_path: Path,
+):
+    """Important 3, 7, 8: HTTP 400 on string stop, spilled blob LRU cleanup, resilient listing."""
+    engine = ReferenceCPUEngine(vocab_size=32, hidden_dim=8)
+    with OperatorServiceServer(
+        engine=engine,
+        checkpoint_dir=tmp_path / "ckpts_misc",
+        max_inline_response_bytes=64,
+        max_spilled_blobs=2,
+    ) as srv:
+        t = HTTPServiceTransport(base_url=srv.url, max_retries=0)
+        with ServiceClient(srv.url) as client:
+            tc = client.create_lora_training_client("ref-small", rank=4)
+            ckpt = tc.save_state("valid-ckpt").result()
+            sampler = tc.save_weights_and_get_sampling_client("valid-sampler")
+
+            # Important 3: bare string "</s>" for stop returns HTTP 400 (never splits chars!).
+            st_bad, _ = t.request(
+                "POST",
+                f"/v1/samplers/{sampler.sampler_id}/sample",
+                {
+                    "prompt": ModelInput.from_ints([1, 2]).to_dict(),
+                    "sampling_params": {"stop": "</s>"},
+                },
+            )
+            assert st_bad == 400
+
+            # Important 7: bounded LRU cleanup of spilled blobs keeps <= max_spilled_blobs on disk.
+            for seed in (1, 2, 3, 4):
+                sampler.sample(
+                    [1, 2, 3],
+                    sampling_params=SamplingParams(max_tokens=5, seed=seed),
+                ).result()
+            blob_files = list(srv._blob_dir.glob("*.bin"))
+            assert len(blob_files) <= 2
+
+            # Important 8: corrupt / renamed checkpoint dir doesn't break list_checkpoints, and
+            # renamed dir fails verify_checkpoint_dir!
+            corrupt_dir = srv.checkpoint_store.root_dir / "state" / "corrupt-entry"
+            corrupt_dir.mkdir(mode=0o700)
+            (corrupt_dir / "manifest.json").write_text("{broken json", encoding="utf-8")
+
+            renamed_dir = srv.checkpoint_store.root_dir / "state" / "renamed-copy"
+            orig_dir = srv.checkpoint_store.checkpoint_dir("state", ckpt.checkpoint_id)
+            renamed_dir.mkdir(mode=0o700)
+            for child in orig_dir.iterdir():
+                (renamed_dir / child.name).write_bytes(child.read_bytes())
+
+            with pytest.raises(CheckpointIntegrityError):
+                tc.load_state("nlop://checkpoints/state/renamed-copy").result()
+
+            listed = client.create_rest_client().list_checkpoints(kind="state").result()
+            assert [c.checkpoint_id for c in listed] == [ckpt.checkpoint_id]
+
+            sampler.close()
+            tc.close()
+
+

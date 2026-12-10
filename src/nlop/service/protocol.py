@@ -42,6 +42,7 @@ HEADER_SEQ = "X-Nlop-Seq"
 HEADER_SESSION_EPOCH = "X-Nlop-Session-Epoch"
 HEADER_PROTOCOL_VERSION = "X-Nlop-Protocol-Version"
 HEADER_EMERGENCY_CHECKPOINT = "X-Nlop-Emergency-Checkpoint"
+HEADER_ADMIN_TOKEN = "X-Nlop-Admin-Token"
 
 # Propagator session-bridge wire header aliases (accepted case-insensitively).
 HEADER_NLPROP_SESSION_ID = "X-NLProp-Session-Id"
@@ -86,15 +87,19 @@ _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         "nlprop_[REDACTED]",
     ),
     (
+        re.compile(r"(?i)(X-Nlop-Admin-Token\s*:\s*)([^\s,;\"'<>]+)"),
+        r"\1[REDACTED]",
+    ),
+    (
         re.compile(
-            r'(?i)(["\']?(?:auth_token|api_key|authorization|access_token)["\']?\s*[:=]\s*)'
+            r'(?i)(["\']?(?:auth_token|admin_token|api_key|authorization|access_token)["\']?\s*[:=]\s*)'
             r'(["\'])([^"\']*)\2'
         ),
         r"\1\2[REDACTED]\2",
     ),
     (
         re.compile(
-            r"(?i)(\b(?:auth_token|api_key|access_token)\s*=\s*)([^\s,;\"'}\]]+)"
+            r"(?i)(\b(?:auth_token|admin_token|api_key|access_token)\s*=\s*)([^\s,;\"'}\]]+)"
         ),
         r"\1[REDACTED]",
     ),
@@ -285,14 +290,10 @@ def decode_blob_envelope(obj: Mapping[str, Any]) -> BlobRef | None:
 def verify_blob_bytes(ref: BlobRef, data: bytes) -> None:
     """Verify ``data`` matches ``ref.sha256`` (and ``ref.size_bytes`` when set)."""
     if ref.size_bytes is not None and len(data) != ref.size_bytes:
-        raise CheckpointIntegrityError(
-            f"Blob size mismatch for {ref.uri}: expected {ref.size_bytes}, got {len(data)}"
-        )
+        raise CheckpointIntegrityError(f"Blob size mismatch for {ref.uri}")
     actual = bytes_sha256(data)
     if not hmac.compare_digest(actual, ref.sha256):
-        raise CheckpointIntegrityError(
-            f"Blob SHA-256 mismatch for {ref.uri}: expected {ref.sha256}, got {actual}"
-        )
+        raise CheckpointIntegrityError(f"Blob SHA-256 mismatch for {ref.uri}")
 
 
 def spill_payload_if_needed(

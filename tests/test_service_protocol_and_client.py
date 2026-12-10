@@ -134,6 +134,19 @@ def test_types_validation_nan_rejection_r3_dropout_and_blob_refs():
         SamplingParams(top_p=0.0)
     with pytest.raises(ServiceValidationError):
         SamplingParams(top_k=0)
+    # Important 3: from_dict MUST NOT split bare strings into char tuples or 500 on null!
+    with pytest.raises(ServiceValidationError):
+        SamplingParams.from_dict({"stop": "</s>"})
+    with pytest.raises(ServiceValidationError):
+        SamplingParams.from_dict({"stop": None})
+    with pytest.raises(ServiceValidationError):
+        SamplingParams.from_dict({"stop_token_ids": "123"})
+    with pytest.raises(ServiceValidationError):
+        LoraConfig.from_dict({"target_modules": "q_proj"})
+    with pytest.raises(ServiceValidationError):
+        LoraConfig.from_dict({"target_modules": None})
+    with pytest.raises(ServiceValidationError):
+        SamplingParams(logprobs_mode="invalid")  # type: ignore[arg-type]
 
     # Strict allow_nan=False JSON on both decode and encode
     with pytest.raises(ServiceValidationError):
@@ -525,3 +538,94 @@ def test_service_cli_honors_nlprop_env_defaults(tmp_path: Path, monkeypatch):
         assert srv.drain_timeout_seconds == 12.5
     finally:
         srv.close()
+
+
+def test_sampled_logprobs_match_compute_logprobs_at_non_unit_temp_and_top_p(tmp_path: Path):
+    """Required Test 5 (B6): unchanged weights at T=0.7, top_p=0.9 match compute_logprobs."""
+    engine = ReferenceCPUEngine(vocab_size=32, hidden_dim=8)
+    with OperatorServiceServer(engine=engine, checkpoint_dir=tmp_path / "ckpts") as srv:
+        with ServiceClient(srv.url) as client:
+            with client.create_lora_training_client("ref-parity", rank=4, alpha=10.0, seed=17) as tc:
+                # Apply 2 steps so LoRA B is non-zero as well.
+                datum = _make_sft_datum([1, 2, 3, 4, 5, 6], prompt_len=2)
+                for _ in range(2):
+                    tc.forward_backward([datum], "cross_entropy").result()
+                    tc.optim_step(AdamParams(learning_rate=0.05)).result()
+
+                sampler = tc.save_weights_and_get_sampling_client("parity-snap")
+                prompt = ModelInput.from_ints([1, 2, 3])
+                sp_raw = SamplingParams(
+                    max_tokens=6,
+                    temperature=0.7,
+                    top_p=0.9,
+                    seed=42,
+                    logprobs=True,
+                )
+                assert sp_raw.logprobs_mode == "raw"
+                resp_raw = sampler.sample(prompt, num_samples=2, sampling_params=sp_raw).result()
+                for seq in resp_raw.sequences:
+                    assert seq.logprobs is not None
+                    full_tokens = list(prompt.to_ints()) + list(seq.tokens)
+                    computed = sampler.compute_logprobs(full_tokens).result()
+                    expected_gen_lps = computed[prompt.length :]
+                    assert len(expected_gen_lps) == len(seq.logprobs)
+                    for got_lp, exp_lp in zip(seq.logprobs, expected_gen_lps, strict=True):
+                        assert exp_lp is not None
+                        assert math.isclose(got_lp, exp_lp, rel_tol=1e-9, abs_tol=1e-12)
+
+                # Explicit logprobs_mode="processed" still supported.
+                sp_proc = SamplingParams(
+                    max_tokens=6,
+                    temperature=0.7,
+                    top_p=0.9,
+                    seed=42,
+                    logprobs=True,
+                    logprobs_mode="processed",
+                )
+                resp_proc = sampler.sample(prompt, num_samples=1, sampling_params=sp_proc).result()
+                assert resp_proc.sequences[0].tokens == resp_raw.sequences[0].tokens
+                assert resp_proc.sequences[0].logprobs != resp_raw.sequences[0].logprobs
+                sampler.close()
+
+
+def test_resume_preserves_custom_lora_alpha_and_max_workers_1_no_deadlock(tmp_path: Path):
+    """Required Test 6: max_workers=1 async resume doesn't deadlock & preserves custom lora alpha."""
+    engine = ReferenceCPUEngine(vocab_size=32, hidden_dim=8)
+    with OperatorServiceServer(engine=engine, checkpoint_dir=tmp_path / "ckpts") as srv:
+        with ServiceClient(srv.url, max_workers=1) as client:
+            custom_cfg = LoraConfig(
+                rank=4,
+                alpha=13.5,
+                dropout=0.0,
+                target_modules=("q_proj", "v_proj"),
+                r3_mode="replay",
+                seed=21,
+            )
+            tc = client.create_lora_training_client(
+                "ref-alpha",
+                lora_config=custom_cfg,
+                r3_mode="replay",
+                model_family="qwen",
+            )
+            datum = _make_sft_datum([2, 3, 4, 5, 6], prompt_len=2)
+            for _ in range(3):
+                tc.forward_backward([datum], "cross_entropy").result()
+                tc.optim_step(AdamParams(learning_rate=0.04)).result()
+
+            expected_fwd = tc.forward([datum], "cross_entropy").result()
+            ckpt = tc.save_state("custom-alpha-ckpt").result()
+            tc.close()
+
+            # max_workers=1 async resume MUST NOT deadlock and MUST adopt alpha=13.5 & targets!
+            resumed = client.create_training_client_from_state_async(ckpt.uri).result(timeout=5.0)
+            try:
+                assert resumed.metadata.lora_config.rank == 4
+                assert resumed.metadata.lora_config.alpha == 13.5
+                assert resumed.metadata.lora_config.target_modules == ("q_proj", "v_proj")
+                assert resumed.metadata.r3_mode == "replay"
+                assert resumed.metadata.model_family == "qwen"
+                resumed_fwd = resumed.forward([datum], "cross_entropy").result()
+                assert resumed_fwd.loss_fn_outputs == expected_fwd.loss_fn_outputs
+            finally:
+                resumed.close()
+

@@ -1274,6 +1274,12 @@ class ReferenceCPUEngine:
                 "optimizer.json": dump_strict_json(optimizer_doc),
                 "state.json": dump_strict_json(state_doc),
             }
+            merged_meta: dict[str, Any] = {
+                **(dict(metadata) if metadata else {}),
+                "lora_config": model.lora_config.to_dict(),
+                "model_family": model.model_family,
+                "r3_mode": model.r3_mode,
+            }
             return write_verified_checkpoint(
                 dest,
                 files,
@@ -1284,7 +1290,7 @@ class ReferenceCPUEngine:
                 name=name,
                 step=model.step,
                 weight_version=model.weight_version,
-                metadata=metadata,
+                metadata=merged_meta,
             )
 
     def load_state(
@@ -1328,6 +1334,24 @@ class ReferenceCPUEngine:
                 or weights_doc.get("hidden_dim") != model.base.hidden_dim
             ):
                 raise CheckpointIntegrityError("Checkpoint architecture dims mismatch model")
+            if "lora_config" in weights_doc:
+                ckpt_lora = LoraConfig.from_dict(weights_doc["lora_config"])
+                if ckpt_lora.rank != model.lora_config.rank:
+                    raise CheckpointIntegrityError(
+                        f"Checkpoint LoRA rank {ckpt_lora.rank} != model rank {model.lora_config.rank}"
+                    )
+                assert ckpt_lora.alpha is not None and model.lora_config.alpha is not None
+                if not math.isclose(
+                    ckpt_lora.alpha, model.lora_config.alpha, rel_tol=1e-9, abs_tol=1e-12
+                ):
+                    raise CheckpointIntegrityError(
+                        f"Checkpoint LoRA alpha {ckpt_lora.alpha} != "
+                        f"model alpha {model.lora_config.alpha}"
+                    )
+                if ckpt_lora.target_modules != model.lora_config.target_modules:
+                    raise CheckpointIntegrityError(
+                        "Checkpoint LoRA target_modules differ from live model"
+                    )
             rank = model.lora_config.rank
             d = model.base.hidden_dim
             vocab = model.base.vocab_size
@@ -1509,9 +1533,9 @@ class ReferenceCPUEngine:
         params: SamplingParams,
         rng: random.Random,
     ) -> tuple[int, float]:
+        raw_lps, _ = _log_softmax(logits)
         if params.temperature == 0.0:
             best_tok = max(range(len(logits)), key=lambda v: (logits[v], -v))
-            raw_lps, _ = _log_softmax(logits)
             return best_tok, raw_lps[best_tok]
 
         scaled = [z / params.temperature for z in logits]
@@ -1536,7 +1560,7 @@ class ReferenceCPUEngine:
         norm = math.fsum(kept_probs)
         if norm <= 0.0:
             chosen = ranked[0]
-            return chosen, 0.0
+            return chosen, raw_lps[chosen] if params.logprobs_mode == "raw" else 0.0
         norm_probs = [p / norm for p in kept_probs]
 
         draw = rng.random()
@@ -1548,6 +1572,8 @@ class ReferenceCPUEngine:
                 chosen_idx = idx
                 break
         chosen_tok = ranked[chosen_idx]
+        if params.logprobs_mode == "raw":
+            return chosen_tok, raw_lps[chosen_tok]
         chosen_p = max(norm_probs[chosen_idx], 1e-38)
         return chosen_tok, math.log(chosen_p)
 

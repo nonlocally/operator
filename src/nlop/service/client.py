@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import errno
 import http.client
 import math
 import socket
@@ -19,6 +20,7 @@ from typing import Any, Generic, Protocol, TypeVar, runtime_checkable
 from nlop.service.checkpoints import parse_checkpoint_uri
 from nlop.service.protocol import (
     BLOB_URI_PREFIX,
+    HEADER_ADMIN_TOKEN,
     HEADER_EMERGENCY_CHECKPOINT,
     HEADER_IDEMPOTENCY_KEY,
     HEADER_PROTOCOL_VERSION,
@@ -26,6 +28,7 @@ from nlop.service.protocol import (
     HEADER_SESSION_EPOCH,
     SERVICE_PROTOCOL_VERSION,
     BlobRef,
+    canonical_digest,
     dump_strict_json,
     is_loopback_host,
     parse_strict_json,
@@ -46,6 +49,7 @@ from nlop.service.types import (
     SampleResponse,
     SamplerMetadata,
     SamplingParams,
+    SequenceOrderError,
     ServerCapabilities,
     ServiceError,
     ServiceUnavailableError,
@@ -55,12 +59,23 @@ from nlop.service.types import (
 T = TypeVar("T")
 
 _RETRYABLE_TRANSPORT_ERRORS = (
-    ConnectionResetError,
-    BrokenPipeError,
-    ConnectionAbortedError,
+    TimeoutError,
+    ConnectionError,
     EOFError,
     http.client.RemoteDisconnected,
     http.client.BadStatusLine,
+)
+
+_RETRYABLE_OS_ERRNOS = frozenset(
+    {
+        errno.EPIPE,
+        errno.ECONNRESET,
+        errno.ECONNABORTED,
+        errno.ETIMEDOUT,
+        errno.ENETRESET,
+        errno.EAGAIN,
+        errno.EWOULDBLOCK,
+    }
 )
 
 
@@ -104,6 +119,7 @@ class HTTPServiceTransport:
         *,
         uds_path: Path | str | None = None,
         auth_token: str | None = None,
+        admin_token: str | None = None,
         allow_non_loopback: bool = False,
         timeout_seconds: float = 60.0,
         max_retries: int = 3,
@@ -161,7 +177,12 @@ class HTTPServiceTransport:
         self.retry_backoff_seconds = float(retry_backoff_seconds)
 
     def _secrets(self) -> tuple[str, ...]:
-        return (self._auth_token,) if self._auth_token else ()
+        items: list[str] = []
+        if self._auth_token:
+            items.append(self._auth_token)
+        if self._admin_token:
+            items.append(self._admin_token)
+        return tuple(items)
 
     def _open_connection(self, timeout: float) -> http.client.HTTPConnection:
         if self._uds_path is not None:
@@ -230,7 +251,20 @@ class HTTPServiceTransport:
                         time.sleep(self.retry_backoff_seconds * (2**attempt))
                     continue
                 break
-            except (TimeoutError, OSError, http.client.HTTPException) as exc:
+            except OSError as exc:
+                if exc.errno in _RETRYABLE_OS_ERRNOS:
+                    last_exc = exc
+                    if attempt + 1 < attempts:
+                        if self.retry_backoff_seconds > 0.0:
+                            time.sleep(self.retry_backoff_seconds * (2**attempt))
+                        continue
+                    break
+                msg = redact_secrets(
+                    f"Service transport failure for {method} {path}: {exc}",
+                    extra_secrets=self._secrets(),
+                )
+                raise ServiceUnavailableError(msg) from exc
+            except http.client.HTTPException as exc:
                 msg = redact_secrets(
                     f"Service transport failure for {method} {path}: {exc}",
                     extra_secrets=self._secrets(),
@@ -302,6 +336,7 @@ class TrainingClient:
         self.metadata: ModelMetadata = metadata
         self._session_epoch: int = metadata.session_epoch
         self._next_seq: int = metadata.next_seq
+        self._pending_ambiguous: tuple[str, str, str] | None = None
         self._executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix=f"nlop-train-{self.model_id[:8]}",
@@ -316,6 +351,23 @@ class TrainingClient:
     def next_seq(self) -> int:
         return self._next_seq
 
+    def _sync_session_from_server(self) -> dict[str, Any]:
+        info = self._client._request_json(
+            "GET",
+            f"/v1/models/{self.model_id}",
+            mutating=False,
+        )
+        if isinstance(info.get("session_epoch"), int):
+            self._session_epoch = int(info["session_epoch"])
+        if isinstance(info.get("next_seq"), int):
+            self._next_seq = int(info["next_seq"])
+        self._pending_ambiguous = None
+        return info
+
+    def sync_session(self) -> APIFuture[dict[str, Any]]:
+        """Reconcile authoritative ``(session_epoch, next_seq, step)`` from the server."""
+        return self._submit_ordered(self._sync_session_from_server)
+
     def _submit_ordered(self, fn: Callable[[], T]) -> APIFuture[T]:
         if self._closed:
             raise ServiceError(f"TrainingClient for model {self.model_id!r} is closed")
@@ -329,22 +381,83 @@ class TrainingClient:
         is_load_state: bool = False,
         extra_headers: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
-        idem_key = uuid.uuid4().hex
-        headers: dict[str, str] = {
-            HEADER_IDEMPOTENCY_KEY: idem_key,
-            HEADER_SESSION_EPOCH: str(self._session_epoch),
-            HEADER_SEQ: str(self._next_seq),
-        }
-        if extra_headers:
-            headers.update(extra_headers)
-        data = self._client._request_json(
-            "POST",
-            path,
-            payload=payload,
-            headers=headers,
-            mutating=True,
-            idempotency_key=idem_key,
-        )
+        payload_digest = canonical_digest(payload)
+        was_ambiguous_move = False
+        if self._pending_ambiguous is not None:
+            prev_path, prev_digest, prev_idem_key = self._pending_ambiguous
+            if prev_path == path and prev_digest == payload_digest:
+                # Exact retry of a timed-out op: reuse identical idempotency_key and seq!
+                idem_key = prev_idem_key
+            else:
+                # Moving on to a different op after an ambiguous timeout: resync seq/epoch first
+                # via GET /v1/models/{model_id} so TrainingClient never wedges.
+                was_ambiguous_move = True
+                try:
+                    self._sync_session_from_server()
+                except ServiceError:
+                    # Relay may not expose GET /v1/models/{id}; fall back to expected_seq if returned.
+                    pass
+                idem_key = uuid.uuid4().hex
+        else:
+            idem_key = uuid.uuid4().hex
+
+        def _send_once(cur_key: str) -> dict[str, Any]:
+            headers: dict[str, str] = {
+                HEADER_IDEMPOTENCY_KEY: cur_key,
+                HEADER_SESSION_EPOCH: str(self._session_epoch),
+                HEADER_SEQ: str(self._next_seq),
+            }
+            if extra_headers:
+                headers.update(extra_headers)
+            return self._client._request_json(
+                "POST",
+                path,
+                payload=payload,
+                headers=headers,
+                mutating=True,
+                idempotency_key=cur_key,
+            )
+
+        try:
+            data = _send_once(idem_key)
+        except ServiceUnavailableError:
+            self._pending_ambiguous = (path, payload_digest, idem_key)
+            raise
+        except SequenceOrderError as exc:
+            # Relay-gap sequence_out_of_order lacks details.expected_seq -> NEVER silently resync!
+            expected_seq = exc.details.get("expected_seq")
+            if (
+                was_ambiguous_move
+                and isinstance(expected_seq, int)
+                and not isinstance(expected_seq, bool)
+                and expected_seq >= 1
+            ):
+                self._next_seq = expected_seq
+                exp_epoch = exc.details.get("session_epoch")
+                if isinstance(exp_epoch, int) and not isinstance(exp_epoch, bool) and exp_epoch >= 1:
+                    self._session_epoch = exp_epoch
+                self._pending_ambiguous = None
+                try:
+                    data = _send_once(idem_key)
+                except ServiceUnavailableError:
+                    self._pending_ambiguous = (path, payload_digest, idem_key)
+                    raise
+            else:
+                if (
+                    self._pending_ambiguous is not None
+                    and self._pending_ambiguous[2] == idem_key
+                ):
+                    self._pending_ambiguous = None
+                raise
+        except ServiceError:
+            if (
+                self._pending_ambiguous is not None
+                and self._pending_ambiguous[2] == idem_key
+            ):
+                self._pending_ambiguous = None
+            raise
+
+        self._pending_ambiguous = None
         if is_load_state:
             self._session_epoch = int(data.get("session_epoch", self._session_epoch + 1))
             self._next_seq = int(data.get("next_seq", 1))
@@ -661,19 +774,7 @@ class RestClient:
     list_checkpoints_async = list_checkpoints
 
     def get_checkpoint(self, checkpoint_id: str) -> APIFuture[CheckpointInfo]:
-        cid = checkpoint_id
-        if cid.startswith("nlop://checkpoints/"):
-            _, cid = parse_checkpoint_uri(cid)
-
-        def _run() -> CheckpointInfo:
-            resp = self._client._request_json(
-                "GET",
-                f"/v1/checkpoints/{urllib.parse.quote(cid, safe='')}",
-                mutating=False,
-            )
-            return CheckpointInfo.from_dict(resp)
-
-        return APIFuture(self._client._pool.submit(_run))
+        return APIFuture(self._client._pool.submit(self._client._get_checkpoint_sync, checkpoint_id))
 
     get_checkpoint_async = get_checkpoint
 
@@ -693,6 +794,7 @@ class ServiceClient:
         *,
         uds_path: Path | str | None = None,
         auth_token: str | None = None,
+        admin_token: str | None = None,
         allow_non_loopback: bool = False,
         lease: LeaseContext | None = None,
         lease_id: str | None = None,
@@ -719,6 +821,7 @@ class ServiceClient:
         self._lease_lock = threading.RLock()
         self._lease: LeaseContext | None = resolved_lease
         self._auth_token = auth_token
+        self._admin_token = admin_token
         self.timeout_seconds = float(timeout_seconds)
 
         if transport is not None:
@@ -743,7 +846,12 @@ class ServiceClient:
         self._closed = False
 
     def _secrets(self) -> tuple[str, ...]:
-        return (self._auth_token,) if self._auth_token else ()
+        items: list[str] = []
+        if self._auth_token:
+            items.append(self._auth_token)
+        if self._admin_token:
+            items.append(self._admin_token)
+        return tuple(items)
 
     @property
     def lease(self) -> LeaseContext | None:
@@ -866,6 +974,7 @@ class ServiceClient:
         lease_id: str | None = None,
         fencing_token: int | None = None,
         reason: str | None = None,
+        admin_token: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"revoke": bool(revoke)}
         if lease_id is not None:
@@ -874,7 +983,26 @@ class ServiceClient:
             payload["fencing_token"] = fencing_token
         if reason is not None:
             payload["reason"] = reason
-        return self._request_json("POST", "/v1/lease/fence", payload=payload, mutating=False)
+        eff_admin = admin_token if admin_token is not None else self._admin_token
+        extra_hdrs = {HEADER_ADMIN_TOKEN: eff_admin} if eff_admin else None
+        return self._request_json(
+            "POST",
+            "/v1/lease/fence",
+            payload=payload,
+            headers=extra_hdrs,
+            mutating=False,
+        )
+
+    def _get_checkpoint_sync(self, checkpoint_id: str) -> CheckpointInfo:
+        cid = checkpoint_id
+        if cid.startswith("nlop://checkpoints/"):
+            _, cid = parse_checkpoint_uri(cid)
+        resp = self._request_json(
+            "GET",
+            f"/v1/checkpoints/{urllib.parse.quote(cid, safe='')}",
+            mutating=False,
+        )
+        return CheckpointInfo.from_dict(resp)
 
     def create_lora_training_client(
         self,
@@ -926,22 +1054,68 @@ class ServiceClient:
         *,
         base_model: str | None = None,
         lora_config: LoraConfig | None = None,
-        rank: int = 16,
-        model_family: str = "auto",
-        r3_mode: str = "off",
+        rank: int | None = None,
+        model_family: str | None = None,
+        r3_mode: str | None = None,
         load_optimizer: bool = True,
         model_id: str | None = None,
     ) -> TrainingClient:
-        resolved_base = base_model
-        if resolved_base is None:
-            ckpt_info = self.create_rest_client().get_checkpoint(checkpoint_uri).result()
-            resolved_base = ckpt_info.base_model
-        cfg = lora_config or LoraConfig(rank=rank, r3_mode=r3_mode)  # type: ignore[arg-type]
+        # Query checkpoint directly on the current thread (no nested pool submit -> avoids
+        # deadlock when ServiceClient(max_workers=1) calls create_training_client_from_state_async).
+        ckpt_info = self._get_checkpoint_sync(checkpoint_uri)
+        resolved_base = base_model if base_model is not None else ckpt_info.base_model
+        ckpt_meta = ckpt_info.metadata or {}
+
+        saved_lora_raw = ckpt_meta.get("lora_config")
+        saved_lora = (
+            LoraConfig.from_dict(saved_lora_raw)
+            if isinstance(saved_lora_raw, Mapping)
+            else None
+        )
+        resolved_r3 = (
+            r3_mode
+            if r3_mode is not None
+            else (
+                str(ckpt_meta["r3_mode"])
+                if isinstance(ckpt_meta.get("r3_mode"), str)
+                else (saved_lora.r3_mode if saved_lora is not None else "off")
+            )
+        )
+        resolved_family = (
+            model_family
+            if model_family is not None
+            else (
+                str(ckpt_meta["model_family"])
+                if isinstance(ckpt_meta.get("model_family"), str)
+                else "auto"
+            )
+        )
+
+        if lora_config is not None:
+            cfg = lora_config
+        elif saved_lora is not None and (rank is None or rank == saved_lora.rank):
+            cfg = LoraConfig(
+                rank=saved_lora.rank,
+                alpha=saved_lora.alpha,
+                dropout=saved_lora.dropout,
+                target_modules=saved_lora.target_modules,
+                seed=saved_lora.seed,
+                train_mlp=saved_lora.train_mlp,
+                train_attn=saved_lora.train_attn,
+                train_unembed=saved_lora.train_unembed,
+                r3_mode=resolved_r3,  # type: ignore[arg-type]
+            )
+        else:
+            cfg = LoraConfig(
+                rank=16 if rank is None else rank,
+                r3_mode=resolved_r3,  # type: ignore[arg-type]
+            )
+
         payload: dict[str, Any] = {
             "base_model": resolved_base,
             "lora_config": cfg.to_dict(),
-            "model_family": model_family,
-            "r3_mode": r3_mode,
+            "model_family": resolved_family,
+            "r3_mode": resolved_r3,
             "init_checkpoint_uri": checkpoint_uri,
             "load_optimizer": bool(load_optimizer),
         }

@@ -16,7 +16,11 @@ from nlop.service.protocol import (
     DEFAULT_MAX_REQUEST_BYTES,
     redact_secrets,
 )
-from nlop.service.server import OperatorServiceServer
+from nlop.service.server import (
+    DEFAULT_MAX_STAGED_BLOB_BYTES,
+    DEFAULT_STAGED_BLOBS_DIR,
+    OperatorServiceServer,
+)
 from nlop.service.types import ServiceError, ServiceValidationError
 
 
@@ -98,6 +102,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Name of environment variable holding Bearer auth token (never pass token on argv).",
     )
     parser.add_argument(
+        "--admin-token-env",
+        default=None,
+        help="Name of environment variable holding separate admin token for /v1/lease/fence.",
+    )
+    parser.add_argument(
         "--allow-non-loopback",
         action="store_true",
         help="Allow binding TCP on a non-loopback address (requires >=16-char auth token).",
@@ -119,6 +128,20 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_MAX_INLINE_RESPONSE_BYTES,
         help="Threshold above which forward_backward/sample JSON responses spill to result_ref.",
+    )
+    parser.add_argument(
+        "--staged-blobs-dir",
+        default=None,
+        help=(
+            "Confined directory for /rpc staged_blobs file reads "
+            f"(defaults to $NLPROP_STAGED_BLOBS_DIR or {DEFAULT_STAGED_BLOBS_DIR})."
+        ),
+    )
+    parser.add_argument(
+        "--max-staged-blob-bytes",
+        type=int,
+        default=DEFAULT_MAX_STAGED_BLOB_BYTES,
+        help="Maximum allowed size in bytes for any single /rpc staged blob.",
     )
     return parser
 
@@ -154,6 +177,11 @@ def build_server_from_args(args: argparse.Namespace) -> OperatorServiceServer:
         if args.drain_seconds is not None
         else _env_float("NLPROP_DRAIN_S", 30.0)
     )
+    staged_blobs_dir = (
+        args.staged_blobs_dir
+        or os.environ.get("NLPROP_STAGED_BLOBS_DIR")
+        or DEFAULT_STAGED_BLOBS_DIR
+    )
 
     auth_token: str | None = None
     if args.auth_token_env:
@@ -161,6 +189,13 @@ def build_server_from_args(args: argparse.Namespace) -> OperatorServiceServer:
         if not auth_token:
             raise ServiceValidationError(
                 f"Auth token environment variable {args.auth_token_env!r} is unset or empty"
+            )
+    admin_token: str | None = None
+    if args.admin_token_env:
+        admin_token = os.environ.get(args.admin_token_env)
+        if not admin_token:
+            raise ServiceValidationError(
+                f"Admin token environment variable {args.admin_token_env!r} is unset or empty"
             )
 
     engine = _build_engine(args.engine)
@@ -171,13 +206,16 @@ def build_server_from_args(args: argparse.Namespace) -> OperatorServiceServer:
         port=args.port,
         uds_path=uds_path,
         auth_token=auth_token,
+        admin_token=admin_token,
         allow_non_loopback=bool(args.allow_non_loopback),
         lease_id=lease_id,
         fencing_token=fencing_token,
         lease_file=args.lease_file,
         max_request_bytes=args.max_request_bytes,
         max_inline_response_bytes=args.max_inline_response_bytes,
+        max_staged_blob_bytes=args.max_staged_blob_bytes,
         drain_timeout_seconds=drain_seconds,
+        allowed_staged_blob_dir=staged_blobs_dir,
     )
 
 
