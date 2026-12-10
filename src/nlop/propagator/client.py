@@ -65,7 +65,8 @@ _PROVIDER_TOKEN_RE = re.compile(
     r"|(?<![A-Za-z0-9_-])gh[pousr]_[A-Za-z0-9]{36,}"
     r"|(?<![A-Za-z0-9_-])github_pat_[A-Za-z0-9_]{22,}"
     r"|(?<![A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{20,}"
-    r"|(?<![A-Za-z0-9_-])sk-(?:proj-|ant-[A-Za-z0-9_-]*-)?[A-Za-z0-9_-]{20,}"
+    r"|(?<![A-Za-z0-9_-])sk-(?:proj-|ant-[A-Za-z0-9_-]*-)[A-Za-z0-9_-]{20,}"
+    r"|(?<![A-Za-z0-9_-])sk-[A-Za-z0-9]{32,}"
     r"|(?<![A-Za-z0-9_-])(?:sk|pk)_live_[A-Za-z0-9]{16,}"
     r"|(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{10,}"
     r"|(?<![A-Za-z0-9_-])xapp-[A-Za-z0-9-]{10,}"
@@ -89,26 +90,10 @@ _SAFE_NON_SECRET_ENV_KEYS: frozenset[str] = frozenset(
         "GOOGLE_APPLICATION_CREDENTIALS",
     }
 )
-_EXACT_SECRET_ENV_KEYS: frozenset[str] = frozenset(
-    {
-        "HF_TOKEN",
-        "HUGGING_FACE_HUB_TOKEN",
-        "GITHUB_TOKEN",
-        "GITLAB_TOKEN",
-        "SLACK_TOKEN",
-        "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "WANDB_API_KEY",
-        "TOKEN",
-        "SECRET",
-        "PASSWORD",
-        "API_KEY",
-        "AZURE_OPENAI_KEY",
-    }
-)
-_SECRET_ENV_KEY_SUFFIX_RE = re.compile(
-    r"(?i)_(?:TOKEN|SECRET|PASSWORD|PASSWD|PWD|PASS|API_?KEY|"
-    r"PRIVATE_KEY|CREDENTIALS?|SIGNING_KEY|ENCRYPTION_KEY|OPENAI_KEY)$"
+_SECRET_ENV_KEY_RE = re.compile(
+    r"(?i)(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|PWD|PASS|API_?KEY|"
+    r"PRIVATE_KEY|CREDENTIALS?|SIGNING_KEY|ENCRYPTION_KEY|"
+    r"SECRET(?:_ACCESS)?_KEY|OPENAI_KEY|MASTER_KEY)$"
 )
 
 _RESERVED_ENV_EXACT: frozenset[str] = frozenset(
@@ -288,9 +273,7 @@ def assert_no_secrets_in_env(
     allowlist = {str(k).upper() for k in allowed_env_keys} | _SAFE_NON_SECRET_ENV_KEYS
     for key, val in env.items():
         upper_key = key.upper()
-        if upper_key not in allowlist and (
-            upper_key in _EXACT_SECRET_ENV_KEYS or _SECRET_ENV_KEY_SUFFIX_RE.search(key)
-        ):
+        if upper_key not in allowlist and _SECRET_ENV_KEY_RE.search(key):
             raise PropagatorPolicyError(
                 f"Refusing to place secret-looking env key {key!r} in plaintext JobSpec.env"
             )
@@ -3056,6 +3039,8 @@ class PropagatorClient:
         payload: Mapping[str, Any] | None = None,
         request_id: str,
         idempotency_key: str,
+        lease_id: str | None = None,
+        fencing_token: str | None = None,
         blob_refs: Mapping[str, str] | None = None,
         headers: Mapping[str, str] | None = None,
         timeout_s: float | None = None,
@@ -3074,6 +3059,10 @@ class PropagatorClient:
             "request_id": request_id,
             "idempotency_key": idempotency_key,
         }
+        if lease_id is not None:
+            envelope["lease_id"] = lease_id
+        if fencing_token is not None:
+            envelope["fencing_token"] = fencing_token
         if blob_refs:
             envelope["blob_refs"] = dict(blob_refs)
         if timeout_s is not None:
@@ -3085,9 +3074,15 @@ class PropagatorClient:
             "X-Nlop-Idempotency-Key": idempotency_key,
             "X-Request-Id": request_id,
         }
+        if lease_id is not None:
+            outer_headers["X-NLProp-Lease-Id"] = lease_id
+        if fencing_token is not None:
+            outer_headers["X-NLProp-Fencing-Token"] = fencing_token
         for k, v in (headers or {}).items():
             lower = k.lower()
             if lower in (
+                "x-nlprop-lease-id",
+                "x-nlprop-fencing-token",
                 "x-nlop-lease-id",
                 "x-nlop-fencing-token",
                 "x-nlop-seq",

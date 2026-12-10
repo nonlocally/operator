@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import hashlib
 import http.client
 import logging
 import math
@@ -70,7 +69,17 @@ MUTATING_RPC_METHODS: frozenset[str] = frozenset(
         "close_sampler",
     }
 )
-# Monotonic fencing is naturally idempotent; caller key is optional and auto-derived if absent.
+# Only per-model ordered state mutations advance server-side next_seq (F3).
+SEQUENCED_RPC_METHODS: frozenset[str] = frozenset(
+    {
+        "forward_backward",
+        "optim_step",
+        "save_state",
+        "load_state",
+        "save_weights_for_sampler",
+    }
+)
+# Monotonic fencing is exempt from caller idempotency-key enforcement (fresh key auto-minted).
 EXEMPT_IDEMPOTENCY_RPC_METHODS: frozenset[str] = frozenset({"fence_lease"})
 READ_ONLY_RPC_METHODS: frozenset[str] = frozenset(
     {
@@ -200,7 +209,7 @@ class SessionEpochChangedError(SessionConflictError):
 
 
 class SessionSequenceError(SessionConflictError):
-    """Raised on HTTP 409 ``sequence_out_of_order`` (never retried blindly)."""
+    """Raised on HTTP 409 ``sequence_out_of_order`` / ``relay_sequence_gap`` (never retried blindly)."""
 
     def __init__(
         self,
@@ -209,15 +218,19 @@ class SessionSequenceError(SessionConflictError):
         expected_seq: int | None = None,
         observed_seq: int | None = None,
         is_relay_gap: bool = False,
+        code: str | None = None,
         response_body: bytes = b"",
         details: Mapping[str, Any] | None = None,
     ) -> None:
         self.expected_seq = expected_seq
         self.observed_seq = observed_seq
         self.is_relay_gap = is_relay_gap
+        resolved_code = code or (
+            "relay_sequence_out_of_order" if is_relay_gap else "sequence_out_of_order"
+        )
         super().__init__(
             message,
-            code="relay_sequence_out_of_order" if is_relay_gap else "sequence_out_of_order",
+            code=resolved_code,
             response_body=response_body,
             details=details,
         )
@@ -527,11 +540,15 @@ class PropagatorSessionLease:
 
     session_id: str
     job_id: str | None
-    lease_id: str
-    fencing_token: str
+    lease_id: str | None = None
+    fencing_token: str | None = None
     session_epoch: int | None = None
     relay_url: str | None = None
     state: str = "running"
+
+    @property
+    def lease_epoch(self) -> int | None:
+        return self.session_epoch
 
 
 class _UnixHTTPConnection(http.client.HTTPConnection):
@@ -585,7 +602,7 @@ class PropagatorSessionTransport:
         self._created_session_id: str | None = None
         self._owns_session = False
         self._closed = False
-        self._fenced = False
+        self._fenced_lease_pair: tuple[str | None, str | None] | None = None
         self._last_conflict_code: str | None = None
         self.close_error: BaseException | None = None
 
@@ -599,11 +616,12 @@ class PropagatorSessionTransport:
                 relay_url=config.lab_relay_url,
             )
         elif (config.direct_uds_path or config.direct_url) and client is None:
+            # F1: Never invent synthetic lease/fencing tokens in direct mode!
             self._lease = PropagatorSessionLease(
                 session_id=config.session_id or "direct-local",
                 job_id=None,
-                lease_id=config.lease_id or "local-lease",
-                fencing_token=config.fencing_token or "local-fence",
+                lease_id=config.lease_id,
+                fencing_token=config.fencing_token,
                 session_epoch=config.session_epoch,
                 relay_url=None,
             )
@@ -629,12 +647,66 @@ class PropagatorSessionTransport:
         return self._lease.session_epoch if self._lease else self.config.session_epoch
 
     @property
+    def lease_epoch(self) -> int | None:
+        return self.session_epoch
+
+    @property
     def is_fenced(self) -> bool:
-        return self._fenced
+        if self._lease is None or self._fenced_lease_pair is None:
+            return False
+        return self._fenced_lease_pair == (self._lease.lease_id, self._lease.fencing_token)
 
     @property
     def last_conflict_code(self) -> str | None:
         return self._last_conflict_code
+
+    def update_lease(
+        self,
+        lease_id: str,
+        fencing_token: str,
+        *,
+        lease_epoch: int | None = None,
+        session_epoch: int | None = None,
+        relay_url: str | None = None,
+    ) -> PropagatorSessionLease:
+        """Advance to a new ``(lease_id, fencing_token)`` and clear fencing on the prior pair."""
+        if not isinstance(lease_id, str) or not lease_id.strip():
+            raise PropagatorPolicyError("lease_id must be a non-empty string")
+        if not isinstance(fencing_token, str) or not fencing_token.strip():
+            raise PropagatorPolicyError("fencing_token must be a non-empty string")
+        with self._lock:
+            prev = self._lease
+            eff_epoch = (
+                lease_epoch
+                if lease_epoch is not None
+                else (
+                    session_epoch
+                    if session_epoch is not None
+                    else (prev.session_epoch if prev is not None else self.config.session_epoch)
+                )
+            )
+            eff_relay = (
+                self._resolve_relay_base_url(relay_url)
+                if relay_url is not None
+                else (prev.relay_url if prev is not None else self.config.lab_relay_url)
+            )
+            new_lease = PropagatorSessionLease(
+                session_id=(
+                    prev.session_id
+                    if prev is not None
+                    else (self.config.session_id or self._created_session_id or "attached")
+                ),
+                job_id=prev.job_id if prev is not None else self._created_session_id,
+                lease_id=lease_id,
+                fencing_token=fencing_token,
+                session_epoch=eff_epoch,
+                relay_url=eff_relay,
+                state="running",
+            )
+            if self._fenced_lease_pair != (lease_id, fencing_token):
+                self._fenced_lease_pair = None
+            self._lease = new_lease
+            return new_lease
 
     def build_session_spec(self) -> dict[str, Any]:
         """Build the Propagator ``mode='session'`` creation spec."""
@@ -730,11 +802,12 @@ class PropagatorSessionTransport:
                 return self._lease
 
             if self.config.direct_uds_path or self.config.direct_url:
+                # F1: Never invent synthetic lease/fencing tokens in direct mode!
                 self._lease = PropagatorSessionLease(
                     session_id=self.config.session_id or "direct-local",
                     job_id=None,
-                    lease_id=self.config.lease_id or "local-lease",
-                    fencing_token=self.config.fencing_token or "local-fence",
+                    lease_id=self.config.lease_id,
+                    fencing_token=self.config.fencing_token,
                     session_epoch=self.config.session_epoch,
                 )
                 return self._lease
@@ -811,11 +884,15 @@ class PropagatorSessionTransport:
             )
             fencing_token = status.get("fencing_token") or sess_meta.get("fencing_token")
             relay_url = status.get("relay_url") or sess_meta.get("relay_url")
-            epoch = _parse_optional_int(
-                status.get("session_epoch")
-                if status.get("session_epoch") is not None
-                else status.get("epoch", sess_meta.get("session_epoch"))
-            )
+            # F1: Prefer propagator#29's lease_epoch with fallback to session_epoch / epoch.
+            raw_epoch = status.get("lease_epoch")
+            if raw_epoch is None:
+                raw_epoch = sess_meta.get("lease_epoch")
+            if raw_epoch is None:
+                raw_epoch = status.get("session_epoch")
+            if raw_epoch is None:
+                raw_epoch = status.get("epoch", sess_meta.get("session_epoch"))
+            epoch = _parse_optional_int(raw_epoch)
 
             if state in ("running", "ready") and active_lease_id and fencing_token:
                 resolved_relay = self._resolve_relay_base_url(
@@ -905,6 +982,9 @@ class PropagatorSessionTransport:
         self,
         body: bytes,
         resp_headers: Mapping[str, str],
+        *,
+        is_direct: bool = False,
+        active_lease: PropagatorSessionLease | None = None,
     ) -> SessionConflictError:
         parsed: dict[str, Any] = {}
         if body:
@@ -951,18 +1031,29 @@ class PropagatorSessionTransport:
                 details=parsed,
             )
 
-        if "sequence_out_of_order" in structured_codes:
+        if structured_codes & {
+            "sequence_out_of_order",
+            "relay_sequence_gap",
+            "relay_sequence_out_of_order",
+        }:
             expected_seq = _parse_optional_int(_get_field("expected_seq"))
             observed_seq = _parse_optional_int(_get_field("observed_seq"))
-            is_relay_gap = expected_seq is None
-            self._last_conflict_code = (
-                "relay_sequence_out_of_order" if is_relay_gap else "sequence_out_of_order"
+            is_relay_gap = expected_seq is None or bool(
+                structured_codes & {"relay_sequence_gap", "relay_sequence_out_of_order"}
             )
+            if "relay_sequence_gap" in structured_codes:
+                seq_code = "relay_sequence_gap"
+            elif is_relay_gap:
+                seq_code = "relay_sequence_out_of_order"
+            else:
+                seq_code = "sequence_out_of_order"
+            self._last_conflict_code = seq_code
             return SessionSequenceError(
                 msg,
                 expected_seq=expected_seq,
                 observed_seq=observed_seq,
                 is_relay_gap=is_relay_gap,
+                code=seq_code,
                 response_body=body,
                 details=parsed,
             )
@@ -990,7 +1081,8 @@ class PropagatorSessionTransport:
                 details=parsed,
             )
 
-        # 3. Exact structured lease-fencing conflicts (NEVER match substrings in message text!).
+        # 3. Exact structured lease-fencing conflicts (F2: never self-fence in direct mode; in
+        # relay mode only fence THIS (lease_id, fencing_token) on relay-attributed signals!).
         fence_codes = {
             "lease_fenced",
             "fencing_conflict",
@@ -998,12 +1090,31 @@ class PropagatorSessionTransport:
             "lease_revoked",
             "lease_expired",
         }
-        if (
-            (structured_codes & fence_codes)
-            or str(_header_get_ci(resp_headers, "x-nlop-lease-fenced") or "").lower() == "true"
-        ):
-            self._fenced = True
+        has_fence_header = (
+            str(_header_get_ci(resp_headers, "x-nlop-lease-fenced") or "").lower() == "true"
+            or str(_header_get_ci(resp_headers, "x-nlprop-lease-fenced") or "").lower() == "true"
+        )
+        if (structured_codes & fence_codes) or has_fence_header:
             self._last_conflict_code = "lease_fenced"
+            reported_lease_ids = {
+                str(v)
+                for k in ("lease_id", "active_lease_id", "rejected_lease_id", "prior_lease_id")
+                if (v := _get_field(k)) is not None and str(v).strip()
+            }
+            reported_tokens = {
+                str(v)
+                for k in ("fencing_token", "rejected_fencing_token", "prior_fencing_token")
+                if (v := _get_field(k)) is not None and str(v).strip()
+            }
+            matches_active_lease = active_lease is not None and (
+                (active_lease.lease_id is not None and active_lease.lease_id in reported_lease_ids)
+                or (
+                    active_lease.fencing_token is not None
+                    and active_lease.fencing_token in reported_tokens
+                )
+            )
+            if not is_direct and active_lease is not None and (has_fence_header or matches_active_lease):
+                self._fenced_lease_pair = (active_lease.lease_id, active_lease.fencing_token)
             return SessionLeaseFencedError(msg, response_body=body, details=parsed)
 
         self._last_conflict_code = raw_code or "conflict"
@@ -1187,12 +1298,22 @@ class PropagatorSessionTransport:
         self._seq_cache[cache_key] = seq_val
         return seq_val, True
 
-    def _rollback_model_seq(self, model_id: str, idempotency_key: str) -> None:
-        """Roll back a freshly allocated per-model seq on local pre-send failure."""
-        self._seq_cache.pop((model_id, idempotency_key), None)
-        cur = self._seq_by_model.get(model_id, 0)
-        if cur > 0:
-            self._seq_by_model[model_id] = cur - 1
+    def _rollback_model_seq(
+        self, model_id: str, idempotency_key: str, issued_seq: int
+    ) -> None:
+        """Roll back an un-committed per-model seq if it is still the latest issued."""
+        if self._seq_cache.get((model_id, idempotency_key)) == issued_seq:
+            self._seq_cache.pop((model_id, idempotency_key), None)
+        if self._seq_by_model.get(model_id) == issued_seq:
+            self._seq_by_model[model_id] = max(0, issued_seq - 1)
+
+    def _resync_model_seq(self, model_id: str, expected_seq: int) -> None:
+        """Resync local auto_sequence cursor to server's ``expected_seq``."""
+        if expected_seq < 1:
+            return
+        self._seq_by_model[model_id] = expected_seq - 1
+        for key in [k for k, v in self._seq_cache.items() if k[0] == model_id and v >= expected_seq]:
+            del self._seq_cache[key]
 
     def _reset_model_seq(self, model_id: str, next_seq: int | None = None) -> None:
         """Reset per-model auto_sequence state after ``load_state`` or ``close_model``."""
@@ -1218,13 +1339,8 @@ class PropagatorSessionTransport:
         return None
 
     @staticmethod
-    def _extract_model_id(
-        mapped_payload: Mapping[str, Any],
-        path: str,
-    ) -> str | None:
-        mid = mapped_payload.get("model_id")
-        if isinstance(mid, str) and mid.strip():
-            return mid
+    def _extract_model_id_from_path(path: str) -> str | None:
+        """Extract ``model_id`` strictly from REST path (F3: never from JSON payload)."""
         route = urllib.parse.urlsplit(path).path
         m_act = _MODEL_ACTION_RE.fullmatch(route)
         if m_act:
@@ -1233,6 +1349,51 @@ class PropagatorSessionTransport:
         if m_item:
             return urllib.parse.unquote(m_item.group(1))
         return None
+
+    def _compute_relay_timeouts(self, wire_budget_s: float) -> tuple[float, float]:
+        relay_timeout_s = max(MIN_RELAY_TIMEOUT_S, min(MAX_RELAY_TIMEOUT_S, wire_budget_s))
+        effective_margin_s = min(self.config.http_timeout_margin_s, max(1.0, relay_timeout_s))
+        return relay_timeout_s, relay_timeout_s + effective_margin_s
+
+    @staticmethod
+    def _remaining_wire_budget(deadline: float, caller_timeout_s: float) -> float:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise SessionTransportError(
+                f"Request timed out after {caller_timeout_s}s waiting before send",
+                code="timeout",
+                http_status=504,
+            )
+        return max(0.05, remaining)
+
+    def _reconcile_auto_seq_response(
+        self,
+        *,
+        model_id: str,
+        rpc_method: str | None,
+        idempotency_key: str,
+        seq_val: int,
+        assigned_new: bool,
+        final_status: int,
+        final_body: bytes,
+        conflict: SessionConflictError | None,
+    ) -> None:
+        """Update per-model auto_sequence state from a definite HTTP response (caller holds lock)."""
+        if 200 <= final_status < 300:
+            if rpc_method == "load_state":
+                self._reset_model_seq(model_id, self._extract_next_seq_from_body(final_body))
+            return
+        if (
+            final_status == 409
+            and isinstance(conflict, SessionSequenceError)
+            and conflict.expected_seq is not None
+            and conflict.expected_seq >= 1
+        ):
+            self._resync_model_seq(model_id, conflict.expected_seq)
+            return
+        # F4: Definite 4xx never advanced server next_seq -> roll back if latest; keep on 5xx!
+        if 400 <= final_status < 500 and assigned_new:
+            self._rollback_model_seq(model_id, idempotency_key, seq_val)
 
     def request(
         self,
@@ -1262,9 +1423,8 @@ class PropagatorSessionTransport:
         ):
             raise SessionTransportError("timeout must be finite and positive", http_status=400)
         caller_timeout_s = float(timeout)
-        relay_timeout_s = max(MIN_RELAY_TIMEOUT_S, min(MAX_RELAY_TIMEOUT_S, caller_timeout_s))
-        effective_margin_s = min(self.config.http_timeout_margin_s, max(1.0, relay_timeout_s))
-        http_timeout_s = relay_timeout_s + effective_margin_s
+        # F7b: Single monotonic deadline covering lock wait + wire send.
+        deadline = time.monotonic() + caller_timeout_s
 
         # Determine RPC method early for strict mutating-key & fencing validation (B3/N2).
         is_direct = bool(self.config.direct_uds_path or self.config.direct_url)
@@ -1322,7 +1482,8 @@ class PropagatorSessionTransport:
             rpc_method, mapped_payload = map_rest_to_rpc(http_method, path, payload_dict)
             is_mutating = rpc_method in MUTATING_RPC_METHODS
 
-        if self._fenced and is_mutating:
+        # F2: Never self-fence in direct mode; in relay mode only block while fenced on THIS pair!
+        if not is_direct and self.is_fenced and is_mutating:
             if self.config.raise_on_409:
                 raise SessionLeaseFencedError(
                     "Refusing mutating RPC on a fenced/stale Propagator session lease"
@@ -1336,12 +1497,27 @@ class PropagatorSessionTransport:
             )
 
         req_headers = dict(headers or {})
-        if not _header_has_ci(req_headers, "X-Nlop-Lease-Id"):
-            req_headers["X-Nlop-Lease-Id"] = lease.lease_id
-        if not _header_has_ci(req_headers, "X-Nlop-Fencing-Token"):
-            req_headers["X-Nlop-Fencing-Token"] = lease.fencing_token
+        if is_direct:
+            # F1: Direct mode ONLY forwards X-Nlop-Lease-Id / X-Nlop-Fencing-Token when explicitly
+            # configured by caller or present in request headers (never invents "local-fence"!).
+            if lease.lease_id is not None and not _header_has_ci(req_headers, "X-Nlop-Lease-Id"):
+                req_headers["X-Nlop-Lease-Id"] = lease.lease_id
+            if lease.fencing_token is not None and not _header_has_ci(
+                req_headers, "X-Nlop-Fencing-Token"
+            ):
+                req_headers["X-Nlop-Fencing-Token"] = lease.fencing_token
+        else:
+            # F1: Relay mode carries Propagator's lease/fencing token in X-NLProp-* headers and
+            # the relay envelope; NEVER overwrites or injects caller X-Nlop-* lease headers!
+            if lease.lease_id is not None and not _header_has_ci(req_headers, "X-NLProp-Lease-Id"):
+                req_headers["X-NLProp-Lease-Id"] = lease.lease_id
+            if lease.fencing_token is not None and not _header_has_ci(
+                req_headers, "X-NLProp-Fencing-Token"
+            ):
+                req_headers["X-NLProp-Fencing-Token"] = lease.fencing_token
 
-        # B3/N2: Mutating RPCs REQUIRE a caller-supplied key; fence_lease is exempt (deterministic).
+        # B3/N2/F5: Mutating RPCs REQUIRE a caller-supplied key; fence_lease auto-mints a fresh
+        # uuid4 key when caller omits one so repeated revokes after un-revoke are never deduped.
         caller_idem = (
             _header_get_ci(req_headers, "X-Nlop-Idempotency-Key")
             or _header_get_ci(req_headers, "Idempotency-Key")
@@ -1357,12 +1533,9 @@ class PropagatorSessionTransport:
             request_id = caller_req_id or caller_idem
             assert idempotency_key is not None and request_id is not None
         elif rpc_method in EXEMPT_IDEMPOTENCY_RPC_METHODS:
-            canonical_bytes = (
-                (raw_direct_body or b"{}") if is_direct else _dumps_strict_json(mapped_payload)
-            )
-            derived_key = f"fence-{hashlib.sha256(canonical_bytes).hexdigest()[:24]}"
-            idempotency_key = caller_idem or caller_req_id or derived_key
-            request_id = caller_req_id or caller_idem or derived_key
+            auto_fence_key = f"fence-{uuid.uuid4().hex}"
+            idempotency_key = caller_idem or caller_req_id or auto_fence_key
+            request_id = caller_req_id or caller_idem or auto_fence_key
         else:
             auto_key = uuid.uuid4().hex
             idempotency_key = caller_idem or caller_req_id or auto_key
@@ -1375,12 +1548,11 @@ class PropagatorSessionTransport:
         if not _header_has_ci(req_headers, "X-Request-Id"):
             req_headers["X-Request-Id"] = request_id
 
-        # IMPORTANT: Never auto-fill X-Nlop-Session-Epoch from Propagator's fencing_token or
-        # session metadata — only forward X-Nlop-Session-Epoch when explicitly supplied by caller.
-        model_id = self._extract_model_id(mapped_payload, path)
+        # F3: Extract model_id strictly from REST path; sequence ONLY SEQUENCED_RPC_METHODS!
+        model_id = self._extract_model_id_from_path(path)
         use_auto_seq = (
             self.config.auto_sequence
-            and is_mutating
+            and rpc_method in SEQUENCED_RPC_METHODS
             and model_id is not None
             and not _header_has_ci(req_headers, "X-Nlop-Seq")
         )
@@ -1390,60 +1562,79 @@ class PropagatorSessionTransport:
             if raw_direct_body is not None and isinstance(payload, Mapping):
                 req_headers.setdefault("Content-Type", "application/json; charset=utf-8")
 
-            def _do_direct_send() -> tuple[int, dict[str, str], bytes]:
+            def _do_direct_send(wire_timeout_s: float) -> tuple[int, dict[str, str], bytes]:
                 if self.config.direct_uds_path:
                     return self._send_direct_uds(
-                        http_method, path, raw_direct_body, req_headers, caller_timeout_s
+                        http_method, path, raw_direct_body, req_headers, wire_timeout_s
                     )
                 return self._send_direct_loopback(
-                    http_method, path, raw_direct_body, req_headers, caller_timeout_s
+                    http_method, path, raw_direct_body, req_headers, wire_timeout_s
                 )
 
             if use_auto_seq:
                 assert model_id is not None
                 model_lock = self._get_model_lock(model_id)
-                if not model_lock.acquire(timeout=caller_timeout_s):
+                wait_s = deadline - time.monotonic()
+                if wait_s <= 0 or not model_lock.acquire(timeout=wait_s):
                     raise SessionTransportError(
                         f"Timed out after {caller_timeout_s}s waiting for per-model lock on {model_id!r}",
                         code="timeout",
                         http_status=504,
                     )
                 try:
+                    wire_budget_s = self._remaining_wire_budget(deadline, caller_timeout_s)
                     seq_val, assigned_new = self._assign_model_seq(model_id, idempotency_key)
                     req_headers["X-Nlop-Seq"] = str(seq_val)
                     try:
-                        status, resp_hdrs, resp_body = _do_direct_send()
+                        status, resp_hdrs, resp_body = _do_direct_send(wire_budget_s)
                     except (PropagatorPolicyError, ValueError, TypeError):
                         if assigned_new:
-                            self._rollback_model_seq(model_id, idempotency_key)
+                            self._rollback_model_seq(model_id, idempotency_key, seq_val)
                         raise
-                    if 200 <= status < 300:
-                        if rpc_method == "load_state":
-                            self._reset_model_seq(
-                                model_id, self._extract_next_seq_from_body(resp_body)
-                            )
-                        elif rpc_method == "close_model":
-                            self._reset_model_seq(model_id)
+                    conflict = (
+                        self._classify_409(
+                            resp_body, resp_hdrs, is_direct=True, active_lease=lease
+                        )
+                        if status == 409
+                        else None
+                    )
+                    self._reconcile_auto_seq_response(
+                        model_id=model_id,
+                        rpc_method=rpc_method,
+                        idempotency_key=idempotency_key,
+                        seq_val=seq_val,
+                        assigned_new=assigned_new,
+                        final_status=status,
+                        final_body=resp_body,
+                        conflict=conflict,
+                    )
                 finally:
                     model_lock.release()
-            else:
-                status, resp_hdrs, resp_body = _do_direct_send()
-                if (
-                    self.config.auto_sequence
-                    and model_id is not None
-                    and 200 <= status < 300
-                    and rpc_method in ("load_state", "close_model")
-                ):
-                    with self._get_model_lock(model_id):
-                        if rpc_method == "load_state":
-                            self._reset_model_seq(
-                                model_id, self._extract_next_seq_from_body(resp_body)
-                            )
-                        else:
-                            self._reset_model_seq(model_id)
+                if conflict is not None:
+                    if self.config.raise_on_409:
+                        raise conflict
+                    return 409, resp_body
+                return status, resp_body
 
+            wire_budget_s = self._remaining_wire_budget(deadline, caller_timeout_s)
+            status, resp_hdrs, resp_body = _do_direct_send(wire_budget_s)
+            if (
+                self.config.auto_sequence
+                and model_id is not None
+                and 200 <= status < 300
+                and rpc_method in ("load_state", "close_model")
+            ):
+                with self._get_model_lock(model_id):
+                    if rpc_method == "load_state":
+                        self._reset_model_seq(
+                            model_id, self._extract_next_seq_from_body(resp_body)
+                        )
+                    else:
+                        self._reset_model_seq(model_id)
             if status == 409:
-                conflict = self._classify_409(resp_body, resp_hdrs)
+                conflict = self._classify_409(
+                    resp_body, resp_hdrs, is_direct=True, active_lease=lease
+                )
                 if self.config.raise_on_409:
                     raise conflict
                 return 409, resp_body
@@ -1467,13 +1658,16 @@ class PropagatorSessionTransport:
         if blob_refs:
             req_headers["X-Nlop-Blob-Refs"] = ",".join(sorted(blob_refs.values()))
 
-        def _do_relay_send() -> Any:
+        def _do_relay_send(wire_budget_s: float) -> Any:
+            relay_timeout_s, http_timeout_s = self._compute_relay_timeouts(wire_budget_s)
             return self._client.session_rpc(  # type: ignore[union-attr]
                 lease.session_id,
                 rpc_method=rpc_method,
                 payload=spilled_payload,
                 request_id=request_id,
                 idempotency_key=idempotency_key,
+                lease_id=lease.lease_id,
+                fencing_token=lease.fencing_token,
                 blob_refs=blob_refs or None,
                 headers=req_headers,
                 timeout_s=relay_timeout_s,
@@ -1481,54 +1675,66 @@ class PropagatorSessionTransport:
                 relay_base_url=relay_base,
             )
 
-        # N3/N5: Never lock read-only calls or auto_sequence=False; lock per-model_id only!
+        # N3/N5/F3/F4/F7b: Per-model lock ONLY for SEQUENCED_RPC_METHODS with auto_sequence=True!
         if use_auto_seq:
             assert model_id is not None
             model_lock = self._get_model_lock(model_id)
-            if not model_lock.acquire(timeout=caller_timeout_s):
+            wait_s = deadline - time.monotonic()
+            if wait_s <= 0 or not model_lock.acquire(timeout=wait_s):
                 raise SessionTransportError(
                     f"Timed out after {caller_timeout_s}s waiting for per-model lock on {model_id!r}",
                     code="timeout",
                     http_status=504,
                 )
             try:
+                wire_budget_s = self._remaining_wire_budget(deadline, caller_timeout_s)
                 seq_val, assigned_new = self._assign_model_seq(model_id, idempotency_key)
                 req_headers["X-Nlop-Seq"] = str(seq_val)
                 try:
-                    resp = _do_relay_send()
+                    resp = _do_relay_send(wire_budget_s)
                 except (PropagatorPolicyError, PropagatorAuthError, ValueError, TypeError):
                     if assigned_new:
-                        self._rollback_model_seq(model_id, idempotency_key)
+                        self._rollback_model_seq(model_id, idempotency_key, seq_val)
                     raise
                 if resp.status == 409:
-                    conflict = self._classify_409(resp.body, resp.headers)
-                    if self.config.raise_on_409:
-                        raise conflict
-                    return 409, resp.body
-                final_status, final_body = self._resolve_result_ref_if_present(
-                    resp.status, resp.body, lease.session_id
+                    final_status, final_body = 409, resp.body
+                else:
+                    final_status, final_body = self._resolve_result_ref_if_present(
+                        resp.status, resp.body, lease.session_id
+                    )
+                conflict = (
+                    self._classify_409(
+                        final_body, resp.headers, is_direct=False, active_lease=lease
+                    )
+                    if final_status == 409
+                    else None
                 )
-                if final_status == 409:
-                    conflict = self._classify_409(final_body, resp.headers)
-                    if self.config.raise_on_409:
-                        raise conflict
-                    return 409, final_body
-                if 200 <= final_status < 300:
-                    if rpc_method == "load_state":
-                        self._reset_model_seq(
-                            model_id, self._extract_next_seq_from_body(final_body)
-                        )
-                    elif rpc_method == "close_model":
-                        self._reset_model_seq(model_id)
-                return final_status, final_body
+                self._reconcile_auto_seq_response(
+                    model_id=model_id,
+                    rpc_method=rpc_method,
+                    idempotency_key=idempotency_key,
+                    seq_val=seq_val,
+                    assigned_new=assigned_new,
+                    final_status=final_status,
+                    final_body=final_body,
+                    conflict=conflict,
+                )
             finally:
                 model_lock.release()
+            if conflict is not None:
+                if self.config.raise_on_409:
+                    raise conflict
+                return 409, final_body
+            return final_status, final_body
 
-        resp = _do_relay_send()
+        wire_budget_s = self._remaining_wire_budget(deadline, caller_timeout_s)
+        resp = _do_relay_send(wire_budget_s)
 
         # Detect HTTP 409 from either the relay/gateway OR unwrapped inner status.
         if resp.status == 409:
-            conflict = self._classify_409(resp.body, resp.headers)
+            conflict = self._classify_409(
+                resp.body, resp.headers, is_direct=False, active_lease=lease
+            )
             if self.config.raise_on_409:
                 raise conflict
             return 409, resp.body
@@ -1537,7 +1743,9 @@ class PropagatorSessionTransport:
             resp.status, resp.body, lease.session_id
         )
         if final_status == 409:
-            conflict = self._classify_409(final_body, resp.headers)
+            conflict = self._classify_409(
+                final_body, resp.headers, is_direct=False, active_lease=lease
+            )
             if self.config.raise_on_409:
                 raise conflict
             return 409, final_body

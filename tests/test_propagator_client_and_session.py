@@ -264,7 +264,7 @@ def test_secret_scrubbing_on_errors():
         "glpat-" + "E" * 20,
         "sk-proj-" + "F" * 20,
         "sk-ant-api03-" + "G" * 20,
-        "sk-" + "H" * 20,
+        "sk-" + "H" * 32,
         "sk_live_" + "I" * 16,
         "pk_live_" + "J" * 16,
         "xoxb-1234567890-abcdef",
@@ -291,19 +291,21 @@ def test_secret_scrubbing_on_errors():
     with pytest.raises(PropagatorPolicyError, match="secret"):
         assert_no_secrets_in_env({"NORMAL_VAR": multiline_pem})
 
-    # N1 negative value probes: benign paths/identifiers MUST NOT be falsely redacted or blocked!
+    # N1/F7a negative value probes: benign paths/identifiers MUST NOT be falsely redacted or blocked!
     benign_values = [
         "/data/hf_cache",
         "/data/hf_datasets",
         "hf_transfer",
         "s3://b/ghp_mirror",
         "my-sk-0123456789abcdefghij",
+        "sk-learn-style-model-name-is-long",
+        "sk-test-run-2024-12-10-abc",
     ]
     for benign in benign_values:
         assert scrub_secrets(f"path={benign}") == f"path={benign}"
         assert validate_env_mapping({"NORMAL_VAR": benign}) == {"NORMAL_VAR": benign}
 
-    # N1 positive key probes: suffix and exact secret env keys MUST be rejected!
+    # N1/F6 positive key probes: exact and suffixed secret env keys MUST be rejected!
     for secret_key in (
         "HF_TOKEN",
         "HUGGING_FACE_HUB_TOKEN",
@@ -317,8 +319,19 @@ def test_secret_scrubbing_on_errors():
         "TOKEN",
         "SECRET",
         "PASSWORD",
+        "PASSWD",
+        "PWD",
+        "PASS",
         "API_KEY",
         "AZURE_OPENAI_KEY",
+        "OPENAI_KEY",
+        "ENCRYPTION_KEY",
+        "SIGNING_KEY",
+        "PRIVATE_KEY",
+        "SECRET_KEY",
+        "STRIPE_SECRET_KEY",
+        "AWS_SECRET_ACCESS_KEY",
+        "MASTER_KEY",
         "MY_SERVICE_API_KEY",
         "DB_PASSWORD",
         "CUSTOM_PRIVATE_KEY",
@@ -329,13 +342,17 @@ def test_secret_scrubbing_on_errors():
         with pytest.raises(PropagatorPolicyError, match="secret-looking"):
             validate_env_mapping({secret_key: "harmless-placeholder"})
 
-    # N1 negative key probes: benign tokenizer/git/path env keys MUST be allowed!
+    # N1/F6 negative key probes: all 25 benign training/tokenizer/git/path env keys MUST be allowed!
     benign_keys = (
         "PAD_TOKEN_ID",
         "EOS_TOKEN_ID",
         "BOS_TOKEN",
         "EOS_TOKEN",
         "PAD_TOKEN",
+        "UNK_TOKEN",
+        "SEP_TOKEN",
+        "CLS_TOKEN",
+        "MASK_TOKEN",
         "MAX_TOKEN_LEN",
         "TOKEN_BUDGET",
         "HF_HUB_DISABLE_IMPLICIT_TOKEN",
@@ -346,7 +363,14 @@ def test_secret_scrubbing_on_errors():
         "GOOGLE_APPLICATION_CREDENTIALS",
         "PRIVATE_KEY_PATH",
         "TOKENIZERS_PARALLELISM",
+        "NCCL_DEBUG",
+        "CUDA_LAUNCH_BLOCKING",
+        "PYTORCH_CUDA_ALLOC_CONF",
+        "HF_HOME",
+        "HF_DATASETS_CACHE",
+        "WANDB_MODE",
     )
+    assert len(benign_keys) == 25
     for ok_key in benign_keys:
         assert validate_env_mapping({ok_key: "non-secret-val"}) == {ok_key: "non-secret-val"}
 
@@ -913,7 +937,11 @@ def test_session_transport_lifecycle_spill_result_ref_409_and_close():
             if rpc_method == "save_weights_for_sampler":
                 return _json_resp(
                     409,
-                    {"code": "lease_fenced", "message": "lease revoked by coordinator"},
+                    {
+                        "code": "lease_fenced",
+                        "message": "lease revoked by coordinator",
+                        "lease_id": "lease-abc",
+                    },
                 )
             return _json_resp(200, {"status": 200, "result": {"ok": True}, "result_ref": None})
 
@@ -977,8 +1005,13 @@ def test_session_transport_lifecycle_spill_result_ref_409_and_close():
         assert rpc_requests[1][1]["request_id"] == rpc_requests[0][1]["request_id"] == "fb-key-1"
 
         hdrs0, env0 = rpc_requests[0]
-        assert hdrs0["X-Nlop-Lease-Id"] == "lease-abc"
-        assert hdrs0["X-Nlop-Fencing-Token"] == "fence-xyz"
+        # F1: Relay mode carries Propagator lease in X-NLProp-* + envelope, NOT X-Nlop-*!
+        assert hdrs0["X-NLProp-Lease-Id"] == "lease-abc"
+        assert hdrs0["X-NLProp-Fencing-Token"] == "fence-xyz"
+        assert env0["lease_id"] == "lease-abc"
+        assert env0["fencing_token"] == "fence-xyz"
+        assert "X-Nlop-Lease-Id" not in hdrs0
+        assert "X-Nlop-Fencing-Token" not in hdrs0
         assert hdrs0["X-Nlop-Seq"] == "1"
         # X-Nlop-Session-Epoch MUST NOT be auto-filled from Propagator fencing_token / session!
         assert "X-Nlop-Session-Epoch" not in hdrs0
@@ -1234,7 +1267,8 @@ def test_session_transport_nda_relay_guard_and_direct_loopback():
                     payload=b"{}",
                     headers={"X-Nlop-Idempotency-Key": "direct-opt-1"},
                 )
-            assert tr2.is_fenced is True
+            # F2: Direct mode MUST NEVER permanently self-fence!
+            assert tr2.is_fenced is False
             assert tr2.last_conflict_code == "lease_fenced"
     finally:
         srv2.shutdown()
@@ -1621,8 +1655,8 @@ def test_sse_503_reconnect_paginated_terminal_logs_and_lean_job_spec():
     assert fitted["input_blob"]["file_count"] == 2000
 
 
-def test_session_transport_fence_lease_exempt_and_deterministic_key():
-    """N2: POST /v1/lease/fence works without caller idempotency key with deterministic retry key."""
+def test_session_transport_fence_lease_exempt_and_fresh_key():
+    """N2/F5: POST /v1/lease/fence works without caller key and mints a fresh key per call."""
     seen_rpcs: list[tuple[dict[str, str], dict[str, Any]]] = []
 
     def tr(
@@ -1657,9 +1691,21 @@ def test_session_transport_fence_lease_exempt_and_deterministic_key():
     assert len(seen_rpcs) == 2
     assert seen_rpcs[0][1]["method"] == "fence_lease"
     assert seen_rpcs[0][1]["idempotency_key"].startswith("fence-")
-    assert seen_rpcs[0][1]["idempotency_key"] == seen_rpcs[1][1]["idempotency_key"]
-    assert seen_rpcs[0][1]["request_id"] == seen_rpcs[1][1]["request_id"]
+    assert seen_rpcs[1][1]["idempotency_key"].startswith("fence-")
+    # F5: Repeated revokes after un-revoke MUST NOT share a deduplicated key!
+    assert seen_rpcs[0][1]["idempotency_key"] != seen_rpcs[1][1]["idempotency_key"]
+    assert seen_rpcs[0][1]["request_id"] != seen_rpcs[1][1]["request_id"]
     assert "X-Nlop-Seq" not in seen_rpcs[0][0]
+
+    # Caller-supplied explicit key on fence_lease is still preserved verbatim.
+    st3, _ = transport.request(
+        "POST",
+        "/v1/lease/fence",
+        payload=payload,
+        headers={"X-Nlop-Idempotency-Key": "explicit-fence-k1"},
+    )
+    assert st3 == 200
+    assert seen_rpcs[2][1]["idempotency_key"] == "explicit-fence-k1"
 
 
 def test_session_transport_readonly_nonblocking_and_short_timeout_layering():
@@ -1810,7 +1856,10 @@ def test_session_transport_default_409_return_and_timeout_resync_recovery():
                     {"code": "session_epoch_changed", "current_epoch": 6, "observed_epoch": 5},
                 )
             if m == "save_state":
-                return _json_resp(409, {"code": "lease_fenced", "message": "stale lease"})
+                return _json_resp(
+                    409,
+                    {"code": "lease_fenced", "message": "stale lease", "lease_id": "lease-r"},
+                )
             return _json_resp(200, {"status": 200, "result": {"ok": True}})
         return _json_resp(404, {})
 
@@ -2103,3 +2152,371 @@ def test_sse_reconnect_counter_reset_on_progress_and_open_cancel_retry():
     tr.close()
     assert cancel_attempts == 2
     assert tr.close_error is None
+
+
+def test_direct_mode_no_synthetic_fencing_headers_and_relay_lease_rotation_and_epochs():
+    """F1/F2: Direct mode sends zero synthetic X-Nlop-Fencing-Token; update_lease unblocks relay."""
+    captured_direct: list[tuple[str, dict[str, str]]] = []
+
+    class _DirectEchoHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_a: Any) -> None:
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            cl = int(self.headers.get("Content-Length", "0"))
+            if cl:
+                self.rfile.read(cl)
+            captured_direct.append((self.path, {k.lower(): v for k, v in self.headers.items()}))
+            body = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _DirectEchoHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        port = srv.server_address[1]
+        direct_cfg = PropagatorSessionConfig(
+            base_model="local/m",
+            direct_url=f"http://127.0.0.1:{port}",
+        )
+        with PropagatorSessionTransport(direct_cfg) as direct_tr:
+            assert direct_tr.lease_id is None
+            assert direct_tr.fencing_token is None
+            for idx, route in enumerate(
+                ("/v1/models", "/v1/models/m1/forward_backward", "/v1/models/m1/optim_step")
+            ):
+                st, _ = direct_tr.request(
+                    "POST",
+                    route,
+                    payload=b"{}",
+                    headers={"X-Nlop-Idempotency-Key": f"dir-k-{idx}"},
+                )
+                assert st == 200
+        assert len(captured_direct) == 3
+        for route, hdrs in captured_direct:
+            assert "x-nlop-fencing-token" not in hdrs, f"Unexpected fencing token on {route}"
+            assert "x-nlop-lease-id" not in hdrs, f"Unexpected lease id on {route}"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # F1 + F2 on relay mode: lease_epoch parsed, caller X-Nlop-* preserved, unattributed 409 does
+    # NOT fence transport, attributed 409 DOES fence, and update_lease(new_l, new_tok) unblocks!
+    relay_calls: list[tuple[dict[str, str], dict[str, Any]]] = []
+
+    def relay_tr(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+        stream: bool,
+    ) -> HttpResponse:
+        if method == "POST" and url.endswith("/v1/sessions"):
+            return _json_resp(201, {"session_id": "sess-rot"})
+        if method == "GET" and url.endswith("/v1/sessions/sess-rot"):
+            return _json_resp(
+                200,
+                {
+                    "session_id": "sess-rot",
+                    "state": "running",
+                    "active_lease_id": "lease-v1",
+                    "fencing_token": "tok-v1",
+                    "lease_epoch": 11,
+                },
+            )
+        if method == "POST" and url.endswith("/v1/sessions/sess-rot/rpc"):
+            env = json.loads((body or b"{}").decode("utf-8"))
+            relay_calls.append((dict(headers), env))
+            if env["method"] == "save_state" and env["payload"].get("name") == "inner-unattributed":
+                # Inner service 409 with different/absent lease_id & no fence header -> no self-fence!
+                return _json_resp(
+                    409, {"code": "lease_fenced", "details": {"lease_id": "other-svc-lease"}}
+                )
+            if env["method"] == "save_state" and env.get("lease_id") == "lease-v1":
+                return _json_resp(
+                    409,
+                    {"code": "lease_fenced", "lease_id": "lease-v1"},
+                    headers={"X-Nlop-Lease-Fenced": "true"},
+                )
+            return _json_resp(200, {"status": 200, "result": {"saved": True}})
+        if method == "POST" and url.endswith("/v1/sessions/sess-rot/cancel"):
+            return _json_resp(200, {"state": "cancelled"})
+        return _json_resp(404, {})
+
+    c = PropagatorClient("https://prop.example.test", api_key="nlprop_k_1234", transport=relay_tr)
+    with PropagatorSessionTransport(
+        PropagatorSessionConfig(base_model="demo/m", poll_interval_s=0.001),
+        client=c,
+    ) as tr:
+        assert tr.lease_epoch == 11
+        assert tr.session_epoch == 11
+
+        # Caller-supplied integer X-Nlop-Fencing-Token is forwarded untouched alongside X-NLProp-*!
+        st_ok, _ = tr.request(
+            "POST",
+            "/v1/models/m1/optim_step",
+            payload=b"{}",
+            headers={
+                "X-Nlop-Idempotency-Key": "caller-k1",
+                "X-Nlop-Lease-Id": "svc-lease-7",
+                "X-Nlop-Fencing-Token": "42",
+            },
+        )
+        assert st_ok == 200
+        h0, e0 = relay_calls[-1]
+        assert h0["X-Nlop-Lease-Id"] == "svc-lease-7"
+        assert h0["X-Nlop-Fencing-Token"] == "42"
+        assert h0["X-NLProp-Lease-Id"] == "lease-v1"
+        assert h0["X-NLProp-Fencing-Token"] == "tok-v1"
+        assert e0["lease_id"] == "lease-v1"
+        assert e0["fencing_token"] == "tok-v1"
+
+        # Unattributed inner 409 does NOT fence Propagator transport!
+        st_inner, _ = tr.request(
+            "POST",
+            "/v1/models/m1/save_state",
+            payload=b'{"name": "inner-unattributed"}',
+            headers={"X-Nlop-Idempotency-Key": "k-inner"},
+        )
+        assert st_inner == 409
+        assert tr.is_fenced is False
+
+        # Relay-attributed lease_fenced 409 fences lease-v1...
+        st_fenced, _ = tr.request(
+            "POST",
+            "/v1/models/m1/save_state",
+            payload=b'{"name": "real"}',
+            headers={"X-Nlop-Idempotency-Key": "k-fence-1"},
+        )
+        assert st_fenced == 409
+        assert tr.is_fenced is True
+
+        # ...blocking another mutation on lease-v1 with 0 network calls...
+        before_cnt = len(relay_calls)
+        st_blk, _ = tr.request(
+            "POST",
+            "/v1/models/m1/save_state",
+            payload=b'{"name": "blocked"}',
+            headers={"X-Nlop-Idempotency-Key": "k-fence-2"},
+        )
+        assert st_blk == 409
+        assert len(relay_calls) == before_cnt
+
+        # ...and update_lease(new_lease, new_token) clears fencing and allows the next mutation!
+        tr.update_lease("lease-v2", "tok-v2", lease_epoch=12)
+        assert tr.is_fenced is False
+        assert tr.lease_epoch == 12
+        st_after, raw_after = tr.request(
+            "POST",
+            "/v1/models/m1/save_state",
+            payload=b'{"name": "after-rotation"}',
+            headers={"X-Nlop-Idempotency-Key": "k-after-rot"},
+        )
+        assert st_after == 200
+        assert json.loads(raw_after.decode("utf-8")) == {"saved": True}
+        assert relay_calls[-1][0]["X-NLProp-Lease-Id"] == "lease-v2"
+        assert relay_calls[-1][0]["X-NLProp-Fencing-Token"] == "tok-v2"
+        assert relay_calls[-1][1]["lease_id"] == "lease-v2"
+
+
+def test_auto_sequence_non_sequenced_methods_400_rollback_resync_and_relay_sequence_gap():
+    """F3/F4/F7b: create_model/create_sampler/close_model don't consume seq; 400 rolls back;
+    expected_seq resyncs; relay_sequence_gap parsed cleanly; lock wait deducts from wire budget."""
+    seen: list[tuple[str, str | None, str, float]] = []
+    fb_count = 0
+
+    def tr(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+        stream: bool,
+    ) -> HttpResponse:
+        nonlocal fb_count
+        if method == "POST" and url.endswith("/v1/sessions/sess-f3/rpc"):
+            env = json.loads((body or b"{}").decode("utf-8"))
+            m = env["method"]
+            seen.append((m, headers.get("X-Nlop-Seq"), env["idempotency_key"], env["timeout_s"]))
+            if m == "forward_backward":
+                fb_count += 1
+                if fb_count == 1:
+                    return _json_resp(400, {"error": "bad_datum"})
+                if fb_count == 2:
+                    return _json_resp(422, {"error": "validation_error"})
+                return _json_resp(200, {"status": 200, "result": {"ok": True}})
+            if m == "optim_step" and env["idempotency_key"] == "k-ooo":
+                return _json_resp(
+                    409,
+                    {"code": "sequence_out_of_order", "expected_seq": 7, "observed_seq": 2},
+                )
+            if m == "forward":
+                return _json_resp(
+                    409,
+                    {"code": "relay_sequence_gap", "message": "relay saw gap"},
+                )
+            return _json_resp(200, {"status": 200, "result": {"ok": True}})
+        return _json_resp(404, {})
+
+    client = PropagatorClient("https://prop.example.test", api_key="nlprop_k_1234", transport=tr)
+    cfg = PropagatorSessionConfig(
+        base_model="demo/m",
+        session_id="sess-f3",
+        lease_id="lease-f3",
+        fencing_token="tok-f3",
+        auto_sequence=True,
+    )
+    transport = PropagatorSessionTransport(cfg, client=client, cancel_on_close=False)
+
+    # F3: create_model, create_sampler (even with model_id in body!), and close_model MUST NOT consume seq!
+    transport.request(
+        "POST",
+        "/v1/models",
+        payload=b'{"model_id": "m1", "base_model": "demo/m"}',
+        headers={"X-Nlop-Idempotency-Key": "k-cm"},
+    )
+    transport.request(
+        "POST",
+        "/v1/samplers",
+        payload=b'{"model_id": "m1"}',
+        headers={"X-Nlop-Idempotency-Key": "k-cs"},
+    )
+    transport.request(
+        "DELETE",
+        "/v1/models/m-old",
+        headers={"X-Nlop-Idempotency-Key": "k-close"},
+    )
+    assert [(m, seq) for m, seq, _, _ in seen] == [
+        ("create_model", None),
+        ("create_sampler", None),
+        ("close_model", None),
+    ]
+
+    # F4: 400 and 422 definite 4xx roll back seq=1 so the next valid mutation ALSO gets seq=1!
+    st400, _ = transport.request(
+        "POST",
+        "/v1/models/m1/forward_backward",
+        payload=b'{"datums": []}',
+        headers={"X-Nlop-Idempotency-Key": "k-bad-400"},
+    )
+    assert st400 == 400
+    st422, _ = transport.request(
+        "POST",
+        "/v1/models/m1/forward_backward",
+        payload=b'{"datums": []}',
+        headers={"X-Nlop-Idempotency-Key": "k-bad-422"},
+    )
+    assert st422 == 422
+    st200, _ = transport.request(
+        "POST",
+        "/v1/models/m1/forward_backward",
+        payload=b'{"datums": []}',
+        headers={"X-Nlop-Idempotency-Key": "k-good-1"},
+    )
+    assert st200 == 200
+
+    # F4: 409 sequence_out_of_order with expected_seq=7 resyncs local cursor -> next call sends 7!
+    st409, _ = transport.request(
+        "POST",
+        "/v1/models/m1/optim_step",
+        payload=b"{}",
+        headers={"X-Nlop-Idempotency-Key": "k-ooo"},
+    )
+    assert st409 == 409
+    st_resynced, _ = transport.request(
+        "POST",
+        "/v1/models/m1/optim_step",
+        payload=b"{}",
+        headers={"X-Nlop-Idempotency-Key": "k-after-ooo"},
+    )
+    assert st_resynced == 200
+
+    seq_trace = [(m, seq, k) for m, seq, k, _ in seen if seq is not None]
+    assert seq_trace == [
+        ("forward_backward", "1", "k-bad-400"),
+        ("forward_backward", "1", "k-bad-422"),
+        ("forward_backward", "1", "k-good-1"),
+        ("optim_step", "2", "k-ooo"),
+        ("optim_step", "7", "k-after-ooo"),
+    ]
+
+    # F4: propagator#29 relay_sequence_gap parsed cleanly as SessionSequenceError(is_relay_gap=True)!
+    tr_raise = PropagatorSessionTransport(
+        PropagatorSessionConfig(
+            base_model="demo/m",
+            session_id="sess-f3",
+            lease_id="lease-f3",
+            fencing_token="tok-f3",
+            raise_on_409=True,
+        ),
+        client=client,
+        cancel_on_close=False,
+    )
+    with pytest.raises(SessionSequenceError) as gap_exc:
+        tr_raise.request("POST", "/v1/models/m1/forward", payload=b"{}")
+    assert gap_exc.value.code == "relay_sequence_gap"
+    assert gap_exc.value.is_relay_gap is True
+    assert tr_raise.last_conflict_code == "relay_sequence_gap"
+
+    # F7b: Single monotonic deadline across per-model lock wait + wire send!
+    entered = threading.Event()
+    release = threading.Event()
+    direct_timeouts: list[float] = []
+
+    def slow_tr(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+        stream: bool,
+    ) -> HttpResponse:
+        env = json.loads((body or b"{}").decode("utf-8"))
+        if env["idempotency_key"] == "hold-1":
+            entered.set()
+            release.wait(timeout=2.0)
+        else:
+            direct_timeouts.append(env["timeout_s"])
+        return _json_resp(200, {"status": 200, "result": {"ok": True}})
+
+    c_slow = PropagatorClient("https://prop.example.test", api_key="nlprop_k_1234", transport=slow_tr)
+    tr_slow = PropagatorSessionTransport(cfg, client=c_slow, cancel_on_close=False)
+
+    holder = threading.Thread(
+        target=lambda: tr_slow.request(
+            "POST",
+            "/v1/models/m9/forward_backward",
+            payload=b"{}",
+            headers={"X-Nlop-Idempotency-Key": "hold-1"},
+            timeout=5.0,
+        ),
+        daemon=True,
+    )
+    holder.start()
+    try:
+        assert entered.wait(timeout=2.0)
+
+        def _release_soon() -> None:
+            time.sleep(0.15)
+            release.set()
+
+        threading.Thread(target=_release_soon, daemon=True).start()
+        # Caller gives 2.0s total budget; ~0.15s spent waiting for lock -> wire gets < 1.95s!
+        st_w, _ = tr_slow.request(
+            "POST",
+            "/v1/models/m9/optim_step",
+            payload=b"{}",
+            headers={"X-Nlop-Idempotency-Key": "wait-2"},
+            timeout=2.0,
+        )
+        assert st_w == 200
+        assert len(direct_timeouts) == 1
+        assert direct_timeouts[0] < 1.92
+    finally:
+        release.set()
+        holder.join(timeout=2.0)
