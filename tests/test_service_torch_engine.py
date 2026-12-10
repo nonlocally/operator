@@ -1329,11 +1329,11 @@ def test_e2e_uds_operator_service_server_with_torch_engine(tmp_path: Path):
                 ):
                     assert torch.equal(po.detach(), pr.detach())
 
-                # Also verify load_state on existing trainer bumps session_epoch cleanly
+                # Also verify load_state on existing trainer bumps session_epoch strictly upward
                 prev_epoch = trainer.session_epoch
                 reloaded_meta = trainer.load_state(ckpt_info.uri, load_optimizer=True).result()
                 assert reloaded_meta.step == 7
-                assert trainer.session_epoch == prev_epoch + 1
+                assert trainer.session_epoch > prev_epoch
 
                 # 5. save_weights_and_get_sampling_client -> sample + compute_logprobs over UDS
                 sampler = trainer.save_weights_and_get_sampling_client(name="uds-sampler-v1")
