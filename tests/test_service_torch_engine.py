@@ -1,0 +1,1337 @@
+"""CPU unit and real-autograd tests for ``nlop.service.torch_engine``."""
+
+from __future__ import annotations
+
+import base64
+import json
+import math
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_ROOT = REPO_ROOT / "src"
+
+from nlop.rl_lora.vllm_backend import encode_npy_bytes_u8  # noqa: E402
+from nlop.rl_lora.vllm_train import dr_grpo_sequence_loss  # noqa: E402
+from nlop.service import (  # noqa: E402
+    AdamParams,
+    CheckpointInfo,
+    Datum,
+    ForwardBackwardOutput,
+    LoraConfig,
+    ModelInput,
+    ModelMetadata,
+    OperatorServiceServer,
+    OptimStepResponse,
+    SampleResponse,
+    SamplerMetadata,
+    SamplingParams,
+    ServerCapabilities,
+    ServiceClient,
+    TensorData,
+    TrainingBackendEngine,
+    service_cli,
+)
+from nlop.service.torch_engine import (  # noqa: E402
+    CheckpointIntegrityError,
+    ServiceUnavailableError,
+    ServiceValidationError,
+    TorchAdamParams,
+    TorchDatum,
+    TorchLoraConfig,
+    TorchLoRAEngine,
+    TorchModelInput,
+    TorchSamplingParams,
+    TorchTensorData,
+    verify_checkpoint_directory,
+)
+
+# ---------------------------------------------------------------------------
+# 1. Clean-interpreter pure-stdlib import boundary
+# ---------------------------------------------------------------------------
+
+
+def test_torch_engine_pure_stdlib_import_boundary():
+    probe = (
+        "import sys\n"
+        "import nlop.service as svc\n"
+        "import nlop.service.torch_engine as te\n"
+        "assert svc.TorchLoRAEngine is te.TorchLoRAEngine\n"
+        "eng = te.TorchLoRAEngine(device='cpu')\n"
+        "assert isinstance(eng, svc.TrainingBackendEngine)\n"
+        "caps = eng.capabilities()\n"
+        "assert isinstance(caps, svc.ServerCapabilities)\n"
+        "assert caps.engine_name == 'torch'\n"
+        "assert caps.extra['checkpoint_format'] == 'safetensors'\n"
+        "forbidden = {\n"
+        "    'torch', 'transformers', 'peft', 'vllm', 'numpy',\n"
+        "    'PIL', 'safetensors', 'wandb', 'scipy', 'pyarrow',\n"
+        "}\n"
+        "loaded = forbidden & set(sys.modules)\n"
+        "assert not loaded, f'Unexpected heavy imports at module import time: {loaded}'\n"
+        "print('STDLIB_OK')\n"
+    )
+    env = {**os.environ, "PYTHONPATH": str(SRC_ROOT)}
+    out = subprocess.check_output([sys.executable, "-c", probe], env=env, text=True)
+    assert out.strip().endswith("STDLIB_OK")
+
+
+def test_torch_engine_isolated_clean_env_without_torch():
+    probe = (
+        "import importlib.util, sys\n"
+        f"sys.path.insert(0, {str(SRC_ROOT)!r})\n"
+        "for pkg in ('torch', 'transformers', 'peft', 'safetensors', 'numpy'):\n"
+        "    assert importlib.util.find_spec(pkg) is None\n"
+        "import nlop.service as svc\n"
+        "import nlop.service.torch_engine as te\n"
+        "assert svc.TorchLoRAEngine is te.TorchLoRAEngine\n"
+        "eng = te.TorchLoRAEngine(device='cpu')\n"
+        "caps = eng.capabilities()\n"
+        "assert caps.extra['torch_available'] is False\n"
+        "assert 'torch' not in sys.modules\n"
+        "print('ISOLATED_OK')\n"
+    )
+    out = subprocess.check_output([sys.executable, "-I", "-S", "-c", probe], text=True)
+    assert out.strip().endswith("ISOLATED_OK")
+
+
+# ---------------------------------------------------------------------------
+# Tiny 2-layer PyTorch LoRA model factory (CPU autograd in < 100ms)
+# ---------------------------------------------------------------------------
+
+
+def _make_tiny_lora_factory(
+    *,
+    vocab_size: int = 32,
+    hidden_dim: int = 16,
+    seed: int = 7,
+    with_moe_router: bool = False,
+    loop_passes: int = 1,
+    use_checkpointing: bool = False,
+    inject_nonzero_dropout: float = 0.0,
+    family: str | None = None,
+    record_inference_mode_flags: list[bool] | None = None,
+):
+    """Build an injectable ``model_factory(base_model, lora_config, device)``."""
+
+    def factory(base_model: str, lora_config: TorchLoraConfig, device: str) -> Any:
+        import torch
+        import torch.nn as nn
+        import torch.nn.functional as F
+        from torch.utils.checkpoint import checkpoint as ckpt_fn
+
+        g = torch.Generator().manual_seed(seed)
+
+        class Inkling2LoopTopKRouter(nn.Module):
+            def __init__(self, d_model: int, num_experts: int = 6, top_k: int = 2):
+                super().__init__()
+                self.gate = nn.Linear(d_model, num_experts, bias=False)
+                with torch.no_grad():
+                    self.gate.weight.copy_(torch.randn(num_experts, d_model, generator=g) * 0.25)
+                self.gate.weight.requires_grad_(False)
+                self.top_k = top_k
+                self.routed_scaling_factor = 1.0
+
+            def forward(self, x: torch.Tensor):
+                # x: [B*T, D]
+                logits = self.gate(x)
+                scores = torch.sigmoid(logits.float())
+                topk_w, topk_idx = torch.topk(scores, k=self.top_k, dim=-1)
+                topk_w = topk_w / (topk_w.sum(dim=-1, keepdim=True) + 1e-20)
+                return logits, topk_w, topk_idx
+
+        class TinyLoRALinear(nn.Module):
+            def __init__(self, in_f: int, out_f: int, rank: int, alpha: float, dropout: float):
+                super().__init__()
+                self.base = nn.Linear(in_f, out_f, bias=False)
+                with torch.no_grad():
+                    self.base.weight.copy_(torch.randn(out_f, in_f, generator=g) * 0.15)
+                self.base.weight.requires_grad_(False)
+                self.lora_A = nn.Parameter(torch.randn(rank, in_f, generator=g) * 0.1)
+                self.lora_B = nn.Parameter(torch.randn(out_f, rank, generator=g) * 0.05)
+                self.lora_dropout = nn.Dropout(p=dropout)
+                self.scaling = float(alpha) / float(rank)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                base_out = self.base(x)
+                lora_in = self.lora_dropout(x)
+                lora_out = F.linear(F.linear(lora_in, self.lora_A), self.lora_B) * self.scaling
+                return base_out + lora_out
+
+        class TinyCausalLM(nn.Module):
+            def __init__(self):
+                super().__init__()
+                rank = lora_config.rank
+                alpha = float(lora_config.alpha) if lora_config.alpha is not None else float(2 * rank)
+                drop = inject_nonzero_dropout if inject_nonzero_dropout > 0.0 else lora_config.dropout
+                self.embed = nn.Embedding(vocab_size, hidden_dim)
+                with torch.no_grad():
+                    self.embed.weight.copy_(torch.randn(vocab_size, hidden_dim, generator=g) * 0.2)
+                self.embed.weight.requires_grad_(False)
+
+                self.layer1 = TinyLoRALinear(hidden_dim, hidden_dim, rank, alpha, drop)
+                self.layer2 = TinyLoRALinear(hidden_dim, hidden_dim, rank, alpha, drop)
+                self.lm_head = nn.Linear(hidden_dim, vocab_size, bias=False)
+                with torch.no_grad():
+                    self.lm_head.weight.copy_(torch.randn(vocab_size, hidden_dim, generator=g) * 0.2)
+                self.lm_head.weight.requires_grad_(False)
+
+                self.with_moe = with_moe_router
+                self.loop_passes = loop_passes
+                self.use_checkpointing = use_checkpointing
+                self.poison_nan = False
+                if with_moe_router:
+                    self.router = Inkling2LoopTopKRouter(hidden_dim, num_experts=6, top_k=2)
+                    self.expert_proj = nn.Parameter(
+                        torch.randn(6, hidden_dim, hidden_dim, generator=g) * 0.05,
+                        requires_grad=False,
+                    )
+
+            def _moe_block(self, h: torch.Tensor) -> torch.Tensor:
+                bsz, seq, dim = h.shape
+                flat = h.reshape(-1, dim)
+                _logits, weights, indices = self.router(flat)
+                # Weighted expert combination
+                out = torch.zeros_like(flat)
+                for slot_k in range(indices.shape[-1]):
+                    e_idx = indices[:, slot_k]
+                    w_k = weights[:, slot_k : slot_k + 1]
+                    mats = self.expert_proj[e_idx]  # [N, D, D]
+                    proj = torch.bmm(flat.unsqueeze(1), mats).squeeze(1)
+                    out = out + w_k * proj
+                return h + 0.1 * out.reshape(bsz, seq, dim)
+
+            def forward(self, input_ids: torch.Tensor, use_cache: bool = False):
+                if record_inference_mode_flags is not None:
+                    record_inference_mode_flags.append(bool(torch.is_inference_mode_enabled()))
+                h = self.embed(input_ids)
+                h = torch.tanh(self.layer1(h))
+                if self.with_moe:
+                    for _ in range(self.loop_passes):
+                        if self.use_checkpointing and self.training:
+                            h = ckpt_fn(self._moe_block, h, use_reentrant=False)
+                        else:
+                            h = self._moe_block(h)
+                h = h + torch.tanh(self.layer2(h))
+                logits = self.lm_head(h)
+                if self.poison_nan:
+                    logits = logits * float("nan")
+                return type("Out", (), {"logits": logits})()
+
+        class TinyTokenizer:
+            def decode(self, ids):
+                return " ".join(f"t{int(i)}" for i in ids)
+
+        model = TinyCausalLM().to(device)
+        out: dict[str, Any] = {
+            "model": model,
+            "tokenizer": TinyTokenizer(),
+            "gradient_checkpointing": use_checkpointing,
+        }
+        if family is not None:
+            out["family"] = family
+        return out
+
+    return factory
+
+
+# ---------------------------------------------------------------------------
+# 2. Real autograd SFT + torch.no_grad (never inference_mode) + dynamic LR
+# ---------------------------------------------------------------------------
+
+
+def test_sft_cross_entropy_loss_decreases_and_forward_uses_no_grad():
+    inference_flags: list[bool] = []
+    engine = TorchLoRAEngine(
+        device="cpu",
+        model_factory=_make_tiny_lora_factory(record_inference_mode_flags=inference_flags),
+    )
+    meta = engine.create_model(
+        "m-sft",
+        "tiny/causal-lm",
+        TorchLoraConfig(rank=4, alpha=8, dropout=0.0),
+        seed=42,
+    )
+    assert isinstance(meta, ModelMetadata)
+    assert meta.model_id == "m-sft"
+    assert meta.extra["trainable_parameters"] > 0
+
+    datums = [
+        TorchDatum(
+            model_input=TorchModelInput.from_ints([1, 2, 3, 4, 5]),
+            loss_fn_inputs={
+                "target_tokens": TorchTensorData((2, 3, 4, 5, 6), dtype="int64"),
+                "weights": TorchTensorData((0.0, 0.0, 1.0, 1.0, 1.0), dtype="float32"),
+            },
+        ),
+        TorchDatum(
+            model_input=TorchModelInput.from_ints([7, 8, 9, 10]),
+            loss_fn_inputs={
+                "target_tokens": TorchTensorData((-100, 9, 10, 11), dtype="int64"),
+                "weights": TorchTensorData((1.0, 1.0, 1.0, 1.0), dtype="float32"),
+            },
+        ),
+    ]
+
+    # forward() runs under torch.no_grad(), NEVER torch.inference_mode()
+    inference_flags.clear()
+    eval_before = engine.forward("m-sft", datums, "cross_entropy")
+    assert inference_flags and all(flag is False for flag in inference_flags)
+    assert len(eval_before.loss_fn_outputs) == 2
+    assert len(eval_before.loss_fn_outputs[0]["logprobs"].data) == 5
+
+    # Verify forward_backward loss matches forward() before stepping
+    fb0 = engine.forward_backward("m-sft", datums, "cross_entropy")
+    assert math.isclose(fb0.metrics["loss"], eval_before.metrics["loss"], rel_tol=1e-6, abs_tol=1e-6)
+    engine.optim_step("m-sft", TorchAdamParams(learning_rate=5e-2))
+
+    for step_idx in range(14):
+        lr = 5e-2 * (0.95**step_idx)
+        engine.forward_backward("m-sft", datums, "cross_entropy")
+        step_out = engine.optim_step(
+            "m-sft",
+            TorchAdamParams(learning_rate=lr, beta1=0.9, beta2=0.95, weight_decay=0.0),
+        )
+        assert step_out.step == step_idx + 2
+        assert step_out.weight_version == step_idx + 2
+        assert math.isclose(step_out.metrics["learning_rate"], lr, rel_tol=1e-9)
+
+    eval_after = engine.forward("m-sft", datums, "cross_entropy")
+    assert eval_after.metrics["loss"] < eval_before.metrics["loss"] * 0.5
+    engine.shutdown()
+
+
+def test_dynamic_lr_schedule_and_zero_lr_step():
+    import torch
+
+    engine = TorchLoRAEngine(device="cpu", model_factory=_make_tiny_lora_factory())
+    engine.create_model("m-lr", "tiny/lm", TorchLoraConfig(rank=4, alpha=8), seed=1)
+    datum = TorchDatum(
+        model_input=TorchModelInput.from_ints([1, 2, 3, 4]),
+        loss_fn_inputs={
+            "target_tokens": TorchTensorData((2, 3, 4, 5), dtype="int64"),
+            "weights": TorchTensorData((0.0, 1.0, 1.0, 1.0), dtype="float32"),
+        },
+    )
+
+    slot = engine._models["m-lr"]
+    # Step 1: non-zero LR updates weights
+    w_before = [p.detach().clone() for _, p in slot.trainable_params]
+    engine.forward_backward("m-lr", [datum], "cross_entropy")
+    r1 = engine.optim_step("m-lr", TorchAdamParams(learning_rate=2e-2, beta1=0.85, beta2=0.98))
+    assert r1.step == 1
+    assert slot.optimizer.param_groups[0]["lr"] == 2e-2
+    assert slot.optimizer.param_groups[0]["betas"] == (0.85, 0.98)
+    assert any(
+        not torch.equal(a, b.detach()) for a, (_, b) in zip(w_before, slot.trainable_params, strict=True)
+    )
+
+    # Step 2: lr=0.0 with weight_decay=0.0 keeps weights bit-exact unchanged
+    w_mid = [p.detach().clone() for _, p in slot.trainable_params]
+    engine.forward_backward("m-lr", [datum], "cross_entropy")
+    r2 = engine.optim_step("m-lr", TorchAdamParams(learning_rate=0.0, weight_decay=0.0))
+    assert r2.step == 2
+    assert slot.optimizer.param_groups[0]["lr"] == 0.0
+    for a, (_, b) in zip(w_mid, slot.trainable_params, strict=True):
+        assert torch.equal(a, b.detach())
+        assert b.grad is None
+
+    engine.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 3. All RL objectives (importance_sampling, ppo, dr_grpo, cispo) & DPO
+# ---------------------------------------------------------------------------
+
+
+def test_rl_losses_autograd_and_dr_grpo_exact_parity():
+    import torch
+
+    engine = TorchLoRAEngine(device="cpu", model_factory=_make_tiny_lora_factory(seed=11))
+    engine.create_model("m-rl", "tiny/lm", TorchLoraConfig(rank=4, alpha=8), seed=11)
+
+    seq_in = [2, 5, 8, 11, 14]
+    seq_tgt = [5, 8, 11, 14, 17]
+    weights = [0.0, 0.0, 1.0, 1.0, 1.0]
+
+    # Probe current logprobs for realistic on/off-policy ratios
+    probe = engine.forward(
+        "m-rl",
+        [
+            TorchDatum(
+                model_input=TorchModelInput.from_ints(seq_in),
+                loss_fn_inputs={
+                    "target_tokens": TorchTensorData(tuple(seq_tgt), dtype="int64"),
+                    "weights": TorchTensorData(tuple(weights), dtype="float32"),
+                },
+            )
+        ],
+        "cross_entropy",
+    )
+    cur_lps = list(probe.loss_fn_outputs[0]["logprobs"].data)
+    beh_lps = [lp - 0.15 for lp in cur_lps]
+    old_lps = [lp - 0.05 for lp in cur_lps]
+    ref_lps = [lp - 0.10 for lp in cur_lps]
+    adv = [0.0, 0.0, 1.25, 1.25, 1.25]
+
+    rl_datum = TorchDatum(
+        model_input=TorchModelInput.from_ints(seq_in),
+        loss_fn_inputs={
+            "target_tokens": TorchTensorData(tuple(seq_tgt), dtype="int64"),
+            "weights": TorchTensorData(tuple(weights), dtype="float32"),
+            "logprobs": TorchTensorData(tuple(beh_lps), dtype="float32"),
+            "learner_old_logprobs": TorchTensorData(tuple(old_lps), dtype="float32"),
+            "ref_logprobs": TorchTensorData(tuple(ref_lps), dtype="float32"),
+            "advantages": TorchTensorData(tuple(adv), dtype="float32"),
+        },
+    )
+
+    slot = engine._models["m-rl"]
+
+    # Check exact numerical parity of dr_grpo with nlop.rl_lora.vllm_train.dr_grpo_sequence_loss
+    dr_out = engine.forward_backward(
+        "m-rl",
+        [rl_datum],
+        "dr_grpo",
+        loss_fn_config={
+            "clip_epsilon": 0.2,
+            "tis_cap": 2.0,
+            "tis_mode": "clipped",
+            "kl_coef": 0.05,
+            "token_norm": "fixed_budget",
+            "max_tokens": 16,
+            "batch_denom": 4,
+        },
+    )
+    ref_loss, _ref_metrics = dr_grpo_sequence_loss(
+        new_logprobs_temp=torch.tensor(cur_lps[2:], dtype=torch.float32),
+        learner_old_logprobs_temp=torch.tensor(old_lps[2:], dtype=torch.float32),
+        behavior_logprobs=torch.tensor(beh_lps[2:], dtype=torch.float32),
+        new_logprobs_t1=torch.tensor(cur_lps[2:], dtype=torch.float32),
+        ref_logprobs_t1=torch.tensor(ref_lps[2:], dtype=torch.float32),
+        advantage=1.25,
+        kl_coef=0.05,
+        clip_epsilon=0.2,
+        tis_cap=2.0,
+        tis_mode="clipped",
+        token_norm="fixed_budget",
+        max_tokens=16,
+        batch_denom=4,
+    )
+    assert math.isclose(dr_out.metrics["loss"], float(ref_loss.item()), rel_tol=1e-5, abs_tol=1e-6)
+    assert any(p.grad is not None and float(p.grad.abs().sum()) > 0.0 for _, p in slot.trainable_params)
+    slot.optimizer.zero_grad(set_to_none=True)
+
+    # Check importance_sampling, ppo, cispo all produce finite non-zero gradients
+    for loss_name, cfg in (
+        ("importance_sampling", {"tis_cap": 2.0, "kl_coef": 0.02}),
+        ("ppo", {"clip_epsilon": 0.2, "tis_cap": 2.0, "tis_mode": "clipped", "kl_coef": 0.02}),
+        ("cispo", {"clip_low_threshold": 0.8, "clip_high_threshold": 1.2}),
+    ):
+        out = engine.forward_backward("m-rl", [rl_datum], loss_name, loss_fn_config=cfg)
+        assert math.isfinite(out.metrics["loss"])
+        assert any(
+            p.grad is not None and float(p.grad.abs().sum()) > 0.0 for _, p in slot.trainable_params
+        ), f"Expected non-zero grads for {loss_name}"
+        slot.optimizer.zero_grad(set_to_none=True)
+
+    # Verify CISPO preserves non-zero grad even when ratio > clip_high (unlike PPO zero-grad clip)
+    extreme_old = [lp - 1.5 for lp in cur_lps]  # exp(+1.5) = 4.48 >> 1.2
+    extreme_datum = TorchDatum(
+        model_input=TorchModelInput.from_ints(seq_in),
+        loss_fn_inputs={
+            "target_tokens": TorchTensorData(tuple(seq_tgt), dtype="int64"),
+            "weights": TorchTensorData(tuple(weights), dtype="float32"),
+            "logprobs": TorchTensorData(tuple(extreme_old), dtype="float32"),
+            "advantages": TorchTensorData(tuple(adv), dtype="float32"),
+        },
+    )
+    engine.forward_backward("m-rl", [extreme_datum], "ppo", loss_fn_config={"clip_epsilon": 0.2})
+    ppo_grad_sum = sum(float(p.grad.abs().sum()) for _, p in slot.trainable_params if p.grad is not None)
+    slot.optimizer.zero_grad(set_to_none=True)
+    assert ppo_grad_sum == 0.0
+
+    engine.forward_backward(
+        "m-rl",
+        [extreme_datum],
+        "cispo",
+        loss_fn_config={"clip_low_threshold": 0.8, "clip_high_threshold": 1.2},
+    )
+    cispo_grad_sum = sum(float(p.grad.abs().sum()) for _, p in slot.trainable_params if p.grad is not None)
+    assert cispo_grad_sum > 0.0
+
+    engine.shutdown()
+
+
+def test_dpo_preference_loss_and_margin_increase():
+    engine = TorchLoRAEngine(device="cpu", model_factory=_make_tiny_lora_factory(seed=19))
+    engine.create_model("m-dpo", "tiny/lm", TorchLoraConfig(rank=4, alpha=8), seed=19)
+
+    chosen = TorchDatum(
+        model_input=TorchModelInput.from_ints([1, 2, 3, 4]),
+        loss_fn_inputs={
+            "target_tokens": TorchTensorData((2, 3, 4, 10), dtype="int64"),
+            "weights": TorchTensorData((0.0, 0.0, 1.0, 1.0), dtype="float32"),
+            "ref_logprobs": TorchTensorData((0.0, 0.0, -3.5, -3.5), dtype="float32"),
+        },
+    )
+    rejected = TorchDatum(
+        model_input=TorchModelInput.from_ints([1, 2, 3, 4]),
+        loss_fn_inputs={
+            "target_tokens": TorchTensorData((2, 3, 4, 20), dtype="int64"),
+            "weights": TorchTensorData((0.0, 0.0, 1.0, 1.0), dtype="float32"),
+            "ref_logprobs": TorchTensorData((0.0, 0.0, -3.5, -3.5), dtype="float32"),
+        },
+    )
+
+    with pytest.raises(ServiceValidationError, match="even number"):
+        engine.forward("m-dpo", [chosen], "dpo")
+
+    before = engine.forward("m-dpo", [chosen, rejected], "dpo", loss_fn_config={"beta": 0.2})
+    for _ in range(10):
+        engine.forward_backward("m-dpo", [chosen, rejected], "dpo", loss_fn_config={"beta": 0.2})
+        engine.optim_step("m-dpo", TorchAdamParams(learning_rate=5e-2))
+    after = engine.forward("m-dpo", [chosen, rejected], "dpo", loss_fn_config={"beta": 0.2})
+
+    assert after.metrics["loss"] < before.metrics["loss"]
+    assert after.metrics["reward_margin_mean"] > before.metrics["reward_margin_mean"]
+    assert after.metrics["accuracy"] == 1.0
+    engine.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 4. Transactional non-finite loss / grad fail-closed (no grad corruption!)
+# ---------------------------------------------------------------------------
+
+
+def test_transactional_nonfinite_loss_and_grad_fail_closed():
+    import torch
+
+    engine = TorchLoRAEngine(device="cpu", model_factory=_make_tiny_lora_factory(seed=23))
+    engine.create_model("m-safe", "tiny/lm", TorchLoraConfig(rank=4, alpha=8), seed=23)
+    slot = engine._models["m-safe"]
+
+    good_datum = TorchDatum(
+        model_input=TorchModelInput.from_ints([1, 2, 3, 4]),
+        loss_fn_inputs={
+            "target_tokens": TorchTensorData((2, 3, 4, 5), dtype="int64"),
+            "weights": TorchTensorData((0.0, 1.0, 1.0, 1.0), dtype="float32"),
+        },
+    )
+
+    # First valid accumulation establishes known gradients
+    engine.forward_backward("m-safe", [good_datum], "cross_entropy")
+    saved_snapshot = {name: p.grad.detach().clone() for name, p in slot.trainable_params}
+    assert all(g is not None for g in saved_snapshot.values())
+
+    # Failure case 1: overflowing importance ratio on second microbatch of a 2-datum call
+    bad_overflow_datum = TorchDatum(
+        model_input=TorchModelInput.from_ints([1, 2, 3, 4]),
+        loss_fn_inputs={
+            "target_tokens": TorchTensorData((2, 3, 4, 5), dtype="int64"),
+            "weights": TorchTensorData((0.0, 1.0, 1.0, 1.0), dtype="float32"),
+            "logprobs": TorchTensorData((0.0, -500.0, -500.0, -500.0), dtype="float32"),
+            "advantages": TorchTensorData((0.0, 1.0, 1.0, 1.0), dtype="float32"),
+        },
+    )
+    good_rl_datum = TorchDatum(
+        model_input=TorchModelInput.from_ints([1, 2, 3, 4]),
+        loss_fn_inputs={
+            "target_tokens": TorchTensorData((2, 3, 4, 5), dtype="int64"),
+            "weights": TorchTensorData((0.0, 1.0, 1.0, 1.0), dtype="float32"),
+            "logprobs": TorchTensorData((0.0, -3.0, -3.0, -3.0), dtype="float32"),
+            "advantages": TorchTensorData((0.0, 1.0, 1.0, 1.0), dtype="float32"),
+        },
+    )
+    with pytest.raises(ServiceValidationError, match="overflowed"):
+        engine.forward_backward("m-safe", [good_rl_datum, bad_overflow_datum], "importance_sampling")
+
+    # Accumulated gradients MUST be bit-exact untouched!
+    for name, p in slot.trainable_params:
+        assert p.grad is not None
+        assert torch.equal(p.grad, saved_snapshot[name])
+
+    # Failure case 2: NaN logits during forward
+    slot.model.poison_nan = True
+    try:
+        with pytest.raises(ServiceValidationError, match="non-finite logits"):
+            engine.forward_backward("m-safe", [good_datum], "cross_entropy")
+    finally:
+        slot.model.poison_nan = False
+
+    for name, p in slot.trainable_params:
+        assert torch.equal(p.grad, saved_snapshot[name])
+
+    # Failure case 3: non-finite gradient injected via backward hook
+    first_param = slot.trainable_params[0][1]
+    hook = first_param.register_hook(lambda g: torch.full_like(g, float("nan")))
+    try:
+        with pytest.raises(ServiceValidationError, match="Non-finite gradient"):
+            engine.forward_backward("m-safe", [good_datum], "cross_entropy")
+    finally:
+        hook.remove()
+
+    for name, p in slot.trainable_params:
+        assert torch.equal(p.grad, saved_snapshot[name])
+
+    # optim_step still succeeds cleanly on the uncorrupted accumulated grads
+    res = engine.optim_step("m-safe", TorchAdamParams(learning_rate=1e-3))
+    assert res.step == 1
+
+    # Poisoned grad directly before optim_step -> fails closed without stepping
+    first_param.grad = torch.full_like(first_param, float("inf"))
+    with pytest.raises(ServiceValidationError, match="non-finite gradient"):
+        engine.optim_step("m-safe", TorchAdamParams(learning_rate=1e-3))
+    assert slot.step == 1
+    assert slot.weight_version == 1
+
+    engine.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 5. CheckpointSafeR3 replay, looped checkpointed backward & zero-dropout guard
+# ---------------------------------------------------------------------------
+
+
+def test_r3_dropout_guard_and_record_replay_with_checkpointed_loop(tmp_path: Path):
+    # Non-zero dropout rejected in config when r3_mode == 'replay'
+    engine_bad = TorchLoRAEngine(
+        device="cpu",
+        model_factory=_make_tiny_lora_factory(with_moe_router=True),
+    )
+    with pytest.raises(ServiceValidationError, match="dropout must be 0.0"):
+        engine_bad.create_model(
+            "m-drop1",
+            "tiny/moe",
+            TorchLoraConfig(rank=4, alpha=8, dropout=0.1),
+            r3_mode="replay",
+        )
+
+    # Non-zero nn.Dropout module named lora_dropout rejected via assert_zero_lora_dropout
+    engine_bad2 = TorchLoRAEngine(
+        device="cpu",
+        model_factory=_make_tiny_lora_factory(with_moe_router=True, inject_nonzero_dropout=0.2),
+    )
+    with pytest.raises(RuntimeError, match="zero LoRA dropout"):
+        engine_bad2.create_model(
+            "m-drop2",
+            "tiny/moe",
+            TorchLoraConfig(rank=4, alpha=8, dropout=0.0),
+            r3_mode="replay",
+        )
+
+    # Full looped MoE (2 passes) + non-reentrant gradient checkpointing + R3 record -> replay
+    factory = _make_tiny_lora_factory(
+        seed=31,
+        with_moe_router=True,
+        loop_passes=2,
+        use_checkpointing=True,
+    )
+    engine = TorchLoRAEngine(device="cpu", model_factory=factory)
+    engine.create_model(
+        "m-moe",
+        "tiny/moe",
+        TorchLoraConfig(rank=4, alpha=8, dropout=0.0),
+        r3_mode="replay",
+        seed=31,
+    )
+    assert engine._models["m-moe"].r3 is not None
+    assert engine._models["m-moe"].r3.router_count == 1
+
+    # Export exact model weights to sampler so rollout and learner weights match
+    exp_dir = tmp_path / "moe-v0"
+    engine.export_sampler_weights("m-moe", "v0", exp_dir)
+    engine.create_sampler("s-moe", "tiny/moe", adapter_dir=exp_dir)
+    prompt = TorchModelInput.from_ints([1, 2, 3])
+    sampled = engine.sample(
+        "s-moe",
+        prompt,
+        num_samples=2,
+        sampling_params=TorchSamplingParams(
+            max_tokens=4,
+            temperature=0.8,
+            seed=99,
+            logprobs=True,
+            return_routed_experts=True,
+        ),
+    )
+    seq = sampled.sequences[0]
+    assert seq.routed_experts is not None
+    # Shape: (T_prompt + T_gen - 1, V=2 passes, topk=2) = (6, 2, 2)
+    assert seq.routed_experts.shape == (6, 2, 2)
+    assert seq.routed_experts.dtype == "uint8"
+
+    def _seq_to_datum(s_item, adv_val: float) -> TorchDatum:
+        full_in = list(prompt.to_ints()) + list(s_item.tokens[:-1])
+        full_tgt = list(prompt.to_ints()[1:]) + list(s_item.tokens)
+        mask = [0.0, 0.0] + [1.0] * len(s_item.tokens)
+        beh_lps = [0.0, 0.0] + list(s_item.logprobs or ())
+        adv = [0.0, 0.0] + [adv_val] * len(s_item.tokens)
+        return TorchDatum(
+            model_input=TorchModelInput.from_ints(full_in),
+            loss_fn_inputs={
+                "target_tokens": TorchTensorData(tuple(full_tgt), dtype="int64"),
+                "weights": TorchTensorData(tuple(mask), dtype="float32"),
+                "logprobs": TorchTensorData(tuple(beh_lps), dtype="float32"),
+                "ref_logprobs": TorchTensorData(tuple(beh_lps), dtype="float32"),
+                "advantages": TorchTensorData(tuple(adv), dtype="float32"),
+                "routed_experts": s_item.routed_experts,
+            },
+        )
+
+    datum0 = _seq_to_datum(sampled.sequences[0], 1.0)
+    datum1 = _seq_to_datum(sampled.sequences[1], -1.0)
+
+    # 1. Dr. GRPO with R3 replay under 2-pass non-reentrant gradient checkpointing
+    fb = engine.forward_backward("m-moe", [datum0], "dr_grpo")
+    assert fb.metrics["r3_total_slots"] == 12.0  # 6 tokens * 2 passes
+    assert fb.metrics["r3_flips_observed"] == 0.0
+    engine.optim_step("m-moe", TorchAdamParams(learning_rate=1e-2))
+
+    # 2. DPO with R3 replay (exercises two-step R3-safe backward without interleaving stacks)
+    dpo_fb = engine.forward_backward("m-moe", [datum0, datum1], "dpo", loss_fn_config={"beta": 0.1})
+    assert math.isfinite(dpo_fb.metrics["loss"])
+    engine.optim_step("m-moe", TorchAdamParams(learning_rate=1e-2))
+
+    engine.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 6. Zero-pickle safetensors save_state / load_state + tamper rejection
+# ---------------------------------------------------------------------------
+
+
+def test_save_load_state_zero_pickle_bit_exact_and_tamper_rejected(tmp_path: Path, monkeypatch):
+    import safetensors.torch as st_torch
+    import torch
+
+    factory = _make_tiny_lora_factory(seed=55)
+    engine = TorchLoRAEngine(device="cpu", model_factory=factory)
+    engine.create_model("m-orig", "tiny/lm", TorchLoraConfig(rank=4, alpha=8), seed=55)
+
+    d1 = TorchDatum(
+        model_input=TorchModelInput.from_ints([1, 2, 3, 4, 5]),
+        loss_fn_inputs={
+            "target_tokens": TorchTensorData((2, 3, 4, 5, 6), dtype="int64"),
+            "weights": TorchTensorData((0.0, 0.0, 1.0, 1.0, 1.0), dtype="float32"),
+        },
+    )
+    d2 = TorchDatum(
+        model_input=TorchModelInput.from_ints([4, 5, 6, 7]),
+        loss_fn_inputs={
+            "target_tokens": TorchTensorData((5, 6, 7, 8), dtype="int64"),
+            "weights": TorchTensorData((0.0, 1.0, 1.0, 1.0), dtype="float32"),
+        },
+    )
+
+    # Advance 2 steps so AdamW exp_avg and exp_avg_sq are populated
+    for lr in (3e-2, 2e-2):
+        engine.forward_backward("m-orig", [d1], "cross_entropy")
+        engine.optim_step("m-orig", TorchAdamParams(learning_rate=lr, weight_decay=1e-2))
+
+    # Forbid torch.save and torch.load to prove ZERO pickle usage anywhere!
+    def _forbid_torch_pickle(*_a, **_kw):
+        raise AssertionError("torch.save / torch.load must NEVER be called (zero-pickle invariant)")
+
+    monkeypatch.setattr(torch, "save", _forbid_torch_pickle)
+    monkeypatch.setattr(torch, "load", _forbid_torch_pickle)
+
+    ckpt_dir = tmp_path / "state-step-2"
+    saved = engine.save_state("m-orig", "step-2", ckpt_dir)
+    assert saved["step"] == 2
+    assert saved["weight_version"] == 2
+    assert saved["checkpoint_format"] == "safetensors"
+
+    # Verify ZERO .pt or .pkl files exist anywhere under ckpt_dir
+    all_rel = sorted(p.relative_to(ckpt_dir).as_posix() for p in ckpt_dir.rglob("*") if p.is_file())
+    assert not any(rel.endswith((".pt", ".pth", ".pkl", ".pickle")) for rel in all_rel)
+    assert set(all_rel) == {
+        "adapter/adapter_config.json",
+        "adapter/adapter_model.safetensors",
+        "manifest.json",
+        "optimizer.safetensors",
+        "rng.json",
+        "state.json",
+    }
+
+    # Branch B: create fresh model with different init seed and load full state
+    engine.create_model("m-resumed", "tiny/lm", TorchLoraConfig(rank=4, alpha=8), seed=999)
+    loaded = engine.load_state(
+        "m-resumed",
+        ckpt_dir,
+        manifest={"manifest_sha256": saved["manifest_sha256"]},
+        load_optimizer=True,
+    )
+    assert isinstance(loaded, ModelMetadata)
+    assert loaded.step == 2
+    assert loaded.weight_version == 2
+
+    # Run 3 identical steps on both branches -> BIT-EXACT weights, losses, and optimizer moments!
+    for lr in (1.5e-2, 1e-2, 5e-3):
+        fb_a = engine.forward_backward("m-orig", [d1, d2], "cross_entropy")
+        fb_b = engine.forward_backward("m-resumed", [d1, d2], "cross_entropy")
+        assert fb_a.metrics["loss"] == fb_b.metrics["loss"]
+        engine.optim_step("m-orig", TorchAdamParams(learning_rate=lr, weight_decay=1e-2))
+        engine.optim_step("m-resumed", TorchAdamParams(learning_rate=lr, weight_decay=1e-2))
+
+    slot_a = engine._models["m-orig"]
+    slot_b = engine._models["m-resumed"]
+    for (_, pa), (_, pb) in zip(slot_a.trainable_params, slot_b.trainable_params, strict=True):
+        assert torch.equal(pa.detach(), pb.detach())
+
+    # Weights-only load (load_optimizer=False) resets optimizer & step=0
+    engine.create_model("m-warm", "tiny/lm", TorchLoraConfig(rank=4, alpha=8), seed=123)
+    warm = engine.load_state("m-warm", ckpt_dir, load_optimizer=False)
+    assert isinstance(warm, ModelMetadata)
+    assert warm.step == 0
+    assert len(engine._models["m-warm"].optimizer.state) == 0
+
+    # --- Tamper rejection BEFORE safetensors.torch.load (and torch.load) ---
+    load_calls = 0
+    real_st_load = st_torch.load
+
+    def _spy_st_load(*args, **kwargs):
+        nonlocal load_calls
+        load_calls += 1
+        return real_st_load(*args, **kwargs)
+
+    monkeypatch.setattr(st_torch, "load", _spy_st_load)
+
+    # Snapshot live weights before tampered load attempt
+    pre_tamper_weights = [p.detach().clone() for _, p in slot_b.trainable_params]
+    pre_tamper_step = slot_b.step
+
+    # Flip 1 byte in optimizer.safetensors
+    tampered_dir = tmp_path / "state-tampered"
+    tampered_dir.mkdir()
+    for rel in all_rel:
+        dst = tampered_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes((ckpt_dir / rel).read_bytes())
+    opt_path = tampered_dir / "optimizer.safetensors"
+    raw = bytearray(opt_path.read_bytes())
+    raw[-1] ^= 0x01
+    opt_path.write_bytes(bytes(raw))
+
+    with pytest.raises(CheckpointIntegrityError, match="SHA-256"):
+        engine.load_state("m-resumed", tampered_dir, load_optimizer=True)
+    assert load_calls == 0  # Rejected strictly BEFORE safetensors deserialization!
+    assert slot_b.step == pre_tamper_step
+    for orig_w, (_, cur_p) in zip(pre_tamper_weights, slot_b.trainable_params, strict=True):
+        assert torch.equal(orig_w, cur_p.detach())
+
+    # Unexpected extra file rejected before load
+    extra_dir = tmp_path / "state-extra"
+    extra_dir.mkdir()
+    for rel in all_rel:
+        dst = extra_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes((ckpt_dir / rel).read_bytes())
+    (extra_dir / "rogue.txt").write_text("sneaky", encoding="utf-8")
+    with pytest.raises(CheckpointIntegrityError, match="unexpected extra files"):
+        engine.load_state("m-resumed", extra_dir, load_optimizer=True)
+    assert load_calls == 0
+
+    # Symlink rejected before load
+    sym_dir = tmp_path / "state-symlink"
+    sym_dir.symlink_to(ckpt_dir)
+    with pytest.raises(CheckpointIntegrityError, match="symlink"):
+        engine.load_state("m-resumed", sym_dir, load_optimizer=True)
+    assert load_calls == 0
+
+    # Path traversal inside manifest.json rejected (manifest_sha256 recalculated cleanly)
+    from nlop.service.protocol import canonical_digest
+
+    trav_dir = tmp_path / "state-traversal"
+    trav_dir.mkdir()
+    bad_manifest = json.loads((ckpt_dir / "manifest.json").read_text(encoding="utf-8"))
+    bad_manifest["files"]["../escape.json"] = "0" * 64
+    bad_manifest.pop("manifest_sha256", None)
+    bad_manifest["manifest_sha256"] = canonical_digest(bad_manifest)
+    (trav_dir / "manifest.json").write_text(json.dumps(bad_manifest), encoding="utf-8")
+    with pytest.raises(CheckpointIntegrityError, match="Unsafe checkpoint relative path"):
+        verify_checkpoint_directory(trav_dir)
+
+    engine.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 7. export_sampler_weights + verified adapter-vllm + sample + compute_logprobs
+# ---------------------------------------------------------------------------
+
+
+def test_export_sampler_weights_sample_compute_logprobs_and_cleanup(tmp_path: Path):
+    inference_flags: list[bool] = []
+    engine = TorchLoRAEngine(
+        device="cpu",
+        model_factory=_make_tiny_lora_factory(
+            seed=77,
+            family="qwen3_5",
+            record_inference_mode_flags=inference_flags,
+        ),
+    )
+    engine.create_model("m-exp", "tiny/qwen", TorchLoraConfig(rank=4, alpha=8), seed=77)
+    datum = TorchDatum(
+        model_input=TorchModelInput.from_ints([1, 2, 3, 4]),
+        loss_fn_inputs={
+            "target_tokens": TorchTensorData((2, 3, 4, 5), dtype="int64"),
+            "weights": TorchTensorData((0.0, 1.0, 1.0, 1.0), dtype="float32"),
+        },
+    )
+    engine.forward_backward("m-exp", [datum], "cross_entropy")
+    engine.optim_step("m-exp", TorchAdamParams(learning_rate=5e-2))
+
+    export_dir = tmp_path / "sampler-v1"
+    exported = engine.export_sampler_weights("m-exp", "v1", export_dir)
+    assert exported["vllm_exported"] is True
+    assert Path(exported["vllm_adapter_dir"]).is_dir()
+    assert (Path(exported["vllm_adapter_dir"]) / "remap_manifest.json").is_file()
+    assert len(engine.list_sampler_snapshots()) == 1
+
+    # Tampered export is rejected by create_sampler BEFORE loading
+    bad_export = tmp_path / "sampler-bad"
+    bad_export.mkdir()
+    for p in export_dir.rglob("*"):
+        if p.is_file():
+            rel = p.relative_to(export_dir)
+            (bad_export / rel).parent.mkdir(parents=True, exist_ok=True)
+            (bad_export / rel).write_bytes(p.read_bytes())
+    wfile = bad_export / "adapter" / "adapter_model.safetensors"
+    b = bytearray(wfile.read_bytes())
+    b[0] ^= 0xFF
+    wfile.write_bytes(bytes(b))
+    with pytest.raises(CheckpointIntegrityError, match="SHA-256"):
+        engine.create_sampler("s-bad", "tiny/qwen", adapter_dir=bad_export)
+
+    # Valid sampler matches trained model logprobs bit-exactly
+    smeta = engine.create_sampler(
+        "s-v1",
+        "tiny/qwen",
+        adapter_dir=export_dir,
+        manifest={"manifest_sha256": exported["manifest_sha256"]},
+    )
+    assert isinstance(smeta, SamplerMetadata)
+    assert smeta.extra["mode"] == "colocated"
+
+    inference_flags.clear()
+    lps = engine.compute_logprobs("s-v1", TorchModelInput.from_ints([1, 2, 3, 4]))
+    assert inference_flags and all(flag is False for flag in inference_flags)
+    assert len(lps) == 4
+    assert lps[0] is None
+    assert all(isinstance(v, float) and math.isfinite(v) and v <= 0.0 for v in lps[1:])
+
+    # Verify trained model forward logprobs match sampler compute_logprobs on shifted targets
+    fwd_check = engine.forward(
+        "m-exp",
+        [
+            TorchDatum(
+                model_input=TorchModelInput.from_ints([1, 2, 3]),
+                loss_fn_inputs={
+                    "target_tokens": TorchTensorData((2, 3, 4), dtype="int64"),
+                    "weights": TorchTensorData((1.0, 1.0, 1.0), dtype="float32"),
+                },
+            )
+        ],
+        "cross_entropy",
+    )
+    for lp_s, lp_m in zip(lps[1:], fwd_check.loss_fn_outputs[0]["logprobs"].data, strict=True):
+        assert math.isclose(lp_s, lp_m, rel_tol=1e-6, abs_tol=1e-6)
+
+    # Deterministic seeded sampling + include_prompt_logprobs + top_k/top_p + stop_token_ids
+    inference_flags.clear()
+    sp = TorchSamplingParams(max_tokens=6, temperature=0.9, top_p=0.9, top_k=8, seed=42, logprobs=True)
+    out1 = engine.sample("s-v1", TorchModelInput.from_ints([1, 2, 3]), num_samples=2, sampling_params=sp, include_prompt_logprobs=True)
+    out2 = engine.sample("s-v1", TorchModelInput.from_ints([1, 2, 3]), num_samples=2, sampling_params=sp, include_prompt_logprobs=True)
+    assert inference_flags and all(flag is False for flag in inference_flags)
+    assert len(out1.sequences) == 2
+    assert out1.sequences[0].tokens == out2.sequences[0].tokens
+    assert out1.sequences[0].logprobs == out2.sequences[0].logprobs
+    assert out1.sequences[1].tokens == out2.sequences[1].tokens
+    assert out1.prompt_logprobs is not None and out1.prompt_logprobs[0] is None
+
+    # Greedy (temperature=0.0) and stop_token_ids
+    greedy = engine.sample(
+        "s-v1",
+        TorchModelInput.from_ints([1, 2, 3]),
+        num_samples=1,
+        sampling_params=TorchSamplingParams(max_tokens=4, temperature=0.0, logprobs=True),
+    )
+    first_tok = greedy.sequences[0].tokens[0]
+    stopped = engine.sample(
+        "s-v1",
+        TorchModelInput.from_ints([1, 2, 3]),
+        num_samples=1,
+        sampling_params=TorchSamplingParams(
+            max_tokens=4, temperature=0.0, stop_token_ids=(first_tok,), logprobs=True
+        ),
+    )
+    assert stopped.sequences[0].tokens == (first_tok,)
+    assert stopped.sequences[0].stop_reason == "stop"
+
+    # close_model / close_sampler / shutdown cleanup
+    engine.close_model("m-exp")
+    with pytest.raises(KeyError, match="Unknown model_id"):
+        engine.forward("m-exp", [datum], "cross_entropy")
+
+    engine.close_sampler("s-v1")
+    with pytest.raises(KeyError, match="Unknown sampler_id"):
+        engine.compute_logprobs("s-v1", [1, 2])
+
+    engine.shutdown()
+    with pytest.raises(ServiceUnavailableError, match="shut down"):
+        engine.create_model("m-after", "tiny/qwen", TorchLoraConfig(rank=4))
+
+
+# ---------------------------------------------------------------------------
+# 8. External loopback vLLM worker sampler + secret redaction
+# ---------------------------------------------------------------------------
+
+
+def test_external_loopback_vllm_sampler_and_secret_redaction(tmp_path: Path):
+    calls: list[tuple[str, str, dict[str, Any]]] = []
+    routed_b64 = base64.b64encode(encode_npy_bytes_u8([[[1, 2]], [[0, 3]]])).decode("ascii")
+
+    def _mock_transport(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float):
+        parsed = json.loads(body.decode("utf-8")) if body else {}
+        calls.append((method, url, parsed))
+        if url.endswith("/v1/load_lora_adapter"):
+            return 200, b'{"status":"ok"}'
+        if url.endswith("/v1/completions"):
+            if parsed.get("max_tokens") == 0:
+                return 200, json.dumps(
+                    {"choices": [{"logprobs": {"token_logprobs": [None, -0.5, -0.25]}}]}
+                ).encode("utf-8")
+            return 200, json.dumps(
+                {
+                    "choices": [
+                        {
+                            "token_ids": [9, 10],
+                            "text": "ok",
+                            "finish_reason": "stop",
+                            "logprobs": {"token_logprobs": [-0.3, -0.4]},
+                            "routed_experts": routed_b64,
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+        return 500, b"boom secret-vllm-token-xyz"
+
+    engine = TorchLoRAEngine(
+        device="cpu",
+        model_factory=_make_tiny_lora_factory(seed=3, family="qwen3_5"),
+        vllm_http_transport=_mock_transport,
+    )
+    engine.create_model("m-v", "tiny/qwen", TorchLoraConfig(rank=4, alpha=8))
+    exp_dir = tmp_path / "vllm-exp"
+    engine.export_sampler_weights("m-v", "v1", exp_dir)
+
+    # Non-loopback URL rejected fail-closed
+    with pytest.raises(ServiceValidationError, match="non-loopback"):
+        engine.create_sampler(
+            "s-remote",
+            "tiny/qwen",
+            adapter_dir=exp_dir,
+            vllm_url="http://10.0.0.5:8000",
+        )
+
+    smeta = engine.create_sampler(
+        "s-vllm",
+        "tiny/qwen",
+        adapter_dir=exp_dir,
+        vllm_url="http://127.0.0.1:8017",
+        vllm_api_key="secret-vllm-token-xyz",
+    )
+    assert isinstance(smeta, SamplerMetadata)
+    assert smeta.extra["mode"] == "vllm_http"
+    assert calls[0][1] == "http://127.0.0.1:8017/v1/load_lora_adapter"
+
+    s_out = engine.sample(
+        "s-vllm",
+        [1, 2, 3],
+        num_samples=1,
+        sampling_params=TorchSamplingParams(max_tokens=4, return_routed_experts=True),
+    )
+    assert s_out.sequences[0].tokens == (9, 10)
+    assert s_out.sequences[0].routed_experts.shape == (2, 1, 2)
+
+    lps = engine.compute_logprobs("s-vllm", [1, 2, 3])
+    assert lps == [None, -0.5, -0.25]
+
+    # Verify API key is redacted from error strings on failure
+    def _fail_transport(*_a, **_kw):
+        return 500, b"upstream error Bearer secret-vllm-token-xyz nlprop_abc123"
+
+    engine._vllm_http_transport = _fail_transport
+    with pytest.raises(ServiceUnavailableError) as exc_info:
+        engine.compute_logprobs("s-vllm", [1, 2, 3])
+    err_str = str(exc_info.value)
+    assert "secret-vllm-token-xyz" not in err_str
+    assert "nlprop_abc123" not in err_str
+    assert "[REDACTED]" in err_str
+
+    engine.shutdown()
+
+
+def test_init_checkpoint_bf16_export_bool_rejection_and_close_finally_vram(
+    tmp_path: Path, monkeypatch
+):
+    import gc
+
+    import safetensors.torch as st_torch
+    import torch
+
+    engine = TorchLoRAEngine(
+        device="cpu",
+        model_factory=_make_tiny_lora_factory(seed=101, family="qwen3_5"),
+    )
+    engine.create_model("m-base", "tiny/qwen", TorchLoraConfig(rank=4, alpha=8), seed=101)
+    datum = TorchDatum(
+        model_input=TorchModelInput.from_ints([1, 2, 3, 4]),
+        loss_fn_inputs={
+            "target_tokens": TorchTensorData((2, 3, 4, 5), dtype="int64"),
+            "weights": TorchTensorData((0.0, 1.0, 1.0, 1.0), dtype="float32"),
+        },
+    )
+    engine.forward_backward("m-base", [datum], "cross_entropy")
+    engine.optim_step("m-base", TorchAdamParams(learning_rate=3e-2))
+
+    # Reject bools in prompt/target tokens
+    with pytest.raises(ServiceValidationError, match="not bool"):
+        engine.forward(
+            "m-base",
+            [
+                {
+                    "model_input": {"tokens": [True, 2, 3]},
+                    "loss_fn_inputs": {"target_tokens": [2, 3, 4]},
+                }
+            ],
+            "cross_entropy",
+        )
+
+    # BF16 verified vLLM adapter export
+    bf16_dir = tmp_path / "bf16-exp"
+    exp = engine.export_sampler_weights("m-base", "bf16-v1", bf16_dir, cast_bf16=True)
+    assert exp["vllm_exported"] is True
+    vllm_tensors = st_torch.load_file(str(Path(exp["vllm_adapter_dir"]) / "adapter_model.safetensors"))
+    assert vllm_tensors and all(t.dtype == torch.bfloat16 for t in vllm_tensors.values())
+
+    # create_model(init_checkpoint_dir=...) from valid state checkpoint
+    ckpt_dir = tmp_path / "init-ckpt"
+    engine.save_state("m-base", "init-s1", ckpt_dir)
+    meta_init = engine.create_model(
+        "m-from-ckpt",
+        "tiny/qwen",
+        TorchLoraConfig(rank=4, alpha=8),
+        init_checkpoint_dir=ckpt_dir,
+    )
+    assert meta_init.step == 1
+    assert meta_init.weight_version == 1
+
+    # Tampered init_checkpoint_dir fails closed and cleans up model_id slot
+    bad_dir = tmp_path / "init-bad"
+    bad_dir.mkdir()
+    (bad_dir / "manifest.json").write_text('{"files": {"x": "0"}}', encoding="utf-8")
+    with pytest.raises(CheckpointIntegrityError):
+        engine.create_model(
+            "m-failed-init",
+            "tiny/qwen",
+            TorchLoraConfig(rank=4, alpha=8),
+            init_checkpoint_dir=bad_dir,
+        )
+    assert "m-failed-init" not in engine._models
+
+    # Verify close_model calls gc.collect() + torch.cuda.empty_cache() inside try/finally
+    gc_calls = 0
+    cuda_empty_calls = 0
+    real_gc_collect = gc.collect
+
+    def _spy_gc():
+        nonlocal gc_calls
+        gc_calls += 1
+        return real_gc_collect()
+
+    def _spy_empty_cache():
+        nonlocal cuda_empty_calls
+        cuda_empty_calls += 1
+
+    monkeypatch.setattr(gc, "collect", _spy_gc)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", _spy_empty_cache)
+
+    engine.close_model("m-from-ckpt")
+    assert gc_calls >= 1
+    assert cuda_empty_calls >= 1
+
+    engine.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 9. End-to-End UDS integration: ServiceClient -> OperatorServiceServer -> TorchLoRAEngine
+# ---------------------------------------------------------------------------
+
+
+def test_e2e_uds_operator_service_server_with_torch_engine(tmp_path: Path):
+    import shutil
+    import tempfile
+
+    import torch
+
+    # Verify CLI --engine torch builder returns TorchLoRAEngine cleanly
+    cli_eng = service_cli._build_engine("torch", device="cpu", dtype="float32")
+    assert isinstance(cli_eng, TorchLoRAEngine)
+    assert isinstance(cli_eng, TrainingBackendEngine)
+    cli_eng.shutdown()
+
+    # Keep AF_UNIX socket path well below macOS's 104-byte sun_path limit
+    uds_dir = Path(tempfile.mkdtemp(prefix="nlop-t-", dir="/tmp"))
+    uds_path = uds_dir / "svc.sock"
+    ckpt_root = tmp_path / "service-ckpts"
+    engine = TorchLoRAEngine(
+        device="cpu",
+        model_factory=_make_tiny_lora_factory(seed=202, family="qwen3_5"),
+    )
+
+    try:
+        with OperatorServiceServer(
+            engine=engine,
+            checkpoint_dir=ckpt_root,
+            uds_path=uds_path,
+        ):
+            client = ServiceClient(uds_path=uds_path)
+            try:
+                caps = client.get_server_capabilities()
+                assert isinstance(caps, ServerCapabilities)
+                assert caps.engine_name == "torch"
+                assert caps.extra["checkpoint_format"] == "safetensors"
+                assert caps.supports_uds is True
+
+                trainer = client.create_lora_training_client(
+                    base_model="tiny/qwen-uds",
+                    lora_config=LoraConfig(rank=4, alpha=8, dropout=0.0),
+                    seed=202,
+                )
+                assert isinstance(trainer.metadata, ModelMetadata)
+
+                # 1. Real PyTorch SFT forward_backward + optim_step over UDS
+                sft_datum = Datum(
+                    model_input=ModelInput.from_ints([1, 2, 3, 4, 5]),
+                    loss_fn_inputs={
+                        "target_tokens": TensorData.from_ints([2, 3, 4, 5, 6]),
+                        "weights": TensorData.from_floats([0.0, 0.0, 1.0, 1.0, 1.0]),
+                    },
+                )
+                eval_before = trainer.forward([sft_datum], "cross_entropy").result()
+                assert isinstance(eval_before, ForwardBackwardOutput)
+
+                for step_i in range(6):
+                    fb = trainer.forward_backward([sft_datum], "cross_entropy").result()
+                    assert isinstance(fb, ForwardBackwardOutput)
+                    opt = trainer.optim_step(
+                        AdamParams(learning_rate=4e-2, beta1=0.9, beta2=0.95)
+                    ).result()
+                    assert isinstance(opt, OptimStepResponse)
+                    assert opt.step == step_i + 1
+                    assert opt.weight_version == step_i + 1
+
+                eval_after = trainer.forward([sft_datum], "cross_entropy").result()
+                assert eval_after.metrics["loss"] < eval_before.metrics["loss"]
+
+                # 2. Real PyTorch RL (dr_grpo) over UDS
+                cur_lps = list(eval_after.loss_fn_outputs[0]["logprobs"].data)
+                rl_datum = Datum(
+                    model_input=ModelInput.from_ints([1, 2, 3, 4, 5]),
+                    loss_fn_inputs={
+                        "target_tokens": TensorData.from_ints([2, 3, 4, 5, 6]),
+                        "weights": TensorData.from_floats([0.0, 0.0, 1.0, 1.0, 1.0]),
+                        "logprobs": TensorData.from_floats([x - 0.1 for x in cur_lps]),
+                        "advantages": TensorData.from_floats([0.0, 0.0, 1.0, 1.0, 1.0]),
+                    },
+                )
+                rl_fb = trainer.forward_backward([rl_datum], "dr_grpo").result()
+                assert math.isfinite(rl_fb.metrics["loss"])
+                rl_opt = trainer.optim_step(AdamParams(learning_rate=1e-2)).result()
+                assert rl_opt.step == 7
+
+                # 3. Zero-pickle .safetensors save_state + RestClient discovery
+                ckpt_info = trainer.save_state("uds-step-7").result()
+                assert isinstance(ckpt_info, CheckpointInfo)
+                assert ckpt_info.kind == "state"
+                assert ckpt_info.step == 7
+                assert ckpt_info.metadata["safetensors_only"] is True
+                # Verify ZERO .pt/.pkl files exist anywhere in ckpt_root!
+                persisted_files = [p.name for p in ckpt_root.rglob("*") if p.is_file()]
+                assert "optimizer.safetensors" in persisted_files
+                assert not any(
+                    fname.endswith((".pt", ".pth", ".pkl", ".pickle")) for fname in persisted_files
+                )
+
+                listed = client.create_rest_client().list_checkpoints(kind="state").result()
+                assert any(c.checkpoint_id == ckpt_info.checkpoint_id for c in listed)
+
+                # 4. Resume from verified state via create_training_client_from_state -> bit-exact
+                # Mismatched LoRA rank fails closed cleanly before mutating any state.
+                with pytest.raises(CheckpointIntegrityError, match="parameter_spec"):
+                    client.create_training_client_from_state(
+                        ckpt_info.uri,
+                        lora_config=LoraConfig(rank=16, alpha=32, dropout=0.0),
+                        load_optimizer=True,
+                    )
+
+                trainer_resumed = client.create_training_client_from_state(
+                    ckpt_info.uri,
+                    lora_config=LoraConfig(rank=4, alpha=8, dropout=0.0),
+                    load_optimizer=True,
+                )
+                assert trainer_resumed.metadata.step == 7
+                assert trainer_resumed.session_epoch >= 2
+
+                # Step both trainers identically -> bit-exact next loss & weights!
+                fb_orig = trainer.forward_backward([sft_datum], "cross_entropy").result()
+                fb_res = trainer_resumed.forward_backward([sft_datum], "cross_entropy").result()
+                assert fb_orig.metrics["loss"] == fb_res.metrics["loss"]
+                trainer.optim_step(AdamParams(learning_rate=2e-2)).result()
+                trainer_resumed.optim_step(AdamParams(learning_rate=2e-2)).result()
+
+                slot_o = engine._models[trainer.model_id]
+                slot_r = engine._models[trainer_resumed.model_id]
+                for (_, po), (_, pr) in zip(
+                    slot_o.trainable_params, slot_r.trainable_params, strict=True
+                ):
+                    assert torch.equal(po.detach(), pr.detach())
+
+                # Also verify load_state on existing trainer bumps session_epoch cleanly
+                prev_epoch = trainer.session_epoch
+                reloaded_meta = trainer.load_state(ckpt_info.uri, load_optimizer=True).result()
+                assert reloaded_meta.step == 7
+                assert trainer.session_epoch == prev_epoch + 1
+
+                # 5. save_weights_and_get_sampling_client -> sample + compute_logprobs over UDS
+                sampler = trainer.save_weights_and_get_sampling_client(name="uds-sampler-v1")
+                s_resp = sampler.sample(
+                    ModelInput.from_ints([1, 2, 3]),
+                    num_samples=2,
+                    sampling_params=SamplingParams(max_tokens=4, temperature=0.8, seed=12),
+                    include_prompt_logprobs=True,
+                ).result()
+                assert isinstance(s_resp, SampleResponse)
+                assert len(s_resp.sequences) == 2
+                assert len(s_resp.sequences[0].tokens) == 4
+                assert s_resp.prompt_logprobs is not None and s_resp.prompt_logprobs[0] is None
+
+                lps = sampler.compute_logprobs(ModelInput.from_ints([1, 2, 3, 4])).result()
+                assert len(lps) == 4 and lps[0] is None
+                assert all(isinstance(v, float) and math.isfinite(v) for v in lps[1:])
+
+                # Clean close
+                sampler.close()
+                trainer_resumed.close()
+                trainer.close()
+            finally:
+                client.close()
+    finally:
+        shutil.rmtree(uds_dir, ignore_errors=True)

@@ -58,6 +58,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # Engines
     "TrainingBackendEngine": ("nlop.service.engine_base", "TrainingBackendEngine"),
     "ReferenceCPUEngine": ("nlop.service.engine_base", "ReferenceCPUEngine"),
+    "TorchLoRAEngine": ("nlop.service.torch_engine", "TorchLoRAEngine"),
     # Server
     "LeaseFence": ("nlop.service.server", "LeaseFence"),
     "IdempotencyStore": ("nlop.service.server", "IdempotencyStore"),

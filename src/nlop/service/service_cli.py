@@ -81,6 +81,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Training/sampling backend engine ('reference' pure-Python CPU or 'torch').",
     )
     parser.add_argument(
+        "--device",
+        default=None,
+        help="Optional torch device for --engine torch (e.g. 'cuda:0' or 'cpu'; defaults to auto).",
+    )
+    parser.add_argument(
+        "--dtype",
+        choices=("auto", "bfloat16", "float32", "float16"),
+        default="auto",
+        help="Model weight dtype for --engine torch (default: auto).",
+    )
+    parser.add_argument(
         "--lease-id",
         default=None,
         help="Active lease identifier (defaults to $NLPROP_LEASE_ID if set).",
@@ -146,7 +157,12 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _build_engine(engine_name: str) -> TrainingBackendEngine:
+def _build_engine(
+    engine_name: str,
+    *,
+    device: str | None = None,
+    dtype: str = "auto",
+) -> TrainingBackendEngine:
     if engine_name == "reference":
         return ReferenceCPUEngine()
     if engine_name == "torch":
@@ -159,7 +175,7 @@ def _build_engine(engine_name: str) -> TrainingBackendEngine:
         engine_cls: Any = getattr(mod, "TorchLoRAEngine", None)
         if engine_cls is None:
             raise ServiceError("nlop.service.torch_engine does not define TorchLoRAEngine")
-        return engine_cls()
+        return engine_cls(device=device, dtype=dtype)
     raise ServiceValidationError(f"Unsupported engine: {engine_name!r}")
 
 
@@ -198,7 +214,11 @@ def build_server_from_args(args: argparse.Namespace) -> OperatorServiceServer:
                 f"Admin token environment variable {args.admin_token_env!r} is unset or empty"
             )
 
-    engine = _build_engine(args.engine)
+    engine = _build_engine(
+        args.engine,
+        device=getattr(args, "device", None),
+        dtype=getattr(args, "dtype", "auto"),
+    )
     return OperatorServiceServer(
         engine=engine,
         checkpoint_dir=args.checkpoint_dir,
