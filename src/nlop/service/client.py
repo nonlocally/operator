@@ -38,6 +38,7 @@ from nlop.service.protocol import (
 )
 from nlop.service.types import (
     AdamParams,
+    AmbiguousCommitError,
     CheckpointInfo,
     Datum,
     ForwardBackwardOutput,
@@ -81,7 +82,16 @@ _RETRYABLE_OS_ERRNOS = frozenset(
 
 @runtime_checkable
 class ServiceTransport(Protocol):
-    """Transport abstraction shared by HTTP/UDS and Propagator session relays."""
+    """Transport abstraction shared by HTTP/UDS and Propagator session relays.
+
+    Implementations MUST return ``(status_code, raw_bytes)`` for all HTTP responses
+    (including 4xx/409/5xx) so :class:`ServiceClient` and :class:`TrainingClient`
+    can classify structured errors (``LeaseFencedError``, ``SessionEpochChangedError``,
+    ``SequenceOrderError``, ``IdempotencyConflictError``) and perform idempotent
+    recovery. Any exception raised directly by ``request()`` during a keyed mutation
+    is treated by :class:`TrainingClient` as an ambiguous transport outcome so the
+    next retry preserves the identical ``(X-Nlop-Idempotency-Key, X-Nlop-Seq)``.
+    """
 
     def request(
         self,
@@ -336,7 +346,7 @@ class TrainingClient:
         self.metadata: ModelMetadata = metadata
         self._session_epoch: int = metadata.session_epoch
         self._next_seq: int = metadata.next_seq
-        self._pending_ambiguous: tuple[str, str, str] | None = None
+        self._pending_ambiguous: tuple[str, str, str, int, int] | None = None
         self._executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix=f"nlop-train-{self.model_id[:8]}",
@@ -382,34 +392,40 @@ class TrainingClient:
         extra_headers: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         payload_digest = canonical_digest(payload)
+        is_exact_retry = False
         was_ambiguous_move = False
         if self._pending_ambiguous is not None:
-            prev_path, prev_digest, prev_idem_key = self._pending_ambiguous
+            prev_path, prev_digest, prev_idem_key, prev_seq, prev_epoch = self._pending_ambiguous
             if prev_path == path and prev_digest == payload_digest:
-                # Exact retry of a timed-out op: reuse identical idempotency_key and seq!
+                # Exact retry of a timed-out/5xx op: reuse identical (idempotency_key, seq, epoch)!
+                is_exact_retry = True
                 idem_key = prev_idem_key
+                self._next_seq = prev_seq
+                self._session_epoch = prev_epoch
             else:
-                # Moving on to a different op after an ambiguous timeout: resync seq/epoch first
+                # Moving on to a different op after an ambiguous outcome: resync seq/epoch first
                 # via GET /v1/models/{model_id} so TrainingClient never wedges.
                 was_ambiguous_move = True
                 try:
                     self._sync_session_from_server()
-                except ServiceError:
+                except Exception:
                     # Relay may not expose GET /v1/models/{id}; fall back to expected_seq if returned.
                     pass
                 idem_key = uuid.uuid4().hex
         else:
             idem_key = uuid.uuid4().hex
 
-        def _send_once(cur_key: str) -> dict[str, Any]:
+        def _send_once(cur_key: str) -> tuple[dict[str, Any], int, int]:
+            sent_seq = self._next_seq
+            sent_epoch = self._session_epoch
             headers: dict[str, str] = {
                 HEADER_IDEMPOTENCY_KEY: cur_key,
-                HEADER_SESSION_EPOCH: str(self._session_epoch),
-                HEADER_SEQ: str(self._next_seq),
+                HEADER_SESSION_EPOCH: str(sent_epoch),
+                HEADER_SEQ: str(sent_seq),
             }
             if extra_headers:
                 headers.update(extra_headers)
-            return self._client._request_json(
+            raw_data = self._client._request_raw_json(
                 "POST",
                 path,
                 payload=payload,
@@ -417,30 +433,61 @@ class TrainingClient:
                 mutating=True,
                 idempotency_key=cur_key,
             )
+            return raw_data, sent_seq, sent_epoch
 
+        cur_seq = self._next_seq
+        cur_epoch = self._session_epoch
         try:
-            data = _send_once(idem_key)
-        except ServiceUnavailableError:
-            self._pending_ambiguous = (path, payload_digest, idem_key)
-            raise
+            raw_data, cur_seq, cur_epoch = _send_once(idem_key)
         except SequenceOrderError as exc:
             # Relay-gap sequence_out_of_order lacks details.expected_seq -> NEVER silently resync!
             expected_seq = exc.details.get("expected_seq")
-            if (
-                was_ambiguous_move
-                and isinstance(expected_seq, int)
+            has_valid_expected = (
+                isinstance(expected_seq, int)
                 and not isinstance(expected_seq, bool)
                 and expected_seq >= 1
-            ):
+            )
+            if is_exact_retry and has_valid_expected and expected_seq == cur_seq + 1:
+                # Timed-out mutation committed on server (advancing next_seq), but its cached
+                # idempotency entry was evicted before retry arrived -> advance seq & notify caller!
+                self._next_seq = expected_seq
+                exp_epoch = exc.details.get("session_epoch")
+                if isinstance(exp_epoch, int) and not isinstance(exp_epoch, bool) and exp_epoch >= 1:
+                    self._session_epoch = exp_epoch
+                self._pending_ambiguous = None
+                raise AmbiguousCommitError(
+                    f"Mutation at seq {cur_seq} committed on server (expected_seq={expected_seq}), "
+                    "but its cached response was evicted before retry",
+                    committed=True,
+                    seq=cur_seq,
+                    expected_seq=expected_seq,
+                ) from exc
+            if was_ambiguous_move and has_valid_expected:
                 self._next_seq = expected_seq
                 exp_epoch = exc.details.get("session_epoch")
                 if isinstance(exp_epoch, int) and not isinstance(exp_epoch, bool) and exp_epoch >= 1:
                     self._session_epoch = exp_epoch
                 self._pending_ambiguous = None
                 try:
-                    data = _send_once(idem_key)
-                except ServiceUnavailableError:
-                    self._pending_ambiguous = (path, payload_digest, idem_key)
+                    raw_data, cur_seq, cur_epoch = _send_once(idem_key)
+                except ServiceError as retry_exc:
+                    if isinstance(retry_exc, ServiceUnavailableError) or retry_exc.status_code >= 500:
+                        self._pending_ambiguous = (
+                            path,
+                            payload_digest,
+                            idem_key,
+                            self._next_seq,
+                            self._session_epoch,
+                        )
+                    raise
+                except Exception:
+                    self._pending_ambiguous = (
+                        path,
+                        payload_digest,
+                        idem_key,
+                        self._next_seq,
+                        self._session_epoch,
+                    )
                     raise
             else:
                 if (
@@ -449,21 +496,33 @@ class TrainingClient:
                 ):
                     self._pending_ambiguous = None
                 raise
-        except ServiceError:
-            if (
+        except ServiceError as exc:
+            if isinstance(exc, ServiceUnavailableError) or exc.status_code >= 500:
+                self._pending_ambiguous = (path, payload_digest, idem_key, cur_seq, cur_epoch)
+            elif (
                 self._pending_ambiguous is not None
                 and self._pending_ambiguous[2] == idem_key
             ):
                 self._pending_ambiguous = None
             raise
+        except Exception:
+            # Treat ANY non-ServiceError transport exception (TimeoutError, OSError, custom
+            # relay error) as ambiguous so the next retry reuses identical (key, seq).
+            self._pending_ambiguous = (path, payload_digest, idem_key, cur_seq, cur_epoch)
+            raise
 
+        # N2: Advance _next_seq (or session_epoch) IMMEDIATELY upon receiving HTTP 200 from POST,
+        # BEFORE fetching any spilled result_ref blob (so blob 404 never wedges _next_seq!).
         self._pending_ambiguous = None
         if is_load_state:
-            self._session_epoch = int(data.get("session_epoch", self._session_epoch + 1))
-            self._next_seq = int(data.get("next_seq", 1))
+            self._session_epoch = int(raw_data.get("session_epoch", self._session_epoch + 1))
+            self._next_seq = int(raw_data.get("next_seq", 1))
         else:
-            self._next_seq += 1
-        return data
+            self._next_seq = cur_seq + 1
+
+        if raw_data.get("result_ref") is not None:
+            return self._client._resolve_result_ref(raw_data)
+        return raw_data
 
     def forward(
         self,
@@ -914,7 +973,7 @@ class ServiceClient:
             raise ServiceValidationError("Spilled result_ref blob must decode to a JSON object")
         return decoded
 
-    def _request_json(
+    def _request_raw_json(
         self,
         method: str,
         path: str,
@@ -953,7 +1012,29 @@ class ServiceClient:
             )
         if not isinstance(parsed, dict):
             raise ServiceValidationError(f"Expected JSON object from {method} {path}")
-        if "result_ref" in parsed:
+        return parsed
+
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        payload: Mapping[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
+        mutating: bool = False,
+        idempotency_key: str | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        parsed = self._request_raw_json(
+            method,
+            path,
+            payload=payload,
+            headers=headers,
+            mutating=mutating,
+            idempotency_key=idempotency_key,
+            timeout=timeout,
+        )
+        if parsed.get("result_ref") is not None:
             return self._resolve_result_ref(parsed)
         return parsed
 

@@ -121,6 +121,42 @@ class SessionEpochChangedError(ServiceError):
         )
 
 
+class AmbiguousCommitError(ServiceError):
+    """Timed-out mutation committed on the server, but its cached result was evicted."""
+
+    default_status_code = 409
+    default_error_code = "ambiguous_commit"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        committed: bool = True,
+        seq: int | None = None,
+        expected_seq: int | None = None,
+        status_code: int | None = 409,
+        details: Mapping[str, Any] | None = None,
+    ) -> None:
+        merged = dict(details or {})
+        merged["committed"] = bool(committed)
+        if seq is not None:
+            merged["seq"] = int(seq)
+        if expected_seq is not None:
+            merged["expected_seq"] = int(expected_seq)
+        self.committed: bool = bool(committed)
+        self.seq: int | None = int(seq) if seq is not None else None
+        self.expected_seq: int | None = (
+            int(expected_seq) if expected_seq is not None else None
+        )
+        super().__init__(
+            message,
+            status_code=status_code,
+            error_code=self.default_error_code,
+            details=merged,
+            retryable=False,
+        )
+
+
 class CheckpointIntegrityError(ServiceError):
     """Checkpoint directory failed path-safety, layout, or SHA-256 verification."""
 
@@ -1149,6 +1185,7 @@ class ServerCapabilities:
         "cispo",
         "dpo",
     )
+    supported_logprobs_modes: tuple[str, ...] = ("raw", "processed")
     supports_r3_replay: bool = True
     supports_multimodal: bool = False
     supports_uds: bool = True
@@ -1165,6 +1202,11 @@ class ServerCapabilities:
         object.__setattr__(
             self, "supported_loss_fns", tuple(str(fn) for fn in self.supported_loss_fns)
         )
+        object.__setattr__(
+            self,
+            "supported_logprobs_modes",
+            tuple(str(m) for m in self.supported_logprobs_modes),
+        )
         _require_int(self.max_batch_size, "ServerCapabilities.max_batch_size", min_value=1)
         _require_int(self.max_sequence_length, "ServerCapabilities.max_sequence_length", min_value=1)
         _require_int(self.max_request_bytes, "ServerCapabilities.max_request_bytes", min_value=1)
@@ -1178,6 +1220,7 @@ class ServerCapabilities:
             "engine_name": self.engine_name,
             "supported_models": list(self.supported_models),
             "supported_loss_fns": list(self.supported_loss_fns),
+            "supported_logprobs_modes": list(self.supported_logprobs_modes),
             "supports_r3_replay": self.supports_r3_replay,
             "supports_multimodal": self.supports_multimodal,
             "supports_uds": self.supports_uds,
@@ -1210,6 +1253,12 @@ class ServerCapabilities:
                     "cispo",
                     "dpo",
                 ),
+            ),
+            supported_logprobs_modes=_require_sequence_field(
+                raw,
+                "supported_logprobs_modes",
+                "ServerCapabilities",
+                default=("raw", "processed"),
             ),
             supports_r3_replay=bool(raw.get("supports_r3_replay", True)),
             supports_multimodal=bool(raw.get("supports_multimodal", False)),

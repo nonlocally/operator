@@ -192,7 +192,7 @@ def build_server_from_args(args: argparse.Namespace) -> OperatorServiceServer:
             )
     admin_token: str | None = None
     if args.admin_token_env:
-        admin_token = os.environ.get(args.admin_token_env)
+        admin_token = os.environ.pop(args.admin_token_env, None)
         if not admin_token:
             raise ServiceValidationError(
                 f"Admin token environment variable {args.admin_token_env!r} is unset or empty"

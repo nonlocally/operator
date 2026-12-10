@@ -21,6 +21,7 @@ from nlop.service import (
     HEADER_SEQ,
     HEADER_SESSION_EPOCH,
     AdamParams,
+    AmbiguousCommitError,
     BlobRef,
     CheckpointIntegrityError,
     Datum,
@@ -90,13 +91,19 @@ def test_lease_fencing_pre_and_post_lock_revocation_and_lease_file(tmp_path: Pat
             assert step1.step == 1
 
             # Revoke lease via POST /v1/lease/fence -> subsequent mutation fails 409 & never mutates!
+            # N1: Without admin_token, POST /v1/lease/fence MUST be strictly revoke-only!
+            with pytest.raises(ServiceAuthError):
+                good_client.fence_lease(fencing_token=11)
+            with pytest.raises(ServiceAuthError):
+                good_client.fence_lease(lease_id="other-lease", fencing_token=11)
+
             good_client.fence_lease(revoke=True, reason="preempted")
             with pytest.raises(LeaseFencedError):
                 tc.optim_step(AdamParams(learning_rate=0.02)).result()
             assert engine._models[tc.model_id].step == 1
 
-            # One-way latch: POST /v1/lease/fence MUST NEVER un-revoke a revoked lease!
-            with pytest.raises(LeaseFencedError):
+            # Without admin_token, attempting to un-revoke is rejected (403)!
+            with pytest.raises(ServiceAuthError):
                 good_client.fence_lease(
                     revoke=False, lease_id="lease-alpha", fencing_token=999
                 )
@@ -213,14 +220,16 @@ def test_idempotency_replay_conflict_inflight_join_and_transport_retry(tmp_path:
             {HEADER_IDEMPOTENCY_KEY: "create-1"},
         )
         assert st_m == 200
-        model_id = parse_strict_json(raw_m)["model_id"]
+        created_doc = parse_strict_json(raw_m)
+        model_id = created_doc["model_id"]
+        model_epoch = str(created_doc["session_epoch"])
 
         # Seed gradients with seq=1.
         st_fb, _ = transport.request(
             "POST",
             f"/v1/models/{model_id}/forward_backward",
             {"datums": [_sample_datum().to_dict()], "loss_fn": "cross_entropy"},
-            {HEADER_IDEMPOTENCY_KEY: "fb-1", HEADER_SEQ: "1", HEADER_SESSION_EPOCH: "1"},
+            {HEADER_IDEMPOTENCY_KEY: "fb-1", HEADER_SEQ: "1", HEADER_SESSION_EPOCH: model_epoch},
         )
         assert st_fb == 200
 
@@ -229,7 +238,7 @@ def test_idempotency_replay_conflict_inflight_join_and_transport_retry(tmp_path:
         headers_opt = {
             HEADER_IDEMPOTENCY_KEY: "opt-dup-key",
             HEADER_SEQ: "2",
-            HEADER_SESSION_EPOCH: "1",
+            HEADER_SESSION_EPOCH: model_epoch,
         }
         results: list[tuple[int, bytes]] = []
 
@@ -275,7 +284,7 @@ def test_idempotency_replay_conflict_inflight_join_and_transport_retry(tmp_path:
                     "POST",
                     f"/v1/models/{model_id}/optim_step",
                     payload=diff_payload,
-                    headers={HEADER_SEQ: "2", HEADER_SESSION_EPOCH: "1"},
+                    headers={HEADER_SEQ: "2", HEADER_SESSION_EPOCH: model_epoch},
                     mutating=True,
                     idempotency_key="opt-dup-key",
                 )
@@ -350,7 +359,8 @@ def test_strict_seq_ordering_and_post_restore_session_epoch_changed(tmp_path: Pa
         with ServiceClient(srv.url) as client:
             tc = client.create_lora_training_client("ref-small", rank=4, seed=5)
             mid = tc.model_id
-            assert tc.session_epoch == 1
+            init_epoch = tc.session_epoch
+            assert init_epoch >= 1
             assert tc.next_seq == 1
 
             # Out-of-order seq=2 before seq=1 -> 409 sequence_out_of_order!
@@ -358,7 +368,11 @@ def test_strict_seq_ordering_and_post_restore_session_epoch_changed(tmp_path: Pa
                 "POST",
                 f"/v1/models/{mid}/forward_backward",
                 {"datums": [_sample_datum().to_dict()], "loss_fn": "cross_entropy"},
-                {HEADER_IDEMPOTENCY_KEY: "ooo-1", HEADER_SEQ: "2", HEADER_SESSION_EPOCH: "1"},
+                {
+                    HEADER_IDEMPOTENCY_KEY: "ooo-1",
+                    HEADER_SEQ: "2",
+                    HEADER_SESSION_EPOCH: str(init_epoch),
+                },
             )
             assert st_ooo == 409
             assert parse_strict_json(raw_ooo)["error"] == "sequence_out_of_order"
@@ -376,42 +390,46 @@ def test_strict_seq_ordering_and_post_restore_session_epoch_changed(tmp_path: Pa
             ckpt = tc.save_state("at-step-2").result()
             assert ckpt.step == 2
 
-            # Advance one more step (step=3) in epoch 1.
+            # Advance one more step (step=3) in initial epoch.
             tc.forward_backward([_sample_datum()], "cross_entropy").result()
             tc.optim_step(AdamParams(learning_rate=0.02)).result()
             assert engine._models[mid].step == 3
 
-            # Restore checkpoint -> bumps session_epoch to 2 and resets next_seq to 1!
+            # Restore checkpoint -> bumps session_epoch and resets next_seq to 1!
             restored = tc.load_state(ckpt.uri).result()
             assert restored.step == 2
-            assert restored.session_epoch == 2
+            assert restored.session_epoch == init_epoch + 1
             assert restored.restored_step == 2
-            assert tc.session_epoch == 2
+            assert tc.session_epoch == init_epoch + 1
             assert tc.next_seq == 1
 
-            # Stale replay carrying epoch=1 MUST fail closed with 409 session_epoch_changed!
+            # Stale replay carrying init_epoch MUST fail closed with 409 session_epoch_changed!
             st_ep, raw_ep = transport.request(
                 "POST",
                 f"/v1/models/{mid}/optim_step",
                 {"adam_params": AdamParams(learning_rate=0.02).to_dict()},
-                {HEADER_IDEMPOTENCY_KEY: "stale-opt", HEADER_SEQ: "1", HEADER_SESSION_EPOCH: "1"},
+                {
+                    HEADER_IDEMPOTENCY_KEY: "stale-opt",
+                    HEADER_SEQ: "1",
+                    HEADER_SESSION_EPOCH: str(init_epoch),
+                },
             )
             assert st_ep == 409
             ep_doc = parse_strict_json(raw_ep)
             assert ep_doc["error"] == "session_epoch_changed"
             assert ep_doc["restored_step"] == 2
-            assert ep_doc["current_epoch"] == 2
+            assert ep_doc["current_epoch"] == init_epoch + 1
             assert engine._models[mid].step == 2
 
             # Also verify client reconstructs typed SessionEpochChangedError with attributes.
-            tc._session_epoch = 1
+            tc._session_epoch = init_epoch
             with pytest.raises(SessionEpochChangedError) as exc_info:
                 tc.optim_step(AdamParams(learning_rate=0.02)).result()
             assert exc_info.value.restored_step == 2
-            assert exc_info.value.current_epoch == 2
-            tc._session_epoch = 2
+            assert exc_info.value.current_epoch == init_epoch + 1
+            tc._session_epoch = init_epoch + 1
 
-            # Fresh call in epoch=2 with seq=1 succeeds cleanly!
+            # Fresh call in restored epoch with seq=1 succeeds cleanly!
             fb2 = tc.forward_backward([_sample_datum()], "cross_entropy").result()
             assert fb2.step == 2
             tc.close()
@@ -433,7 +451,11 @@ def test_large_response_spillover_result_ref_and_tamper_detection(tmp_path: Path
                 "POST",
                 f"/v1/models/{tc.model_id}/forward_backward",
                 {"datums": [_sample_datum().to_dict()], "loss_fn": "cross_entropy"},
-                {HEADER_IDEMPOTENCY_KEY: "spill-1", HEADER_SEQ: "1", HEADER_SESSION_EPOCH: "1"},
+                {
+                    HEADER_IDEMPOTENCY_KEY: "spill-1",
+                    HEADER_SEQ: "1",
+                    HEADER_SESSION_EPOCH: str(tc.session_epoch),
+                },
             )
             assert st == 200
             env = parse_strict_json(raw)
@@ -770,10 +792,10 @@ def test_propagator_uds_healthz_and_rpc_bridge_fencing_idempotency_staged_blobs_
             assert st == 200 and doc["ok"] is True
             model_id = doc["result"]["model_id"]
 
-            # forward_backward using staged_blobs ($blob_ref verified by SHA-256 inside staged_dir!)
+            # forward_backward using staged_blobs ($blob_ref verified strictly as <dir>/<64hex>!)
             datums_bytes = dump_strict_json([_sample_datum().to_dict()])
             blob_ref = BlobRef.from_bytes(datums_bytes, content_type="application/json")
-            staged_file = staged_dir / f"{blob_ref.sha256}.json"
+            staged_file = staged_dir / blob_ref.sha256
             staged_file.write_bytes(datums_bytes)
 
             st, doc = _rpc(
@@ -788,6 +810,52 @@ def test_propagator_uds_healthz_and_rpc_bridge_fencing_idempotency_staged_blobs_
             )
             assert st == 200 and doc["ok"] is True
             assert "loss" in doc["result"]["metrics"]
+
+            # B1 tightening: .json suffix, .. traversal, and dir-symlink components ALL rejected!
+            suffixed_file = staged_dir / f"{blob_ref.sha256}.json"
+            suffixed_file.write_bytes(datums_bytes)
+            st_suf, doc_suf = _rpc(
+                "forward_backward",
+                {
+                    "model_id": model_id,
+                    "datums": encode_blob_envelope(blob_ref),
+                    "loss_fn": "cross_entropy",
+                },
+                request_id="req-fb-suffix",
+                extra_env={"staged_blobs": {blob_ref.uri: str(suffixed_file)}},
+            )
+            assert st_suf == 422 and doc_suf["error"] == "checkpoint_integrity_error"
+            suffixed_file.unlink()
+
+            st_dotdot, doc_dotdot = _rpc(
+                "forward_backward",
+                {
+                    "model_id": model_id,
+                    "datums": encode_blob_envelope(blob_ref),
+                    "loss_fn": "cross_entropy",
+                },
+                request_id="req-fb-dotdot",
+                extra_env={"staged_blobs": {blob_ref.uri: f"../{blob_ref.sha256}"}},
+            )
+            assert st_dotdot == 422 and doc_dotdot["error"] == "checkpoint_integrity_error"
+
+            real_sub = tmp_path / "real_sub"
+            real_sub.mkdir()
+            (real_sub / blob_ref.sha256).write_bytes(datums_bytes)
+            sym_sub = staged_dir / "sym_sub"
+            sym_sub.symlink_to(real_sub)
+            st_dsub, doc_dsub = _rpc(
+                "forward_backward",
+                {
+                    "model_id": model_id,
+                    "datums": encode_blob_envelope(blob_ref),
+                    "loss_fn": "cross_entropy",
+                },
+                request_id="req-fb-dirsym",
+                extra_env={"staged_blobs": {blob_ref.uri: str(sym_sub / blob_ref.sha256)}},
+            )
+            assert st_dsub == 422 and doc_dsub["error"] == "checkpoint_integrity_error"
+            sym_sub.unlink()
 
             # Arbitrary outside file read via staged_blobs rejected with ZERO digest/content leak!
             outside_secret = tmp_path / "outside_secret.txt"
@@ -809,7 +877,7 @@ def test_propagator_uds_healthz_and_rpc_bridge_fencing_idempotency_staged_blobs_
             assert "TOP_SECRET" not in json.dumps(doc_out)
 
             # Symlink inside staged_blobs_dir pointing outside is rejected (O_NOFOLLOW)!
-            sym_blob = staged_dir / f"{outside_sha}.json"
+            sym_blob = staged_dir / outside_sha
             sym_blob.symlink_to(outside_secret)
             st_sym, doc_sym = _rpc(
                 "forward_backward",
@@ -825,7 +893,7 @@ def test_propagator_uds_healthz_and_rpc_bridge_fencing_idempotency_staged_blobs_
             sym_blob.unlink()
 
             # Filename mismatch inside staged_blobs_dir rejected!
-            wrong_name = staged_dir / "not_the_hash.json"
+            wrong_name = staged_dir / "not_the_hash"
             wrong_name.write_bytes(datums_bytes)
             st_wn, doc_wn = _rpc(
                 "forward_backward",
@@ -1182,7 +1250,7 @@ def test_staged_blobs_disabled_when_unconfigured_and_size_cap_enforced(tmp_path:
     staged_dir.mkdir(mode=0o700)
     big_bytes = b"A" * 1024
     big_ref = BlobRef.from_bytes(big_bytes, content_type="application/json")
-    big_file = staged_dir / f"{big_ref.sha256}.json"
+    big_file = staged_dir / big_ref.sha256
     big_file.write_bytes(big_bytes)
 
     with OperatorServiceServer(
@@ -1302,17 +1370,23 @@ def test_commit_then_spill_failure_redelivers_committed_result_without_remutatin
             {"base_model": "ref-small", "lora_config": {"rank": 4}},
         )
         assert st_m == 200
-        model_id = parse_strict_json(raw_m)["model_id"]
+        m_doc = parse_strict_json(raw_m)
+        model_id = m_doc["model_id"]
+        model_epoch = str(m_doc["session_epoch"])
 
         fb_payload = {"datums": [_sample_datum().to_dict()], "loss_fn": "cross_entropy"}
         fb_headers = {
             HEADER_IDEMPOTENCY_KEY: "b5-key-1",
             HEADER_SEQ: "1",
-            HEADER_SESSION_EPOCH: "1",
+            HEADER_SESSION_EPOCH: model_epoch,
         }
-        # Attempt 1: engine commits forward_backward & advances next_seq -> 2, then spill fails 500!
-        st1, _ = t.request("POST", f"/v1/models/{model_id}/forward_backward", fb_payload, fb_headers)
-        assert st1 == 500
+        # Attempt 1: engine commits forward_backward & advances next_seq -> 2, then spill fails 503!
+        st1, raw1 = t.request(
+            "POST", f"/v1/models/{model_id}/forward_backward", fb_payload, fb_headers
+        )
+        assert st1 == 503
+        err1 = parse_strict_json(raw1)
+        assert err1["retryable"] is True
         assert fb_calls == 1
 
         # Attempt 2 with SAME key & seq: redelivers committed result WITHOUT re-running engine!
@@ -1331,7 +1405,7 @@ def test_commit_then_spill_failure_redelivers_committed_result_without_remutatin
             {
                 HEADER_IDEMPOTENCY_KEY: "b5-opt-2",
                 HEADER_SEQ: "2",
-                HEADER_SESSION_EPOCH: "1",
+                HEADER_SESSION_EPOCH: model_epoch,
             },
         )
         assert st_opt == 200
@@ -1395,5 +1469,247 @@ def test_http_validation_string_stop_spilled_blob_lru_and_corrupt_checkpoint_lis
 
             sampler.close()
             tc.close()
+
+
+def test_n2_n3_blob_404_after_post_200_and_evicted_idempotency_ambiguous_commit(tmp_path: Path):
+    """Required Test 2 (N2, N3): blob 404 after POST 200 and evicted entry recover without sync."""
+    # Part A: Blob 404 after POST 200 advances _next_seq immediately so next mutation succeeds!
+    engine_a = ReferenceCPUEngine(vocab_size=32, hidden_dim=8)
+    with OperatorServiceServer(
+        engine=engine_a,
+        checkpoint_dir=tmp_path / "ckpts_b404",
+        max_inline_response_bytes=64,
+    ) as srv:
+        real_t = HTTPServiceTransport(base_url=srv.url, max_retries=0)
+        fail_blob_once = {"flag": True}
+
+        class _DropBlobTransport:
+            def request(self, method, path, payload=None, headers=None, timeout=None):
+                if method == "GET" and path.startswith("/v1/blobs/") and fail_blob_once["flag"]:
+                    fail_blob_once["flag"] = False
+                    return 404, dump_strict_json(
+                        {"ok": False, "error": "not_found", "message": "blob evicted"}
+                    )
+                return real_t.request(method, path, payload, headers, timeout)
+
+            def close(self) -> None:
+                real_t.close()
+
+        with ServiceClient(transport=_DropBlobTransport()) as client:
+            with client.create_lora_training_client("ref-small", rank=4) as tc:
+                with pytest.raises(ServiceError) as exc_404:
+                    tc.forward_backward([_sample_datum()], "cross_entropy").result()
+                assert exc_404.value.status_code == 404
+                # _next_seq ALREADY advanced on POST 200, so optim_step succeeds with NO manual sync!
+                opt = tc.optim_step(AdamParams(learning_rate=0.02)).result()
+                assert opt.step == 1
+
+    # Part B: Evicted idempotency entry after commit+timeout raises AmbiguousCommitError(committed=True)
+    # and advances _next_seq so the very next call succeeds without manual sync_session()!
+    engine_b = ReferenceCPUEngine(vocab_size=32, hidden_dim=8)
+    with OperatorServiceServer(
+        engine=engine_b,
+        checkpoint_dir=tmp_path / "ckpts_evict",
+        idempotency_max_entries=1,
+    ) as srv:
+        real_t = HTTPServiceTransport(base_url=srv.url, max_retries=0)
+        drop_once = {"flag": True}
+
+        class _TimeoutOnceTransport:
+            def request(self, method, path, payload=None, headers=None, timeout=None):
+                if path.endswith("/optim_step") and drop_once["flag"]:
+                    drop_once["flag"] = False
+                    real_t.request(method, path, payload, headers, timeout)
+                    raise TimeoutError("timeout after commit")
+                return real_t.request(method, path, payload, headers, timeout)
+
+            def close(self) -> None:
+                real_t.close()
+
+        with ServiceClient(transport=_TimeoutOnceTransport()) as client:
+            with client.create_lora_training_client("ref-small", rank=4) as tc:
+                tc.forward_backward([_sample_datum()], "cross_entropy").result()
+                adam = AdamParams(learning_rate=0.02)
+                with pytest.raises(TimeoutError):
+                    tc.optim_step(adam).result()
+                assert engine_b._models[tc.model_id].step == 1
+
+                # Force eviction of the single-slot idempotency store via an unrelated model creation.
+                st_ev, raw_ev = real_t.request(
+                    "POST",
+                    "/v1/models",
+                    {"base_model": "ref-small", "lora_config": {"rank": 4}},
+                    {HEADER_IDEMPOTENCY_KEY: "evict-trigger"},
+                )
+                assert st_ev == 200
+                assert "model_id" in parse_strict_json(raw_ev)
+
+                # Retrying same optim_step now sees expected_seq == seq + 1 -> AmbiguousCommitError!
+                with pytest.raises(AmbiguousCommitError) as amb_exc:
+                    tc.optim_step(adam).result()
+                assert amb_exc.value.committed is True
+                assert amb_exc.value.seq == 2
+                assert amb_exc.value.expected_seq == 3
+
+                # Next call proceeds cleanly with NO manual sync_session()!
+                tc.forward_backward([_sample_datum()], "cross_entropy").result()
+                step2 = tc.optim_step(adam).result()
+                assert step2.step == 2
+
+
+def test_n4_fake_propagator_relay_transport_timeout_resync_and_retry(tmp_path: Path):
+    """Required Test 3 (N4): Propagator-style relay raising non-ServiceError recovers cleanly."""
+    engine = ReferenceCPUEngine(vocab_size=32, hidden_dim=8)
+    with OperatorServiceServer(engine=engine, checkpoint_dir=tmp_path / "ckpts_relay") as srv:
+        raw_http = HTTPServiceTransport(base_url=srv.url, max_retries=0)
+        scripted = {"fail_mode": None}
+
+        class _FakePropagatorRelayTransport:
+            """Minimal Propagator-style REST->/rpc relay transport."""
+
+            def request(self, method, path, payload=None, headers=None, timeout=None):
+                hdrs = dict(headers or {})
+                body = dict(payload) if isinstance(payload, dict) else {}
+                if method == "POST" and path == "/v1/models":
+                    rpc_method, rpc_payload = "create_model", body
+                elif method == "GET" and path.startswith("/v1/models/"):
+                    mid = path.split("/")[3]
+                    rpc_method, rpc_payload = "get_model", {"model_id": mid}
+                elif method == "DELETE" and path.startswith("/v1/models/"):
+                    mid = path.split("/")[3]
+                    rpc_method, rpc_payload = "close_model", {"model_id": mid}
+                elif method == "POST" and path.startswith("/v1/models/"):
+                    parts = path.split("/")
+                    mid, action = parts[3], parts[4]
+                    rpc_method, rpc_payload = action, {"model_id": mid, **body}
+                else:
+                    return raw_http.request(method, path, payload, headers, timeout)
+
+                env: dict[str, Any] = {"method": rpc_method, "payload": rpc_payload}
+                if HEADER_IDEMPOTENCY_KEY in hdrs:
+                    env["request_id"] = hdrs[HEADER_IDEMPOTENCY_KEY]
+
+                if scripted["fail_mode"] == "raise_after_commit" and rpc_method == "optim_step":
+                    scripted["fail_mode"] = None
+                    raw_http.request("POST", "/rpc", env, hdrs, timeout)
+                    raise RuntimeError("PropagatorSessionTransport relay timeout")
+
+                st, raw = raw_http.request("POST", "/rpc", env, hdrs, timeout)
+                if st == 200:
+                    unwrapped = parse_strict_json(raw)["result"]
+                    return 200, dump_strict_json(unwrapped)
+                return st, raw
+
+            def close(self) -> None:
+                raw_http.close()
+
+        with ServiceClient(transport=_FakePropagatorRelayTransport()) as client:
+            with client.create_lora_training_client("ref-small", rank=4) as tc:
+                adam = AdamParams(learning_rate=0.02)
+                tc.forward_backward([_sample_datum()], "cross_entropy").result()
+
+                # 1) Non-ServiceError RuntimeError after commit -> exact retry hits idempotency!
+                scripted["fail_mode"] = "raise_after_commit"
+                with pytest.raises(RuntimeError, match="relay timeout"):
+                    tc.optim_step(adam).result()
+                assert engine._models[tc.model_id].step == 1
+
+                res1 = tc.optim_step(adam).result()
+                assert res1.step == 1
+                assert engine._models[tc.model_id].step == 1
+
+                # 2) Non-ServiceError RuntimeError after commit -> moving on resyncs via get_model!
+                tc.forward_backward([_sample_datum()], "cross_entropy").result()
+                scripted["fail_mode"] = "raise_after_commit"
+                with pytest.raises(RuntimeError, match="relay timeout"):
+                    tc.optim_step(adam).result()
+                assert engine._models[tc.model_id].step == 2
+
+                tc.forward_backward([_sample_datum()], "cross_entropy").result()
+                res3 = tc.optim_step(adam).result()
+                assert res3.step == 3
+
+
+def test_n7_n9_n10_n11_get_sampler_non_ascii_auth_admin_distinct_pinned_blobs_and_random_epoch(
+    tmp_path: Path,
+):
+    """Required Test 5 (N7, N9, N10, N11): GET /v1/samplers/{id}, non-ASCII auth 401, etc."""
+    # N9: auth_token == admin_token rejected at init!
+    with pytest.raises(ServiceValidationError, match="distinct"):
+        OperatorServiceServer(
+            checkpoint_dir=tmp_path / "c_same",
+            auth_token="identical-token-123456",
+            admin_token="identical-token-123456",
+        )
+
+    # N10: Startup sweeps stale leftover .bin files in _blobs!
+    ckpt_root = tmp_path / "c_n7"
+    stale_blob_dir = ckpt_root / "_blobs"
+    stale_blob_dir.mkdir(parents=True, mode=0o700)
+    stale_bin = stale_blob_dir / ("a" * 64 + ".bin")
+    stale_bin.write_bytes(b"stale leftover")
+
+    with OperatorServiceServer(
+        checkpoint_dir=ckpt_root,
+        auth_token="valid-user-token-2026",
+        admin_token="valid-admin-token-2026",
+        max_inline_response_bytes=64,
+        max_spilled_blobs=1,
+    ) as srv:
+        assert not stale_bin.exists()
+
+        # N9: Non-ASCII Authorization header returns clean 401 (NEVER 500 TypeError)!
+        st_na, _, raw_na = srv.dispatch(
+            method="GET",
+            path="/v1/capabilities",
+            headers={"Authorization": "Bearer caf\u00e9-non-ascii"},
+        )
+        assert st_na == 401
+        assert parse_strict_json(raw_na)["error"] == "auth_error"
+
+        with ServiceClient(srv.url, auth_token="valid-user-token-2026") as client:
+            # N11: Recreating a model with the same caller-chosen model_id gets a fresh random epoch!
+            tc1 = client.create_lora_training_client("ref-small", rank=4, model_id="reused-id")
+            epoch1 = tc1.session_epoch
+            assert epoch1 >= 1
+            tc1.close()
+
+            tc2 = client.create_lora_training_client("ref-small", rank=4, model_id="reused-id")
+            epoch2 = tc2.session_epoch
+            assert epoch2 >= 1
+            assert epoch2 != epoch1
+
+            # N7: GET /v1/samplers/{sampler_id} returns 200 with sampler metadata!
+            sampler = tc2.save_weights_and_get_sampling_client("n7-sampler")
+            t = HTTPServiceTransport(
+                base_url=srv.url, auth_token="valid-user-token-2026", max_retries=0
+            )
+            st_s, raw_s = t.request("GET", f"/v1/samplers/{sampler.sampler_id}")
+            assert st_s == 200
+            s_doc = parse_strict_json(raw_s)
+            assert s_doc["sampler_id"] == sampler.sampler_id
+            assert s_doc["base_model"] == "ref-small"
+
+            # N10: Spilled blob referenced by live idempotency entry stays pinned across LRU evictions!
+            st_fb, raw_fb = t.request(
+                "POST",
+                f"/v1/models/{tc2.model_id}/forward_backward",
+                {"datums": [_sample_datum().to_dict()], "loss_fn": "cross_entropy"},
+                {
+                    HEADER_IDEMPOTENCY_KEY: "pinned-fb",
+                    HEADER_SEQ: str(tc2.next_seq),
+                    HEADER_SESSION_EPOCH: str(tc2.session_epoch),
+                },
+            )
+            assert st_fb == 200
+            pinned_sha = parse_strict_json(raw_fb)["result_sha256"]
+            # Generate extra unpinned sampler spills that exceed max_spilled_blobs=1.
+            for seed in (10, 11, 12):
+                sampler.sample([1, 2], sampling_params=SamplingParams(max_tokens=5, seed=seed)).result()
+            assert (srv._blob_dir / f"{pinned_sha}.bin").exists()
+
+            sampler.close()
+            tc2.close()
+
 
 

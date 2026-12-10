@@ -198,6 +198,7 @@ def test_reference_cpu_engine_analytic_gradients_match_finite_differences():
         loss_fn_inputs={
             **d_ce.loss_fn_inputs,
             "logprobs": TensorData.from_floats([lp - 0.05 for lp in base_lps]),
+            "ref_logprobs": TensorData.from_floats([lp - 0.08 for lp in base_lps]),
             "advantages": TensorData.from_floats([0.0, 0.8, -0.4, 1.2]),
         },
     )
@@ -281,6 +282,7 @@ def test_end_to_end_sft_loss_decreases_and_pipelining_on_tcp_and_uds(
                 assert caps.protocol_version == SERVICE_PROTOCOL_VERSION
                 assert caps.engine_name == "reference"
                 assert "cross_entropy" in caps.supported_loss_fns
+                assert caps.supported_logprobs_modes == ("raw", "processed")
 
                 with client.create_lora_training_client(
                     "reference-small", rank=4, alpha=8.0, seed=42
@@ -503,9 +505,10 @@ def test_save_and_load_state_bit_exact_optimizer_continuity(tmp_path: Path):
 
             # Path 2: in-place load_state into a fresh model
             tc_c = client.create_lora_training_client("ref-resume", rank=4, seed=1234)
+            epoch_before = tc_c.session_epoch
             restored_meta = tc_c.load_state(ckpt.uri, load_optimizer=True).result()
             assert restored_meta.step == 4
-            assert restored_meta.session_epoch == 2
+            assert restored_meta.session_epoch == epoch_before + 1
             c_losses = []
             for _ in range(3):
                 c_losses.append(tc_c.forward_backward(datums, "cross_entropy").result().metrics["loss"])
@@ -526,9 +529,12 @@ def test_service_cli_honors_nlprop_env_defaults(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("NLPROP_LEASE_ID", "lease-env-7")
     monkeypatch.setenv("NLPROP_FENCING_TOKEN", "42")
     monkeypatch.setenv("NLPROP_DRAIN_S", "12.5")
+    monkeypatch.setenv("NLOP_TEST_ADMIN_TOK", "cli-admin-secret-value-2026")
 
     parser = build_parser()
-    args = parser.parse_args(["--checkpoint-dir", str(tmp_path / "ckpts")])
+    args = parser.parse_args(
+        ["--checkpoint-dir", str(tmp_path / "ckpts"), "--admin-token-env", "NLOP_TEST_ADMIN_TOK"]
+    )
     srv = build_server_from_args(args)
     try:
         assert srv.uds_path == sock_path.absolute()
@@ -536,8 +542,30 @@ def test_service_cli_honors_nlprop_env_defaults(tmp_path: Path, monkeypatch):
         assert snap["lease_id"] == "lease-env-7"
         assert snap["fencing_token"] == 42
         assert srv.drain_timeout_seconds == 12.5
+        # N9: admin_token env var is popped after reading so child processes never inherit it!
+        import os
+
+        assert "NLOP_TEST_ADMIN_TOK" not in os.environ
     finally:
         srv.close()
+
+
+def test_kl_coef_positive_without_ref_logprobs_raises_validation_error():
+    """Required Test 4 (N6): kl_coef > 0 without ref_logprobs raises ServiceValidationError."""
+    engine = ReferenceCPUEngine(vocab_size=16, hidden_dim=6)
+    engine.create_model("m-kl", "ref-tiny", LoraConfig(rank=2), seed=3)
+    datum = Datum(
+        model_input=ModelInput.from_ints([1, 2, 3, 4]),
+        loss_fn_inputs={
+            "target_tokens": TensorData.from_ints([2, 3, 4, 5]),
+            "weights": TensorData.from_floats([0.0, 1.0, 1.0, 1.0]),
+            "logprobs": TensorData.from_floats([-2.0, -2.0, -2.0, -2.0]),
+            "advantages": TensorData.from_floats([0.0, 1.0, 1.0, 1.0]),
+        },
+    )
+    for loss_fn in ("importance_sampling", "ppo", "dr_grpo", "cispo"):
+        with pytest.raises(ServiceValidationError, match="ref_logprobs"):
+            engine.forward_backward("m-kl", [datum], loss_fn, {"kl_coef": 0.05})
 
 
 def test_sampled_logprobs_match_compute_logprobs_at_non_unit_temp_and_top_p(tmp_path: Path):

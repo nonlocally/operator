@@ -849,11 +849,15 @@ class ReferenceCPUEngine:
                     if "behavior_logprobs" in datum.loss_fn_inputs
                     else old_lps
                 )
-                ref_lps = (
-                    self._extract_1d_floats(datum, "ref_logprobs", seq_len, required=False)
-                    if "ref_logprobs" in datum.loss_fn_inputs
-                    else old_lps
-                )
+                if kl_coef > 0.0:
+                    if "ref_logprobs" not in datum.loss_fn_inputs:
+                        raise ServiceValidationError(
+                            f"{loss_fn} with kl_coef={kl_coef} > 0 requires 'ref_logprobs' "
+                            "in loss_fn_inputs"
+                        )
+                    ref_lps = self._extract_1d_floats(datum, "ref_logprobs", seq_len, required=True)
+                else:
+                    ref_lps = old_lps
 
                 c_vec: list[float] = []
                 elem_losses: list[float] = []
