@@ -8,6 +8,7 @@ import errno
 import hmac
 import inspect
 import ipaddress
+import logging
 import os
 import secrets
 import signal
@@ -95,6 +96,7 @@ from nlop.service.types import (
 from nlop.telemetry import atomic_write_bytes
 
 _UMASK_LOCK = threading.Lock()
+logger = logging.getLogger(__name__)
 DEFAULT_STAGED_BLOBS_DIR = "/workspace/.nlprop_blobs"
 DEFAULT_MAX_STAGED_BLOB_BYTES = 64 * 1024 * 1024
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -649,6 +651,9 @@ class _ModelSession:
     step: int = 0
     weight_version: int = 0
     restored_step: int = 0
+    committed_seq_keys: collections.OrderedDict[int, str] = field(
+        default_factory=collections.OrderedDict
+    )
 
 
 def _parse_bind_host(host: str) -> tuple[str, bool]:
@@ -1091,9 +1096,16 @@ class OperatorServiceServer:
         try:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            # Another live server instance owns this checkpoint_dir: wait for any in-progress
-            # sweep to downgrade to LOCK_SH and acquire a blocking LOCK_SH for our lifetime!
-            fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
+            # Another live server instance owns this checkpoint_dir: acquire LOCK_SH for our
+            # lifetime, logging briefly if another instance is mid-sweep (LOCK_EX held).
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                logger.info(
+                    "Waiting for co-resident startup blob sweep lock on %s before acquiring LOCK_SH",
+                    lock_path,
+                )
+                fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
             return
 
         # Exclusive lock acquired: we are the sole live instance -> sweep crash leftovers.
@@ -1403,14 +1415,19 @@ class OperatorServiceServer:
 
                     # Step 6: Strict per-model seq check under lock!
                     if seq is not None and seq != session.next_seq:
+                        seq_details: dict[str, Any] = {
+                            "expected_seq": session.next_seq,
+                            "observed_seq": seq,
+                            "session_epoch": session.session_epoch,
+                        }
+                        if seq < session.next_seq:
+                            committed_key = session.committed_seq_keys.get(seq)
+                            if committed_key is not None:
+                                seq_details["committed_idempotency_key"] = committed_key
                         raise SequenceOrderError(
                             f"Out-of-order seq for model {model_id!r}: "
                             f"expected {session.next_seq}, got {seq}",
-                            details={
-                                "expected_seq": session.next_seq,
-                                "observed_seq": seq,
-                                "session_epoch": session.session_epoch,
-                            },
+                            details=seq_details,
                         )
 
                     result_dict = fn(session)
@@ -1431,11 +1448,18 @@ class OperatorServiceServer:
                                 avoid=(session.session_epoch, saved_epoch),
                             )
                             session.next_seq = 1
+                            session.committed_seq_keys.clear()
                             session.restored_step = int(result_dict.get("step", 0))
                             result_dict["session_epoch"] = session.session_epoch
                             result_dict["next_seq"] = session.next_seq
                             result_dict["restored_step"] = session.restored_step
                     elif seq is not None:
+                        if idem_key is not None:
+                            session.committed_seq_keys[seq] = idem_key
+                            session.committed_seq_keys.move_to_end(seq)
+                            max_keys = self.idempotency_store._max_entries
+                            while len(session.committed_seq_keys) > max_keys:
+                                session.committed_seq_keys.popitem(last=False)
                         session.next_seq += 1
 
                 extra_env = extra_rpc_fn(result_dict) if extra_rpc_fn is not None else None

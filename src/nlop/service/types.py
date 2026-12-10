@@ -122,7 +122,20 @@ class SessionEpochChangedError(ServiceError):
 
 
 class AmbiguousCommitError(ServiceError):
-    """Timed-out mutation committed on the server, but its cached result was evicted."""
+    """A mutation committed on the server at ``seq``, but its result could not be delivered.
+
+    Attributes:
+        committed: ``True`` when the server is known to have committed a mutation at ``seq``.
+        current_op_sent: ``True`` when the *current* operation itself was sent and committed
+            (e.g., exact-retry after cache eviction or permanent/corrupt spilled-blob loss).
+            ``False`` when an *earlier* timed-out operation committed ``seq`` and the current
+            operation was NOT applied (aborted pre-send during move-on resync, rejected with
+            HTTP 409 because an earlier op won ``seq``, or unresolved under ``shared_seq``);
+            callers may safely re-issue the current operation at ``expected_seq``.
+        current_op_applied: Read-only alias for :attr:`current_op_sent`.
+        seq: Sequence number where the ambiguous commit occurred (when known).
+        expected_seq: Server's next expected sequence number after reconciliation (when known).
+    """
 
     default_status_code = 409
     default_error_code = "ambiguous_commit"
@@ -158,6 +171,11 @@ class AmbiguousCommitError(ServiceError):
             details=merged,
             retryable=False,
         )
+
+    @property
+    def current_op_applied(self) -> bool:
+        """Read-only alias for :attr:`current_op_sent`."""
+        return self.current_op_sent
 
 
 CommittedResultLostError = AmbiguousCommitError

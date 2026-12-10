@@ -348,6 +348,7 @@ class _PendingAmbiguousOp:
     epoch: int
     is_load_state: bool = False
     result_ref_envelope: dict[str, Any] | None = None
+    shared_seq: bool = False
 
 
 class TrainingClient:
@@ -467,6 +468,7 @@ class TrainingClient:
     ) -> dict[str, Any]:
         payload_digest = canonical_digest(payload)
         is_exact_retry = False
+        is_shared_seq = False
         pending = self._pending_ambiguous
         if pending is not None:
             if pending.path == path and pending.payload_digest == payload_digest:
@@ -476,11 +478,12 @@ class TrainingClient:
                     # R3-1 / I1: POST already returned 200 with result_ref; re-fetch blob ONLY!
                     return self._resolve_committed_blob(pending)
                 is_exact_retry = True
+                is_shared_seq = pending.shared_seq
                 idem_key = pending.idem_key
                 self._next_seq = pending.seq
                 self._session_epoch = pending.epoch
             else:
-                # Moving on to a DIFFERENT op after an ambiguous outcome (R3-2 / B2).
+                # Moving on to a DIFFERENT op after an ambiguous outcome (R3-2 / B2 / N1).
                 if pending.result_ref_envelope is not None:
                     self._pending_ambiguous = None
                     self._pending_moved_on = False
@@ -532,29 +535,37 @@ class TrainingClient:
                     if (
                         isinstance(srv_next_seq, int)
                         and not isinstance(srv_next_seq, bool)
-                        and srv_next_seq == pending.seq + 1
+                        and (
+                            srv_next_seq == pending.seq + 1
+                            or (pending.shared_seq and srv_next_seq > pending.seq)
+                        )
                     ):
-                        # R3-2: Timed-out op committed on server -> advance _next_seq & inform once!
+                        # R3-2 / N1: An unresolved op at pending.seq committed on server ->
+                        # advance _next_seq, clear pending, and inform caller once!
                         self._next_seq = srv_next_seq
                         self._pending_ambiguous = None
                         self._pending_moved_on = False
+                        detail_msg = (
+                            f"An unresolved earlier mutation at seq {pending.seq} committed on "
+                            f"server (next_seq={srv_next_seq}); current operation was not sent"
+                            if pending.shared_seq
+                            else f"Previously timed-out mutation at seq {pending.seq} committed on "
+                            f"server (next_seq={srv_next_seq})"
+                        )
                         raise AmbiguousCommitError(
-                            f"Previously timed-out mutation at seq {pending.seq} committed on "
-                            f"server (next_seq={srv_next_seq})",
+                            detail_msg,
                             committed=True,
                             current_op_sent=False,
                             seq=pending.seq,
                             expected_seq=srv_next_seq,
                         )
-                    # B2: When srv_next_seq == pending.seq, the timed-out op may STILL be
-                    # executing behind the server's per-model lock! Do NOT clear
-                    # _pending_ambiguous or _pending_moved_on here:
-                    # - If the in-flight op finishes first, our POST gets 409 expected_seq=S+1
-                    #   and the SequenceOrderError handler advances _next_seq, clears pending,
-                    #   and raises ONE AmbiguousCommitError(committed=True, current_op_sent=False).
-                    # - If the timed-out op never arrived / aborted, our POST succeeds 200 at S,
-                    #   advances _next_seq, and clears pending + moved_on cleanly!
+                    # B2 / N1: When srv_next_seq == pending.seq (or GET resync failed), the
+                    # timed-out op may STILL be executing behind the server's per-model lock!
+                    # Keep _pending_ambiguous and _pending_moved_on intact and mark shared_seq
+                    # on any subsequent timeout at this seq so retrying the moved-on op can
+                    # NEVER falsely attribute the earlier op's commit to the moved-on op!
 
+                is_shared_seq = True
                 idem_key = uuid.uuid4().hex
         else:
             self._pending_moved_on = False
@@ -607,35 +618,59 @@ class TrainingClient:
                     f"Server session_epoch changed from {self._session_epoch} to {exp_epoch}",
                     current_epoch=exp_epoch,
                 ) from exc
-            if is_exact_retry and has_valid_expected and expected_seq == cur_seq + 1:
-                self._next_seq = expected_seq
-                self._pending_ambiguous = None
-                self._pending_moved_on = False
-                raise AmbiguousCommitError(
-                    f"Mutation at seq {cur_seq} committed on server (expected_seq={expected_seq}), "
-                    "but its cached response was evicted before retry",
-                    committed=True,
-                    current_op_sent=True,
-                    seq=cur_seq,
-                    expected_seq=expected_seq,
-                ) from exc
-            if (
-                self._pending_moved_on
-                and pending is not None
-                and has_valid_expected
-                and expected_seq == pending.seq + 1
-            ):
-                self._next_seq = expected_seq
-                self._pending_ambiguous = None
-                self._pending_moved_on = False
-                raise AmbiguousCommitError(
-                    f"Previously timed-out mutation at seq {pending.seq} committed on server "
-                    f"(expected_seq={expected_seq})",
-                    committed=True,
-                    current_op_sent=False,
-                    seq=pending.seq,
-                    expected_seq=expected_seq,
-                ) from exc
+            committed_key_raw = exc.details.get("committed_idempotency_key")
+            committed_key = (
+                committed_key_raw
+                if isinstance(committed_key_raw, str) and committed_key_raw
+                else None
+            )
+            if has_valid_expected and expected_seq > cur_seq:
+                different_key_committed = committed_key is not None and committed_key != idem_key
+                pending_shared = pending is not None and pending.shared_seq
+                if (
+                    different_key_committed
+                    or pending_shared
+                    or (self._pending_moved_on and pending is not None)
+                ):
+                    self._next_seq = expected_seq
+                    self._pending_ambiguous = None
+                    self._pending_moved_on = False
+                    raise AmbiguousCommitError(
+                        f"An earlier mutation at seq {cur_seq} committed on server "
+                        f"(expected_seq={expected_seq}); current operation was not applied",
+                        committed=True,
+                        current_op_sent=False,
+                        seq=cur_seq,
+                        expected_seq=expected_seq,
+                        details=(
+                            {"committed_idempotency_key": committed_key}
+                            if committed_key is not None
+                            else None
+                        ),
+                    ) from exc
+                if (
+                    is_exact_retry
+                    and expected_seq == cur_seq + 1
+                    and not pending_shared
+                    and (committed_key is None or committed_key == idem_key)
+                ):
+                    self._next_seq = expected_seq
+                    self._pending_ambiguous = None
+                    self._pending_moved_on = False
+                    raise AmbiguousCommitError(
+                        f"Mutation at seq {cur_seq} committed on server "
+                        f"(expected_seq={expected_seq}), "
+                        "but its cached response was evicted before retry",
+                        committed=True,
+                        current_op_sent=True,
+                        seq=cur_seq,
+                        expected_seq=expected_seq,
+                        details=(
+                            {"committed_idempotency_key": committed_key}
+                            if committed_key is not None
+                            else None
+                        ),
+                    ) from exc
             if self._pending_ambiguous is not None and self._pending_ambiguous.idem_key == idem_key:
                 self._pending_ambiguous = None
             self._pending_moved_on = False
@@ -653,12 +688,14 @@ class TrainingClient:
                     seq=cur_seq,
                     epoch=cur_epoch,
                     is_load_state=is_load_state,
+                    shared_seq=is_shared_seq,
                 )
             elif (
                 self._pending_ambiguous is not None
                 and self._pending_ambiguous.idem_key == idem_key
             ):
-                self._pending_ambiguous = None
+                if not self._pending_ambiguous.shared_seq:
+                    self._pending_ambiguous = None
                 self._pending_moved_on = False
             else:
                 self._pending_moved_on = False
@@ -674,6 +711,7 @@ class TrainingClient:
                 seq=cur_seq,
                 epoch=cur_epoch,
                 is_load_state=is_load_state,
+                shared_seq=is_shared_seq,
             )
             raise
 

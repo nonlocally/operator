@@ -2404,6 +2404,211 @@ def test_r4_nits_rpc_auth_before_json_parse_and_flock_mid_sweep(tmp_path: Path):
         srv2.close()
 
 
+def test_r5_n1_double_timeout_on_move_on_never_drops_second_op(tmp_path: Path):
+    """Required Test (N1): Double timeout during move-on never attributes A's commit to B."""
+    fb_entered = threading.Event()
+    fb_release = threading.Event()
+    block_next_fb = {"flag": False}
+    fb_calls = 0
+    opt_calls = 0
+
+    class _BlockingFBEngine(ReferenceCPUEngine):
+        def forward_backward(self, model_id, datums, loss_fn, loss_fn_config=None):
+            nonlocal fb_calls
+            if block_next_fb["flag"]:
+                block_next_fb["flag"] = False
+                fb_entered.set()
+                assert fb_release.wait(timeout=5.0), "test deadlock waiting for fb_release"
+            fb_calls += 1
+            return super().forward_backward(model_id, datums, loss_fn, loss_fn_config)
+
+        def optim_step(self, model_id, adam_params):
+            nonlocal opt_calls
+            opt_calls += 1
+            return super().optim_step(model_id, adam_params)
+
+    engine = _BlockingFBEngine(vocab_size=32, hidden_dim=8)
+    with OperatorServiceServer(engine=engine, checkpoint_dir=tmp_path / "ckpts_n1") as srv:
+        real_t = HTTPServiceTransport(base_url=srv.url, max_retries=0, timeout_seconds=10.0)
+        script = {
+            "short_timeout_fb": False,
+            "short_timeout_opt": False,
+            "strip_committed_key": False,
+        }
+        observed_keys: dict[str, list[str]] = {"fb": [], "opt": []}
+
+        class _DoubleTimeoutTransport:
+            def request(self, method, path, payload=None, headers=None, timeout=None):
+                idem = (headers or {}).get(HEADER_IDEMPOTENCY_KEY, "")
+                if method == "POST" and path.endswith("/forward_backward"):
+                    observed_keys["fb"].append(idem)
+                    if script["short_timeout_fb"]:
+                        script["short_timeout_fb"] = False
+                        return real_t.request(method, path, payload, headers, timeout=0.15)
+                if method == "POST" and path.endswith("/optim_step"):
+                    observed_keys["opt"].append(idem)
+                    if script["short_timeout_opt"]:
+                        script["short_timeout_opt"] = False
+                        return real_t.request(method, path, payload, headers, timeout=0.15)
+                st, raw = real_t.request(method, path, payload, headers, timeout)
+                if st == 409 and script["strip_committed_key"]:
+                    script["strip_committed_key"] = False
+                    doc = parse_strict_json(raw)
+                    if isinstance(doc, dict) and isinstance(doc.get("details"), dict):
+                        doc["details"].pop("committed_idempotency_key", None)
+                    raw = dump_strict_json(doc)
+                return st, raw
+
+            def close(self) -> None:
+                real_t.close()
+
+        def _wait_server_next_seq(model_id: str, target_seq: int) -> None:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                st, raw = real_t.request("GET", f"/v1/models/{model_id}")
+                if st == 200 and parse_strict_json(raw)["next_seq"] == target_seq:
+                    return
+                time.sleep(0.01)
+            raise AssertionError(f"Server next_seq did not reach {target_seq}")
+
+        with ServiceClient(transport=_DoubleTimeoutTransport()) as client:
+            with client.create_lora_training_client("ref-small", rank=4) as tc:
+                datum = _sample_datum()
+                adam = AdamParams(learning_rate=0.02)
+
+                # --- Case 1: Double timeout + retry B WITH server committed_idempotency_key ---
+                fb_entered.clear()
+                fb_release.clear()
+                block_next_fb["flag"] = True
+                script["short_timeout_fb"] = True
+                with pytest.raises(ServiceUnavailableError):
+                    tc.forward_backward([datum], "cross_entropy").result(timeout=5.0)
+                assert fb_entered.wait(timeout=5.0)
+                key_a = observed_keys["fb"][-1]
+                assert fb_calls == 0
+                assert opt_calls == 0
+                assert tc.next_seq == 1
+
+                # Move on to optim_step B at seq=1 -> ALSO times out waiting on session.lock!
+                script["short_timeout_opt"] = True
+                with pytest.raises(ServiceUnavailableError):
+                    tc.optim_step(adam).result(timeout=5.0)
+                key_b = observed_keys["opt"][-1]
+                assert key_b != key_a
+                assert tc._pending_ambiguous is not None
+                assert tc._pending_ambiguous.idem_key == key_b
+                assert tc._pending_ambiguous.shared_seq is True
+
+                # Release A so A commits at seq=1 (fb_calls == 1, opt_calls == 0).
+                fb_release.set()
+                _wait_server_next_seq(tc.model_id, 2)
+                assert fb_calls == 1
+                assert opt_calls == 0
+
+                # Retry B (same idempotency_key at seq=1) -> MUST raise AmbiguousCommitError
+                # with committed=True, current_op_sent=False, current_op_applied=False!
+                with pytest.raises(AmbiguousCommitError) as amb1:
+                    tc.optim_step(adam).result(timeout=5.0)
+                assert observed_keys["opt"][-1] == key_b  # Exact retry reused key_b!
+                assert amb1.value.committed is True
+                assert amb1.value.current_op_sent is False
+                assert amb1.value.current_op_applied is False
+                assert amb1.value.seq == 1
+                assert amb1.value.expected_seq == 2
+                assert amb1.value.details.get("committed_idempotency_key") == key_a
+                assert opt_calls == 0
+                assert tc.next_seq == 2
+                assert tc._pending_ambiguous is None
+
+                # Re-issuing B immediately succeeds at seq=2 with ZERO manual sync_session()!
+                opt1 = tc.optim_step(adam).result(timeout=5.0)
+                assert opt1.step == 1
+                assert opt_calls == 1
+                assert tc.next_seq == 3
+
+                # --- Case 2: Fallback when committed_idempotency_key is absent (shared_seq=True) ---
+                fb_entered.clear()
+                fb_release.clear()
+                block_next_fb["flag"] = True
+                script["short_timeout_fb"] = True
+                with pytest.raises(ServiceUnavailableError):
+                    tc.forward_backward([datum], "cross_entropy").result(timeout=5.0)
+                assert fb_entered.wait(timeout=5.0)
+
+                script["short_timeout_opt"] = True
+                with pytest.raises(ServiceUnavailableError):
+                    tc.optim_step(adam).result(timeout=5.0)
+                key_b2 = observed_keys["opt"][-1]
+                assert tc._pending_ambiguous is not None
+                assert tc._pending_ambiguous.shared_seq is True
+
+                fb_release.set()
+                _wait_server_next_seq(tc.model_id, 4)
+                assert fb_calls == 2
+                assert opt_calls == 1
+
+                # Strip committed_idempotency_key from 409 response -> shared_seq=True STILL
+                # prevents falsely attributing A's commit to B!
+                script["strip_committed_key"] = True
+                with pytest.raises(AmbiguousCommitError) as amb2:
+                    tc.optim_step(adam).result(timeout=5.0)
+                assert observed_keys["opt"][-1] == key_b2
+                assert amb2.value.committed is True
+                assert amb2.value.current_op_sent is False
+                assert amb2.value.current_op_applied is False
+                assert "committed_idempotency_key" not in amb2.value.details
+                assert amb2.value.seq == 3
+                assert amb2.value.expected_seq == 4
+                assert opt_calls == 1
+                assert tc.next_seq == 4
+                assert tc._pending_ambiguous is None
+
+                # Re-issuing B succeeds cleanly at seq=4!
+                opt2 = tc.optim_step(adam).result(timeout=5.0)
+                assert opt2.step == 2
+                assert opt_calls == 2
+                assert tc.next_seq == 5
+
+                # --- Case 3: Moving on to a 3rd op C after double timeout ---
+                fb_entered.clear()
+                fb_release.clear()
+                block_next_fb["flag"] = True
+                script["short_timeout_fb"] = True
+                with pytest.raises(ServiceUnavailableError):
+                    tc.forward_backward([datum], "cross_entropy").result(timeout=5.0)
+                assert fb_entered.wait(timeout=5.0)
+
+                script["short_timeout_opt"] = True
+                with pytest.raises(ServiceUnavailableError):
+                    tc.optim_step(adam).result(timeout=5.0)
+                assert tc._pending_ambiguous is not None
+                assert tc._pending_ambiguous.shared_seq is True
+
+                fb_release.set()
+                _wait_server_next_seq(tc.model_id, 6)
+                assert fb_calls == 3
+                assert opt_calls == 2
+
+                # Move on to a 3rd op C (save_state) -> GET /v1/models sees next_seq=6 > 5 while
+                # pending.shared_seq is True -> advances next_seq & raises AmbiguousCommitError
+                # with current_op_sent=False (C was not sent!).
+                with pytest.raises(AmbiguousCommitError) as amb3:
+                    tc.save_state("after-double-timeout").result(timeout=5.0)
+                assert amb3.value.committed is True
+                assert amb3.value.current_op_sent is False
+                assert amb3.value.current_op_applied is False
+                assert amb3.value.seq == 5
+                assert amb3.value.expected_seq == 6
+                assert tc.next_seq == 6
+                assert tc._pending_ambiguous is None
+
+                # Re-issuing C succeeds cleanly at seq=6 with NO manual sync_session()!
+                ckpt_c = tc.save_state("after-double-timeout").result(timeout=5.0)
+                assert ckpt_c.kind == "state"
+                assert tc.next_seq == 7
+
+
+
 
 
 
