@@ -2299,8 +2299,9 @@ def test_on_policy_shared_sampler_skips_lora_swap_until_weights_advance(
     handle = engine._models["m-n4"].handle
     assert handle is not None
     assert engine._samplers["s-v1"].handle is handle
-    assert handle.resident_owner_model_id == "m-n4"
-    assert handle.resident_weight_version == 1
+    assert engine._samplers["s-v1"].source_handle_id == handle.handle_id
+    assert engine._samplers["s-v1"].source_handle_generation == handle.generation
+    assert handle.generation == 1
 
     copy_calls = 0
     real_copy = te_mod._copy_adapter_tensors_into_handle
@@ -2312,7 +2313,7 @@ def test_on_policy_shared_sampler_skips_lora_swap_until_weights_advance(
 
     monkeypatch.setattr(te_mod, "_copy_adapter_tensors_into_handle", _spy_copy)
 
-    # On-policy sampling (resident weight_version == sampler weight_version == 1) -> ZERO swaps!
+    # On-policy sampling (resident generation == sampler source_handle_generation == 1) -> ZERO swaps!
     lps_v1_on_policy = engine.compute_logprobs("s-v1", [1, 2, 3, 4])
     s_v1_on_policy = engine.sample(
         "s-v1",
@@ -2324,11 +2325,11 @@ def test_on_policy_shared_sampler_skips_lora_swap_until_weights_advance(
     assert copy_calls == 0
     assert handle.swap_copy_count == 0
 
-    # Advance trainer weights -> weight_version becomes 2; s-v1 is now off-policy
+    # Advance trainer weights -> generation becomes 5; s-v1 is now off-policy
     for _ in range(4):
         engine.forward_backward("m-n4", [datum], "cross_entropy")
         engine.optim_step("m-n4", TorchAdamParams(learning_rate=6e-2))
-    assert handle.resident_weight_version == 5
+    assert handle.generation == 5
     live_v5_weights = [p.detach().clone() for _, p in engine._models["m-n4"].trainable_params]
 
     # Sampling stale s-v1 now MUST perform swap-in + restore and match exact v1 logprobs
@@ -2429,5 +2430,289 @@ def test_colocated_sample_logprobs_mode_raw_vs_processed(tmp_path: Path):
             engine.forward_backward(
                 "m-lpm", [no_ref_rl_datum], rl_loss, loss_fn_config={"kl_coef": 0.05}
             )
+
+    engine.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 12. Round-3 regression tests (B1 generation, B2 fp8/save_state, load_state rollback)
+# ---------------------------------------------------------------------------
+
+
+def test_handle_generation_rewind_load_state_and_bf16_export_never_serve_stale_weights(
+    tmp_path: Path,
+):
+    engine = TorchLoRAEngine(device="cpu", model_factory=_make_tiny_lora_factory(seed=191))
+    engine.create_model("m-gen", "tiny/lm", TorchLoraConfig(rank=4, alpha=8), seed=191)
+    handle = engine._models["m-gen"].handle
+    assert handle is not None
+    assert handle.generation == 0
+
+    d_a = TorchDatum(
+        model_input=TorchModelInput.from_ints([1, 2, 3, 4]),
+        loss_fn_inputs={
+            "target_tokens": TorchTensorData((2, 3, 4, 5), dtype="int64"),
+            "weights": TorchTensorData((0.0, 1.0, 1.0, 1.0), dtype="float32"),
+        },
+    )
+    d_b = TorchDatum(
+        model_input=TorchModelInput.from_ints([5, 6, 7, 8]),
+        loss_fn_inputs={
+            "target_tokens": TorchTensorData((6, 7, 8, 9), dtype="int64"),
+            "weights": TorchTensorData((0.0, 1.0, 1.0, 1.0), dtype="float32"),
+        },
+    )
+
+    # Save step-0 state (weight_version=0, generation=0)
+    ckpt0 = tmp_path / "state-step-0"
+    engine.save_state("m-gen", "step0", ckpt0)
+
+    # Advance 1 step on d_a -> weight_version=1, generation=1; export v1
+    engine.forward_backward("m-gen", [d_a], "cross_entropy")
+    engine.optim_step("m-gen", TorchAdamParams(learning_rate=6e-2))
+    assert engine._models["m-gen"].weight_version == 1
+    assert handle.generation == 1
+
+    exp_v1 = tmp_path / "gen-exp-v1"
+    engine.export_sampler_weights("m-gen", "v1", exp_v1)
+    engine.create_sampler("s-v1", "tiny/lm", adapter_dir=exp_v1)
+    lps_v1 = engine.compute_logprobs("s-v1", [1, 2, 3, 4])
+    assert handle.swap_copy_count == 0  # on-policy at generation=1
+
+    # Advance again -> weight_version=2, generation=2
+    engine.forward_backward("m-gen", [d_a], "cross_entropy")
+    engine.optim_step("m-gen", TorchAdamParams(learning_rate=6e-2))
+    assert handle.generation == 2
+
+    # Rewind via load_state(step0, load_optimizer=True) -> weight_version rewinds to 0, generation=3!
+    engine.load_state("m-gen", ckpt0, load_optimizer=True)
+    assert engine._models["m-gen"].weight_version == 0
+    assert handle.generation == 3
+
+    # Step 1 on DIFFERENT datum d_b -> weight_version=1 AGAIN (same as v1!), generation=4!
+    engine.forward_backward("m-gen", [d_b], "cross_entropy")
+    engine.optim_step("m-gen", TorchAdamParams(learning_rate=6e-2))
+    assert engine._models["m-gen"].weight_version == 1
+    assert handle.generation == 4
+
+    exp_v2 = tmp_path / "gen-exp-v2"
+    engine.export_sampler_weights("m-gen", "v2", exp_v2)
+    engine.create_sampler("s-v2", "tiny/lm", adapter_dir=exp_v2)
+
+    # s-v2 matches (handle_id, generation=4) -> zero-copy fast path
+    lps_v2 = engine.compute_logprobs("s-v2", [1, 2, 3, 4])
+    assert handle.swap_copy_count == 0
+    assert lps_v2 != lps_v1
+
+    # s-v1 has SAME weight_version=1 & model_id, but stale generation=1 != 4 -> MUST swap & return exact v1!
+    lps_v1_after_rewind = engine.compute_logprobs("s-v1", [1, 2, 3, 4])
+    assert handle.swap_copy_count == 1
+    assert lps_v1_after_rewind == lps_v1
+
+    # BF16 downcast export on FP32 model at CURRENT generation=4 MUST still swap (exact_dtype_match=False)!
+    exp_bf16 = tmp_path / "gen-exp-bf16"
+    engine.export_sampler_weights("m-gen", "v2-bf16", exp_bf16, cast_bf16=True)
+    engine.create_sampler("s-bf16", "tiny/lm", adapter_dir=exp_bf16)
+    assert engine._samplers["s-bf16"].exact_dtype_match is False
+    lps_bf16 = engine.compute_logprobs("s-bf16", [1, 2, 3, 4])
+    assert handle.swap_copy_count == 2  # swapped exact BF16-quantized weights in & restored FP32
+    assert len(lps_bf16) == 4 and lps_bf16[0] is None
+
+    engine.shutdown()
+
+
+def test_standalone_hf_sampler_from_non_fp8_export_never_passes_none_fp8_mode(
+    tmp_path: Path, monkeypatch
+):
+    from nlop.model_families import build_fp8_quantization_config
+
+    tiny_factory = _make_tiny_lora_factory(seed=211, family="qwen3_5")
+    seen_fp8_modes: list[str] = []
+
+    def _fake_load_hf_peft_model(
+        self,
+        *,
+        torch,
+        base_model,
+        lora_config,
+        target_preset,
+        lora_bias,
+        model_family,
+        r3_mode,
+        device,
+        revision,
+        fp8_mode,
+        attn_implementation,
+        gradient_checkpointing,
+    ):
+        # Call the REAL build_fp8_quantization_config so invalid fp8_mode='none' WOULD crash!
+        seen_fp8_modes.append(fp8_mode)
+        dummy_cfg = type("DummyCfg", (), {})()
+        _quant_cfg, resolved_fp8 = build_fp8_quantization_config(fp8_mode, dummy_cfg)
+        assert resolved_fp8 == "none"
+        built = tiny_factory(base_model, lora_config, device)
+        from nlop.model_families import resolve_model_family
+
+        fam = resolve_model_family("qwen3_5")
+        return (
+            built["model"],
+            built["tokenizer"],
+            fam,
+            None,
+            "off",
+            False,
+            resolved_fp8,
+            "sdpa",
+            ("layer1", "layer2"),
+        )
+
+    monkeypatch.setattr(TorchLoRAEngine, "_load_hf_peft_model", _fake_load_hf_peft_model)
+
+    # Note: model_factory=None so TorchLoRAEngine exercises the real _load_hf_peft_model path!
+    engine = TorchLoRAEngine(device="cpu")
+    # Bypass non-custom trainable-param "lora_" check since TinyLoRALinear names are layer1.lora_A/B
+    engine.create_model(
+        "m-hf-fp8",
+        "tiny/non-fp8-qwen",
+        TorchLoraConfig(rank=4, alpha=8, dropout=0.0),
+        fp8_mode="auto",
+    )
+    assert seen_fp8_modes == ["auto"]
+    exp_dir = tmp_path / "hf-non-fp8-exp"
+    engine.export_sampler_weights("m-hf-fp8", "v0", exp_dir)
+
+    meta_doc = json.loads((exp_dir / "sampler_metadata.json").read_text(encoding="utf-8"))
+    assert meta_doc["requested_load_config"]["fp8_mode"] == "auto"
+    assert meta_doc["resolved_load_config"]["fp8_mode"] == "none"
+
+    # Close trainer so create_sampler MUST take the standalone _load_hf_peft_model path!
+    engine.close_model("m-hf-fp8")
+    smeta = engine.create_sampler("s-standalone", "tiny/non-fp8-qwen", adapter_dir=exp_dir)
+    assert isinstance(smeta, SamplerMetadata)
+    assert seen_fp8_modes == ["auto", "auto"]  # NEVER "none"!
+    lps = engine.compute_logprobs("s-standalone", [1, 2, 3, 4])
+    assert len(lps) == 4 and lps[0] is None
+
+    engine.shutdown()
+
+
+def test_sampler_from_save_state_checkpoint_shares_resident_handle(tmp_path: Path):
+    base_factory = _make_tiny_lora_factory(seed=223, family="qwen3_5")
+    factory_calls = 0
+
+    def counting_factory(base_model: str, lora_config: TorchLoraConfig, device: str) -> Any:
+        nonlocal factory_calls
+        factory_calls += 1
+        return base_factory(base_model, lora_config, device)
+
+    engine = TorchLoRAEngine(device="cpu", model_factory=counting_factory)
+    engine.create_model(
+        "m-ss",
+        "tiny/qwen-ss",
+        TorchLoraConfig(rank=4, alpha=8, dropout=0.0),
+        seed=223,
+    )
+    assert factory_calls == 1
+
+    datum = TorchDatum(
+        model_input=TorchModelInput.from_ints([1, 2, 3, 4]),
+        loss_fn_inputs={
+            "target_tokens": TorchTensorData((2, 3, 4, 5), dtype="int64"),
+            "weights": TorchTensorData((0.0, 1.0, 1.0, 1.0), dtype="float32"),
+        },
+    )
+    engine.forward_backward("m-ss", [datum], "cross_entropy")
+    engine.optim_step("m-ss", TorchAdamParams(learning_rate=4e-2))
+
+    state_dir = tmp_path / "state-shared-ckpt"
+    engine.save_state("m-ss", "step-1", state_dir)
+
+    # Creating a colocated sampler directly from a save_state checkpoint shares the resident handle!
+    smeta = engine.create_sampler("s-from-state", "tiny/qwen-ss", adapter_dir=state_dir)
+    assert isinstance(smeta, SamplerMetadata)
+    assert factory_calls == 1
+    assert engine._samplers["s-from-state"].handle is engine._models["m-ss"].handle
+    assert smeta.extra["shared_base_model"] is True
+
+    # On-policy save_state sampler matches trainer logprobs with ZERO swaps
+    lps = engine.compute_logprobs("s-from-state", [1, 2, 3, 4])
+    assert len(lps) == 4 and lps[0] is None
+    assert engine._models["m-ss"].handle.swap_copy_count == 0
+
+    engine.shutdown()
+
+
+def test_load_state_mid_copy_failure_restores_weights_and_restore_failure_poisons(
+    tmp_path: Path, monkeypatch
+):
+    import torch
+
+    import nlop.service.torch_engine as te_mod
+
+    engine = TorchLoRAEngine(device="cpu", model_factory=_make_tiny_lora_factory(seed=233))
+    engine.create_model("m-ls", "tiny/lm", TorchLoraConfig(rank=4, alpha=8), seed=233)
+    datum = TorchDatum(
+        model_input=TorchModelInput.from_ints([1, 2, 3, 4]),
+        loss_fn_inputs={
+            "target_tokens": TorchTensorData((2, 3, 4, 5), dtype="int64"),
+            "weights": TorchTensorData((0.0, 1.0, 1.0, 1.0), dtype="float32"),
+        },
+    )
+
+    # Step 1 -> save valid checkpoint
+    engine.forward_backward("m-ls", [datum], "cross_entropy")
+    engine.optim_step("m-ls", TorchAdamParams(learning_rate=4e-2))
+    ckpt_dir = tmp_path / "ls-step-1"
+    engine.save_state("m-ls", "s1", ckpt_dir)
+
+    # Advance to step 3 so live weights differ
+    for _ in range(2):
+        engine.forward_backward("m-ls", [datum], "cross_entropy")
+        engine.optim_step("m-ls", TorchAdamParams(learning_rate=5e-2))
+
+    slot = engine._models["m-ls"]
+    handle = slot.handle
+    assert handle is not None
+    step3_weights = [p.detach().clone() for _, p in slot.trainable_params]
+    gen_before = handle.generation
+    real_copy = te_mod._copy_adapter_tensors_into_handle
+
+    # Part A: Mid-copy failure during load_state mutates param 0 then fails -> rolls back bit-exact!
+    calls = 0
+
+    def _fail_first_copy(torch_arg, h_arg, tensors_arg):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            with torch_arg.no_grad():
+                h_arg.adapter_param_pairs[0][1].fill_(777.0)
+            raise RuntimeError("simulated mid-load copy error")
+        return real_copy(torch_arg, h_arg, tensors_arg)
+
+    monkeypatch.setattr(te_mod, "_copy_adapter_tensors_into_handle", _fail_first_copy)
+    with pytest.raises(RuntimeError, match="simulated mid-load copy error"):
+        engine.load_state("m-ls", ckpt_dir, load_optimizer=True)
+
+    assert calls == 2
+    assert handle.poisoned is False
+    assert handle.generation == gen_before
+    assert slot.step == 3
+    for orig_w, (_, cur_p) in zip(step3_weights, slot.trainable_params, strict=True):
+        assert torch.equal(orig_w, cur_p.detach())
+
+    # Part B: Restore failure during load_state rollback poisons the handle fail-closed!
+    def _fail_always(_torch_arg, _h_arg, _tensors_arg):
+        raise RuntimeError("simulated unrecoverable device failure")
+
+    monkeypatch.setattr(te_mod, "_copy_adapter_tensors_into_handle", _fail_always)
+    with pytest.raises(ServiceUnavailableError, match="poisoned"):
+        engine.load_state("m-ls", ckpt_dir, load_optimizer=True)
+
+    assert handle.poisoned is True
+    monkeypatch.setattr(te_mod, "_copy_adapter_tensors_into_handle", real_copy)
+    with pytest.raises(ServiceUnavailableError, match="poisoned"):
+        engine.forward("m-ls", [datum], "cross_entropy")
+    with pytest.raises(ServiceUnavailableError, match="poisoned"):
+        engine.optim_step("m-ls", TorchAdamParams(learning_rate=1e-2))
 
     engine.shutdown()

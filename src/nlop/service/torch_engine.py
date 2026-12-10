@@ -57,6 +57,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -977,14 +978,24 @@ def _load_config_keys_match(
     handle_key: tuple[Any, ...],
     req_key: tuple[Any, ...],
 ) -> bool:
-    """Compare full 10-field load_config_key with float tolerance on lora_alpha."""
-    # (base_model, revision, model_family, fp8_mode, attn_implementation,
-    #  dtype, device, lora_targets, lora_rank, lora_alpha)
+    """Compare full 10-field load_config_key with ``'auto'`` wildcard and alpha tolerance.
+
+    Tuple layout:
+    ``(base_model, revision, model_family, fp8_mode, attn_implementation,
+       dtype, device, lora_targets, lora_rank, lora_alpha)``.
+    """
     if len(handle_key) != 10 or len(req_key) != 10:
         return False
-    # base_model, revision, model_family, fp8_mode, attn_implementation, dtype, device
-    if handle_key[:7] != req_key[:7]:
+    # base_model, revision, dtype, device must match strictly
+    if handle_key[0] != req_key[0] or handle_key[1] != req_key[1]:
         return False
+    if handle_key[5] != req_key[5] or handle_key[6] != req_key[6]:
+        return False
+    # model_family, fp8_mode, attn_implementation: explicit non-"auto" must match strictly;
+    # "auto" matches an already-loaded compatible resident handle.
+    for idx in (2, 3, 4):
+        if req_key[idx] != "auto" and handle_key[idx] != req_key[idx]:
+            return False
     h_targets, h_rank, h_alpha = handle_key[7], handle_key[8], handle_key[9]
     r_targets, r_rank, r_alpha = req_key[7], req_key[8], req_key[9]
     if r_targets is not None and h_targets != r_targets:
@@ -1020,8 +1031,8 @@ class _SharedModelHandle:
     is_custom_factory: bool
     lora_alpha: float | None = None
     router_predicate: Callable[[str, Any], bool] | None = None
-    resident_owner_model_id: str | None = None
-    resident_weight_version: int | None = None
+    handle_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    generation: int = 0
     swap_copy_count: int = 0
     lock: threading.RLock = field(default_factory=threading.RLock)
     refcount: int = 1
@@ -1041,6 +1052,9 @@ class _TorchModelSlot:
     optimizer: Any
     gradient_checkpointing_active: bool
     revision: str | None = None
+    requested_model_family: str = "auto"
+    requested_fp8_mode: str = "auto"
+    requested_attn_implementation: str = "auto"
     resolved_fp8_mode: str = "auto"
     resolved_attn_implementation: str = "auto"
     resolved_dtype: str = "torch.float32"
@@ -1100,7 +1114,9 @@ class _TorchSamplerSlot:
     handle: _SharedModelHandle | None = None
     adapter_cpu_state: dict[str, Any] | None = None
     use_disable_adapter: bool = False
-    exact_live_weights: bool = True
+    source_handle_id: str | None = None
+    source_handle_generation: int | None = None
+    exact_dtype_match: bool = False
     vocab_size: int | None = None
     model_id: str | None = None
     checkpoint_uri: str | None = None
@@ -1247,6 +1263,7 @@ class TorchLoRAEngine:
             engine_name="torch",
             supported_models=("*",),
             supported_loss_fns=SUPPORTED_LOSS_FNS,
+            supported_logprobs_modes=("raw", "processed"),
             supports_r3_replay=True,
             supports_multimodal=False,
             supports_uds=True,
@@ -1583,8 +1600,7 @@ class TorchLoRAEngine:
             is_custom_factory=is_custom_factory,
             lora_alpha=resolved_alpha,
             router_predicate=router_pred,
-            resident_owner_model_id=model_id,
-            resident_weight_version=0,
+            generation=0,
             refcount=1,
         )
 
@@ -1599,6 +1615,9 @@ class TorchLoRAEngine:
             optimizer=optimizer,
             gradient_checkpointing_active=use_gc,
             revision=revision,
+            requested_model_family=model_family,
+            requested_fp8_mode=fp8_mode,
+            requested_attn_implementation=attn_implementation,
             resolved_fp8_mode=resolved_fp8_mode,
             resolved_attn_implementation=resolved_attn_impl,
             resolved_dtype=resolved_dtype_str,
@@ -2970,8 +2989,7 @@ class TorchLoRAEngine:
             slot.has_pending_grads = False
             slot.step += 1
             slot.weight_version += 1
-            handle.resident_owner_model_id = slot.model_id
-            handle.resident_weight_version = slot.weight_version
+            handle.generation += 1
 
             metrics = {
                 "step": float(slot.step),
@@ -3023,6 +3041,26 @@ class TorchLoRAEngine:
             opt_bytes, opt_meta = _serialize_optimizer_safetensors(torch, st_torch, slot.optimizer)
             rng_doc = _capture_rng_json(torch)
 
+            requested_load_config = {
+                "base_model": slot.base_model,
+                "revision": slot.revision,
+                "model_family": slot.requested_model_family,
+                "fp8_mode": slot.requested_fp8_mode,
+                "attn_implementation": slot.requested_attn_implementation,
+            }
+            resolved_load_config = {
+                "base_model": slot.base_model,
+                "revision": slot.revision,
+                "model_family": slot.model_family_name,
+                "fp8_mode": slot.resolved_fp8_mode,
+                "attn_implementation": slot.resolved_attn_implementation,
+                "dtype": slot.resolved_dtype,
+                "device": handle.device,
+                "lora_targets": list(handle.load_config_key[7]),
+                "lora_rank": int(handle.load_config_key[8]),
+                "lora_alpha": float(handle.load_config_key[9]),
+            }
+
             state_doc = {
                 "name": name,
                 "model_id": slot.model_id,
@@ -3031,6 +3069,11 @@ class TorchLoRAEngine:
                 "r3_mode": slot.r3_mode,
                 "step": int(slot.step),
                 "weight_version": int(slot.weight_version),
+                "source_handle_id": handle.handle_id,
+                "source_handle_generation": int(handle.generation),
+                "exact_live_weights": True,
+                "requested_load_config": requested_load_config,
+                "resolved_load_config": resolved_load_config,
                 "is_peft_model": bool(is_peft),
                 "lora_config": slot.lora_config.to_dict(),
                 "parameter_spec": [
@@ -3232,13 +3275,28 @@ class TorchLoRAEngine:
                         f"Optimizer state is incompatible with live optimizer: {exc}"
                     ) from exc
 
-            _copy_adapter_tensors_into_handle(torch, handle, adapter_tensors)
+            # Snapshot active resident LoRA weights before applying loaded tensors so a
+            # partial copy failure restores bit-identically (and poisons on restore failure).
+            prev_adapter = _snapshot_handle_adapter_cpu(handle)
+            try:
+                _copy_adapter_tensors_into_handle(torch, handle, adapter_tensors)
+                if load_optimizer and opt_state_dict is not None:
+                    slot.optimizer.load_state_dict(opt_state_dict)
+            except BaseException:
+                try:
+                    _copy_adapter_tensors_into_handle(torch, handle, prev_adapter)
+                except BaseException as restore_exc:
+                    handle.poisoned = True
+                    raise ServiceUnavailableError(
+                        "Failed to restore resident adapter weights after load_state error "
+                        f"({restore_exc}); handle has been poisoned"
+                    ) from restore_exc
+                raise
 
             restored_step = int(
                 state_doc.get("step", verified_manifest.get("step", 0))
             )
             if load_optimizer and opt_state_dict is not None:
-                slot.optimizer.load_state_dict(opt_state_dict)
                 slot.optimizer.zero_grad(set_to_none=True)
                 if py_rng is not None:
                     random.setstate(py_rng)
@@ -3266,8 +3324,8 @@ class TorchLoRAEngine:
                 slot.step = restored_step
                 slot.weight_version += 1
 
-            handle.resident_owner_model_id = slot.model_id
-            handle.resident_weight_version = slot.weight_version
+            # Monotonically advance resident generation on every load_state mutation.
+            handle.generation += 1
             slot.accumulated_microbatches = 0
             slot.has_pending_grads = False
             return self._build_model_metadata(slot)
@@ -3341,6 +3399,26 @@ class TorchLoRAEngine:
             slot.sampler_snapshot_count += 1
             snapshot_id = f"{slot.model_id}:v{slot.weight_version}:{name}"
 
+            requested_load_config = {
+                "base_model": slot.base_model,
+                "revision": slot.revision,
+                "model_family": slot.requested_model_family,
+                "fp8_mode": slot.requested_fp8_mode,
+                "attn_implementation": slot.requested_attn_implementation,
+            }
+            resolved_load_config = {
+                "base_model": slot.base_model,
+                "revision": slot.revision,
+                "model_family": slot.model_family_name,
+                "fp8_mode": slot.resolved_fp8_mode,
+                "attn_implementation": slot.resolved_attn_implementation,
+                "dtype": slot.resolved_dtype,
+                "device": handle.device,
+                "lora_targets": list(handle.load_config_key[7]),
+                "lora_rank": int(handle.load_config_key[8]),
+                "lora_alpha": float(handle.load_config_key[9]),
+            }
+
             meta_doc = {
                 "snapshot_id": snapshot_id,
                 "name": name,
@@ -3351,18 +3429,12 @@ class TorchLoRAEngine:
                 "weight_version": int(slot.weight_version),
                 "snapshot_index": int(slot.sampler_snapshot_count),
                 "lora_config": slot.lora_config.to_dict(),
+                "source_handle_id": handle.handle_id,
+                "source_handle_generation": int(handle.generation),
                 "exact_live_weights": bool(exact_live_weights),
-                "load_config": {
-                    "base_model": slot.base_model,
-                    "revision": slot.revision,
-                    "model_family": slot.model_family_name,
-                    "fp8_mode": slot.resolved_fp8_mode,
-                    "attn_implementation": slot.resolved_attn_implementation,
-                    "dtype": slot.resolved_dtype,
-                    "lora_targets": list(handle.load_config_key[7]),
-                    "lora_rank": int(handle.load_config_key[8]),
-                    "lora_alpha": float(handle.load_config_key[9]),
-                },
+                "requested_load_config": requested_load_config,
+                "resolved_load_config": resolved_load_config,
+                "load_config": resolved_load_config,
                 "vllm_exported": vllm_exported,
                 "vllm_export_format": (
                     vllm_export_info.get("format") if vllm_export_info is not None else None
@@ -3627,16 +3699,23 @@ class TorchLoRAEngine:
         adapter_bytes: bytes | None = None
         adapter_cfg: dict[str, Any] | None = None
         adapter_cpu_tensors: dict[str, Any] | None = None
-        sampler_meta_doc: dict[str, Any] = {}
+        source_meta_doc: dict[str, Any] = {}
         exact_live_weights = True
         if verified_contents is not None:
             if "sampler_metadata.json" in verified_contents:
-                sampler_meta_doc = json_object(
+                source_meta_doc = json_object(
                     verified_contents["sampler_metadata.json"],
                     "sampler_metadata.json",
                     error_cls=CheckpointIntegrityError,
                 )
-                exact_live_weights = bool(sampler_meta_doc.get("exact_live_weights", True))
+                exact_live_weights = bool(source_meta_doc.get("exact_live_weights", True))
+            elif "state.json" in verified_contents:
+                source_meta_doc = json_object(
+                    verified_contents["state.json"],
+                    "state.json",
+                    error_cls=CheckpointIntegrityError,
+                )
+                exact_live_weights = bool(source_meta_doc.get("exact_live_weights", True))
             if "adapter/adapter_model.safetensors" in verified_contents:
                 adapter_bytes = verified_contents["adapter/adapter_model.safetensors"]
                 adapter_cfg = json_object(
@@ -3666,56 +3745,77 @@ class TorchLoRAEngine:
                 str(k): t.detach().cpu().contiguous().clone() for k, t in raw_loaded.items()
             }
 
-        meta_lc = (
-            sampler_meta_doc.get("load_config")
-            if isinstance(sampler_meta_doc.get("load_config"), Mapping)
+        meta_req = (
+            source_meta_doc.get("requested_load_config")
+            if isinstance(source_meta_doc.get("requested_load_config"), Mapping)
             else {}
         )
-        eff_revision = (
-            revision if revision is not None else meta_lc.get("revision")
+        meta_res = (
+            source_meta_doc.get("resolved_load_config")
+            if isinstance(source_meta_doc.get("resolved_load_config"), Mapping)
+            else (
+                source_meta_doc.get("load_config")
+                if isinstance(source_meta_doc.get("load_config"), Mapping)
+                else {}
+            )
         )
-        eff_family = (
+
+        # Matching key for resident _SharedModelHandle sharing (uses resolved metadata;
+        # raw "auto" remains a wildcard when caller did not override and metadata omitted it).
+        match_revision = (
+            revision if revision is not None else meta_res.get("revision", meta_req.get("revision"))
+        )
+        match_family = (
             model_family
             if model_family != "auto"
-            else str(meta_lc.get("model_family", "auto"))
+            else str(meta_res.get("model_family", "auto"))
         )
-        eff_fp8_mode = (
+        match_fp8 = (
             fp8_mode
             if fp8_mode != "auto"
-            else str(meta_lc.get("fp8_mode", "auto"))
+            else str(meta_res.get("fp8_mode", "auto"))
         )
-        eff_attn_impl = (
+        match_attn = (
             attn_implementation
             if attn_implementation != "auto"
-            else str(meta_lc.get("attn_implementation", "auto"))
+            else str(meta_res.get("attn_implementation", "auto"))
         )
         req_targets: tuple[str, ...] | None = None
-        if isinstance(meta_lc.get("lora_targets"), list):
-            req_targets = tuple(sorted(str(x) for x in meta_lc["lora_targets"]))
+        if isinstance(meta_res.get("lora_targets"), list):
+            req_targets = tuple(sorted(str(x) for x in meta_res["lora_targets"]))
         elif adapter_cfg is not None and isinstance(adapter_cfg.get("target_modules"), list):
             req_targets = tuple(sorted(str(x) for x in adapter_cfg["target_modules"]))
         req_rank: int | None = None
-        if meta_lc.get("lora_rank") is not None:
-            req_rank = int(meta_lc["lora_rank"])
+        if meta_res.get("lora_rank") is not None:
+            req_rank = int(meta_res["lora_rank"])
         elif adapter_cfg is not None and adapter_cfg.get("r") is not None:
             req_rank = int(adapter_cfg["r"])
         req_alpha: float | None = None
-        if meta_lc.get("lora_alpha") is not None:
-            req_alpha = float(meta_lc["lora_alpha"])
+        if meta_res.get("lora_alpha") is not None:
+            req_alpha = float(meta_res["lora_alpha"])
         elif adapter_cfg is not None and adapter_cfg.get("lora_alpha") is not None:
             req_alpha = float(adapter_cfg["lora_alpha"])
 
         requested_load_key = (
             base_model,
-            eff_revision,
-            eff_family,
-            eff_fp8_mode,
-            eff_attn_impl,
+            match_revision,
+            match_family,
+            match_fp8,
+            match_attn,
             resolved_dtype_str,
             device,
             req_targets,
             req_rank,
             req_alpha,
+        )
+
+        src_handle_id_raw = source_meta_doc.get("source_handle_id")
+        src_handle_gen_raw = source_meta_doc.get("source_handle_generation")
+        src_handle_id = str(src_handle_id_raw) if isinstance(src_handle_id_raw, str) else None
+        src_handle_gen = (
+            int(src_handle_gen_raw)
+            if isinstance(src_handle_gen_raw, int) and not isinstance(src_handle_gen_raw, bool)
+            else None
         )
 
         shared_handle, use_disable_adapter = self._try_acquire_shared_handle(
@@ -3726,7 +3826,39 @@ class TorchLoRAEngine:
 
         if shared_handle is not None:
             handle = shared_handle
+            slot_source_handle_id = src_handle_id
+            slot_source_handle_gen = src_handle_gen
+            exact_dtype_match = (
+                bool(exact_live_weights)
+                and adapter_cpu_tensors is not None
+                and all(
+                    adapter_cpu_tensors[k].dtype == p.dtype
+                    for k, p in handle.adapter_param_pairs
+                )
+            )
         else:
+            # Feed raw requested_load_config values back to loaders (NEVER resolved "none"!).
+            loader_revision = (
+                revision if revision is not None else meta_req.get("revision")
+            )
+            loader_family = (
+                model_family
+                if model_family != "auto"
+                else str(meta_req.get("model_family", "auto"))
+            )
+            loader_fp8 = (
+                fp8_mode
+                if fp8_mode != "auto"
+                else str(meta_req.get("fp8_mode", "auto"))
+            )
+            if loader_fp8 == "none":
+                loader_fp8 = "auto"
+            loader_attn = (
+                attn_implementation
+                if attn_implementation != "auto"
+                else str(meta_req.get("attn_implementation", "auto"))
+            )
+
             parsed_lora, target_preset, lora_bias = _parse_lora_config(
                 lora_config
                 if lora_config is not None
@@ -3747,8 +3879,8 @@ class TorchLoRAEngine:
             family: ModelFamilyAdapter | None = None
             moe_layout: MoERoutingLayout | None = None
             router_pred = self._router_predicate
-            resolved_fp8_s = eff_fp8_mode
-            resolved_attn_s = eff_attn_impl
+            resolved_fp8_s = loader_fp8
+            resolved_attn_s = loader_attn
             resolved_targets_s: tuple[str, ...] | None = None
 
             if self._model_factory is not None:
@@ -3767,8 +3899,8 @@ class TorchLoRAEngine:
                     model = built
                 if hasattr(model, "to"):
                     model = model.to(device)
-                if eff_family != "auto" and family is None:
-                    family = resolve_model_family(eff_family)
+                if loader_family != "auto" and family is None:
+                    family = resolve_model_family(loader_family)
             else:
                 (
                     model,
@@ -3786,12 +3918,12 @@ class TorchLoRAEngine:
                     lora_config=parsed_lora,
                     target_preset=target_preset,
                     lora_bias=lora_bias,
-                    model_family=eff_family,
+                    model_family=loader_family,
                     r3_mode="off",
                     device=device,
-                    revision=eff_revision,
-                    fp8_mode=eff_fp8_mode,
-                    attn_implementation=eff_attn_impl,
+                    revision=loader_revision,
+                    fp8_mode=loader_fp8,
+                    attn_implementation=loader_attn,
                     gradient_checkpointing=False,
                 )
 
@@ -3812,10 +3944,10 @@ class TorchLoRAEngine:
                 if parsed_lora.alpha is not None
                 else float(2 * parsed_lora.rank)
             )
-            resolved_family_s = family.name if family is not None else eff_family
+            resolved_family_s = family.name if family is not None else loader_family
             sampler_load_key = (
                 base_model,
-                eff_revision,
+                loader_revision,
                 resolved_family_s,
                 resolved_fp8_s,
                 resolved_attn_s,
@@ -3864,12 +3996,15 @@ class TorchLoRAEngine:
                 is_custom_factory=self._model_factory is not None,
                 lora_alpha=resolved_alpha_s,
                 router_predicate=router_pred,
-                resident_owner_model_id=src_model_id,
-                resident_weight_version=src_weight_version if src_model_id is not None else None,
+                generation=0,
                 refcount=1,
             )
             if adapter_cpu_tensors is not None:
                 _copy_adapter_tensors_into_handle(torch, handle, adapter_cpu_tensors)
+                handle.generation += 1
+            slot_source_handle_id = handle.handle_id
+            slot_source_handle_gen = handle.generation
+            exact_dtype_match = True
 
         slot = _TorchSamplerSlot(
             sampler_id=sampler_id,
@@ -3880,7 +4015,9 @@ class TorchLoRAEngine:
             handle=handle,
             adapter_cpu_state=adapter_cpu_tensors,
             use_disable_adapter=use_disable_adapter,
-            exact_live_weights=exact_live_weights,
+            source_handle_id=slot_source_handle_id,
+            source_handle_generation=slot_source_handle_gen,
+            exact_dtype_match=exact_dtype_match,
             vocab_size=handle.vocab_size,
             model_id=src_model_id,
             checkpoint_uri=src_uri,
@@ -3982,10 +4119,11 @@ class TorchLoRAEngine:
         needs_swap = False
         if slot.adapter_cpu_state is not None:
             is_resident_match = (
-                slot.exact_live_weights
-                and slot.model_id is not None
-                and handle.resident_owner_model_id == slot.model_id
-                and handle.resident_weight_version == slot.weight_version
+                slot.exact_dtype_match
+                and slot.source_handle_id is not None
+                and slot.source_handle_generation is not None
+                and handle.handle_id == slot.source_handle_id
+                and handle.generation == slot.source_handle_generation
                 and not slot.use_disable_adapter
             )
             needs_swap = not is_resident_match
