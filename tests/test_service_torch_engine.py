@@ -33,6 +33,7 @@ from nlop.service import (  # noqa: E402
     SamplingParams,
     ServerCapabilities,
     ServiceClient,
+    ServiceError,
     TensorData,
     TrainingBackendEngine,
     service_cli,
@@ -784,12 +785,23 @@ def test_save_load_state_zero_pickle_bit_exact_and_tamper_rejected(tmp_path: Pat
     for (_, pa), (_, pb) in zip(slot_a.trainable_params, slot_b.trainable_params, strict=True):
         assert torch.equal(pa.detach(), pb.detach())
 
-    # Weights-only load (load_optimizer=False) resets optimizer & step=0
+    # Weights-only load (load_optimizer=False) resets optimizer while preserving saved step
     engine.create_model("m-warm", "tiny/lm", TorchLoraConfig(rank=4, alpha=8), seed=123)
     warm = engine.load_state("m-warm", ckpt_dir, load_optimizer=False)
     assert isinstance(warm, ModelMetadata)
-    assert warm.step == 0
+    assert warm.step == 2
     assert len(engine._models["m-warm"].optimizer.state) == 0
+
+    # Base model mismatch rejected before deserializing tensors
+    engine.create_model("m-other-base", "tiny/other-lm", TorchLoraConfig(rank=4, alpha=8), seed=123)
+    with pytest.raises(CheckpointIntegrityError, match="base_model"):
+        engine.load_state("m-other-base", ckpt_dir, load_optimizer=False)
+
+    # Sampler export directory rejected by load_state (expected_kind="state")
+    sampler_exp_dir = tmp_path / "sampler-only-exp"
+    engine.export_sampler_weights("m-orig", "v-only", sampler_exp_dir)
+    with pytest.raises(CheckpointIntegrityError, match="kind"):
+        engine.load_state("m-warm", sampler_exp_dir, load_optimizer=False)
 
     # --- Tamper rejection BEFORE safetensors.torch.load (and torch.load) ---
     load_calls = 0
@@ -1335,3 +1347,659 @@ def test_e2e_uds_operator_service_server_with_torch_engine(tmp_path: Path):
                 client.close()
     finally:
         shutil.rmtree(uds_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# 10. Adversarial review regression tests (B1-B4 & Important 1-9)
+# ---------------------------------------------------------------------------
+
+
+def test_out_of_vocab_token_ids_rejected_with_4xx_and_service_keeps_serving(tmp_path: Path):
+    import shutil
+    import tempfile
+
+    uds_dir = Path(tempfile.mkdtemp(prefix="nlop-b1-", dir="/tmp"))
+    uds_path = uds_dir / "svc.sock"
+    engine = TorchLoRAEngine(
+        device="cpu",
+        model_factory=_make_tiny_lora_factory(vocab_size=32, seed=41),
+    )
+
+    try:
+        with OperatorServiceServer(
+            engine=engine,
+            checkpoint_dir=tmp_path / "ckpts",
+            uds_path=uds_path,
+        ):
+            client = ServiceClient(uds_path=uds_path)
+            try:
+                trainer = client.create_lora_training_client(
+                    base_model="tiny/vocab32",
+                    lora_config=LoraConfig(rank=4, alpha=8, dropout=0.0),
+                    seed=41,
+                )
+                assert trainer.metadata.vocab_size == 32
+
+                # Out-of-vocab model_input token (>= 32) -> HTTP 400 ServiceValidationError
+                bad_input = Datum(
+                    model_input=ModelInput.from_ints([1, 2, 999, 4]),
+                    loss_fn_inputs={
+                        "target_tokens": TensorData.from_ints([2, 3, 4, 5]),
+                        "weights": TensorData.from_floats([0.0, 1.0, 1.0, 1.0]),
+                    },
+                )
+                with pytest.raises(ServiceValidationError, match="out of range") as exc_in:
+                    trainer.forward([bad_input], "cross_entropy").result()
+                assert exc_in.value.status_code == 400
+
+                with pytest.raises(ServiceValidationError, match="out of range") as exc_fb:
+                    trainer.forward_backward([bad_input], "cross_entropy").result()
+                assert exc_fb.value.status_code == 400
+
+                # Out-of-vocab target_tokens (32 and negative != -100) -> HTTP 400
+                bad_target = Datum(
+                    model_input=ModelInput.from_ints([1, 2, 3, 4]),
+                    loss_fn_inputs={
+                        "target_tokens": TensorData.from_ints([2, 32, 4, 5]),
+                        "weights": TensorData.from_floats([0.0, 1.0, 1.0, 1.0]),
+                    },
+                )
+                with pytest.raises(ServiceValidationError, match="out of range") as exc_tgt:
+                    trainer.forward_backward([bad_target], "cross_entropy").result()
+                assert exc_tgt.value.status_code == 400
+
+                bad_neg_target = Datum(
+                    model_input=ModelInput.from_ints([1, 2, 3, 4]),
+                    loss_fn_inputs={
+                        "target_tokens": TensorData.from_ints([2, -5, 4, 5]),
+                        "weights": TensorData.from_floats([0.0, 1.0, 1.0, 1.0]),
+                    },
+                )
+                with pytest.raises(ServiceValidationError, match="ignore index"):
+                    trainer.forward([bad_neg_target], "cross_entropy").result()
+
+                # Valid datum (including -100 ignore target) still trains cleanly!
+                good_datum = Datum(
+                    model_input=ModelInput.from_ints([1, 2, 3, 4]),
+                    loss_fn_inputs={
+                        "target_tokens": TensorData.from_ints([-100, 3, 4, 5]),
+                        "weights": TensorData.from_floats([0.0, 1.0, 1.0, 1.0]),
+                    },
+                )
+                fb_ok = trainer.forward_backward([good_datum], "cross_entropy").result()
+                assert math.isfinite(fb_ok.metrics["loss"])
+                opt_ok = trainer.optim_step(AdamParams(learning_rate=1e-2)).result()
+                assert opt_ok.step == 1
+
+                # Sampler rejects out-of-vocab prompt on sample() and compute_logprobs(), then keeps serving
+                sampler = trainer.save_weights_and_get_sampling_client(name="v1")
+                with pytest.raises(ServiceValidationError, match="out of range") as exc_s:
+                    sampler.sample(
+                        ModelInput.from_ints([1, 32]),
+                        num_samples=1,
+                        sampling_params=SamplingParams(max_tokens=2),
+                    ).result()
+                assert exc_s.value.status_code == 400
+
+                with pytest.raises(ServiceValidationError, match="out of range") as exc_lp:
+                    sampler.compute_logprobs(ModelInput.from_ints([1, 2, 100])).result()
+                assert exc_lp.value.status_code == 400
+
+                # Service continues serving cleanly after all invalid requests
+                s_ok = sampler.sample(
+                    ModelInput.from_ints([1, 2, 3]),
+                    num_samples=1,
+                    sampling_params=SamplingParams(max_tokens=3, temperature=0.0),
+                ).result()
+                assert len(s_ok.sequences[0].tokens) == 3
+                lp_ok = sampler.compute_logprobs(ModelInput.from_ints([1, 2, 3])).result()
+                assert len(lp_ok) == 3 and lp_ok[0] is None
+
+                sampler.close()
+                trainer.close()
+            finally:
+                client.close()
+    finally:
+        shutil.rmtree(uds_dir, ignore_errors=True)
+
+
+def test_vllm_sample_strict_token_ids_logprobs_and_unload_on_close(tmp_path: Path):
+    calls: list[tuple[str, str, dict[str, Any]]] = []
+    mode = {"response": "ok"}
+
+    def _mock_transport(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float):
+        parsed = json.loads(body.decode("utf-8")) if body else {}
+        calls.append((method, url, parsed))
+        if url.endswith("/v1/load_lora_adapter"):
+            return 200, b'{"status":"loaded"}'
+        if url.endswith("/v1/unload_lora_adapter"):
+            return 200, b'{"status":"unloaded"}'
+        if url.endswith("/v1/completions"):
+            if mode["response"] == "ok":
+                if parsed.get("echo"):
+                    # 3 prompt tokens + 2 completion tokens
+                    return 200, json.dumps(
+                        {
+                            "choices": [
+                                {
+                                    "token_ids": [11, 12],
+                                    "text": "hi",
+                                    "finish_reason": "stop",
+                                    "logprobs": {
+                                        "token_logprobs": [None, -0.5, -0.4, -0.2, -0.3]
+                                    },
+                                }
+                            ]
+                        }
+                    ).encode("utf-8")
+                return 200, json.dumps(
+                    {
+                        "choices": [
+                            {
+                                "token_ids": [11, 12],
+                                "text": "hi",
+                                "finish_reason": "stop",
+                                "logprobs": {"token_logprobs": [-0.2, -0.3]},
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+            if mode["response"] == "missing_token_ids":
+                return 200, json.dumps(
+                    {
+                        "choices": [
+                            {
+                                "text": "hi",
+                                "finish_reason": "stop",
+                                "logprobs": {"token_logprobs": [-0.2, -0.3]},
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+            if mode["response"] == "length_mismatch":
+                return 200, json.dumps(
+                    {
+                        "choices": [
+                            {
+                                "token_ids": [11, 12, 13],
+                                "text": "hi",
+                                "finish_reason": "stop",
+                                "logprobs": {"token_logprobs": [-0.2, -0.3]},
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+        return 500, b"unexpected"
+
+    # Verify CLI --vllm-url flag builds TorchLoRAEngine with default_vllm_url wired
+    parsed_args = service_cli.build_parser().parse_args(
+        ["--engine", "torch", "--device", "cpu", "--vllm-url", "http://127.0.0.1:8017"]
+    )
+    cli_engine = service_cli._build_engine(
+        parsed_args.engine,
+        device=parsed_args.device,
+        dtype=parsed_args.dtype,
+        vllm_url=parsed_args.vllm_url,
+        allow_non_loopback_vllm=parsed_args.allow_non_loopback_vllm,
+    )
+    assert isinstance(cli_engine, TorchLoRAEngine)
+    assert cli_engine._default_vllm_url == "http://127.0.0.1:8017"
+    assert cli_engine.capabilities().extra["default_vllm_url_configured"] is True
+    cli_engine.shutdown()
+
+    engine = TorchLoRAEngine(
+        device="cpu",
+        model_factory=_make_tiny_lora_factory(seed=5, family="qwen3_5"),
+        default_vllm_url="http://127.0.0.1:8017",
+        vllm_http_transport=_mock_transport,
+    )
+    engine.create_model("m-vllm", "tiny/qwen", TorchLoraConfig(rank=4, alpha=8))
+    exp_dir = tmp_path / "vllm-strict"
+    engine.export_sampler_weights("m-vllm", "v1", exp_dir)
+    engine.create_sampler("s-vllm", "tiny/qwen", adapter_dir=exp_dir)
+
+    # 1. Valid call sends return_token_ids=True and enforces len(tokens) == len(logprobs)
+    res = engine.sample(
+        "s-vllm",
+        [1, 2, 3],
+        num_samples=1,
+        sampling_params=TorchSamplingParams(max_tokens=4, logprobs=True),
+        include_prompt_logprobs=True,
+    )
+    comp_req = [payload for _, url, payload in calls if url.endswith("/v1/completions")][-1]
+    assert comp_req["return_token_ids"] is True
+    assert res.sequences[0].tokens == (11, 12)
+    assert res.sequences[0].logprobs == (-0.2, -0.3)
+    assert len(res.sequences[0].tokens) == len(res.sequences[0].logprobs)
+    assert res.prompt_logprobs == (None, -0.5, -0.4)
+
+    # 2. Missing token_ids fails closed with ServiceError
+    mode["response"] = "missing_token_ids"
+    with pytest.raises(ServiceError, match="token_ids"):
+        engine.sample("s-vllm", [1, 2, 3], num_samples=1)
+
+    # 3. len(logprobs) != len(tokens) fails closed with ServiceError
+    mode["response"] = "length_mismatch"
+    with pytest.raises(ServiceError, match="logprobs length"):
+        engine.sample(
+            "s-vllm",
+            [1, 2, 3],
+            num_samples=1,
+            sampling_params=TorchSamplingParams(max_tokens=4, logprobs=True),
+        )
+
+    # 4. close_sampler unloads LoRA adapter via /v1/unload_lora_adapter
+    engine.close_sampler("s-vllm")
+    unload_calls = [payload for _, url, payload in calls if url.endswith("/v1/unload_lora_adapter")]
+    assert unload_calls == [{"lora_name": "s-vllm"}]
+
+    engine.shutdown()
+
+
+def test_optim_step_huge_lr_nonfinite_rolls_back_weights_and_adam_state():
+    import torch
+
+    engine = TorchLoRAEngine(device="cpu", model_factory=_make_tiny_lora_factory(seed=61))
+    engine.create_model("m-roll", "tiny/lm", TorchLoraConfig(rank=4, alpha=8), seed=61)
+    slot = engine._models["m-roll"]
+
+    datum = TorchDatum(
+        model_input=TorchModelInput.from_ints([1, 2, 3, 4]),
+        loss_fn_inputs={
+            "target_tokens": TorchTensorData((2, 3, 4, 5), dtype="int64"),
+            "weights": TorchTensorData((0.0, 1.0, 1.0, 1.0), dtype="float32"),
+        },
+    )
+
+    # Take 1 normal step so AdamW state (step, exp_avg, exp_avg_sq) is populated
+    engine.forward_backward("m-roll", [datum], "cross_entropy")
+    r1 = engine.optim_step("m-roll", TorchAdamParams(learning_rate=1e-2, weight_decay=1e-2))
+    assert r1.step == 1
+    assert len(slot.optimizer.state) > 0
+
+    # Prepare gradients for step 2, then snapshot weights & AdamW state bit-identically
+    engine.forward_backward("m-roll", [datum], "cross_entropy")
+    saved_weights = [p.detach().clone() for _, p in slot.trainable_params]
+    saved_opt_sd = {
+        idx: {
+            k: (v.detach().clone() if isinstance(v, torch.Tensor) else v)
+            for k, v in pstate.items()
+        }
+        for idx, pstate in slot.optimizer.state_dict()["state"].items()
+    }
+
+    # Case A: Huge LR (3e38, beta1=0.0, weight_decay=1.0) executes step() and overflows FP32 params to +/-inf!
+    with pytest.raises(ServiceValidationError, match="Non-finite parameter.*rolled back"):
+        engine.optim_step(
+            "m-roll",
+            TorchAdamParams(learning_rate=3e38, beta1=0.0, beta2=0.95, weight_decay=1.0),
+        )
+
+    assert slot.step == 1
+    assert slot.weight_version == 1
+    assert slot.has_pending_grads is False
+    assert slot.accumulated_microbatches == 0
+
+    for orig_w, (_, cur_p) in zip(saved_weights, slot.trainable_params, strict=True):
+        assert torch.equal(orig_w, cur_p.detach())
+        assert cur_p.grad is None
+
+    cur_opt_sd = slot.optimizer.state_dict()["state"]
+    assert set(cur_opt_sd) == set(saved_opt_sd)
+    for idx, orig_pstate in saved_opt_sd.items():
+        for k, orig_v in orig_pstate.items():
+            cur_v = cur_opt_sd[idx][k]
+            if isinstance(orig_v, torch.Tensor):
+                assert torch.equal(orig_v, cur_v)
+            else:
+                assert orig_v == cur_v
+
+    # Case B: Extreme LR (1e38) triggers PyTorch step-time FP32 overflow -> also rolls back cleanly!
+    engine.forward_backward("m-roll", [datum], "cross_entropy")
+    with pytest.raises(ServiceValidationError, match="rolled back"):
+        engine.optim_step("m-roll", TorchAdamParams(learning_rate=1e38))
+
+    assert slot.step == 1
+    assert slot.weight_version == 1
+    for orig_w, (_, cur_p) in zip(saved_weights, slot.trainable_params, strict=True):
+        assert torch.equal(orig_w, cur_p.detach())
+        assert cur_p.grad is None
+    cur_opt_sd_b = slot.optimizer.state_dict()["state"]
+    for idx, orig_pstate in saved_opt_sd.items():
+        for k, orig_v in orig_pstate.items():
+            cur_v = cur_opt_sd_b[idx][k]
+            if isinstance(orig_v, torch.Tensor):
+                assert torch.equal(orig_v, cur_v)
+            else:
+                assert orig_v == cur_v
+
+    # Subsequent valid step still works cleanly!
+    engine.forward_backward("m-roll", [datum], "cross_entropy")
+    r2 = engine.optim_step("m-roll", TorchAdamParams(learning_rate=1e-2))
+    assert r2.step == 2
+    assert r2.weight_version == 2
+    engine.shutdown()
+
+
+def test_colocated_samplers_share_resident_base_model_across_steps(tmp_path: Path):
+    import shutil
+    import tempfile
+
+    import torch
+
+    base_factory = _make_tiny_lora_factory(seed=83, family="qwen3_5")
+    factory_calls = 0
+
+    def counting_factory(base_model: str, lora_config: TorchLoraConfig, device: str) -> Any:
+        nonlocal factory_calls
+        factory_calls += 1
+        return base_factory(base_model, lora_config, device)
+
+    uds_dir = Path(tempfile.mkdtemp(prefix="nlop-b4-", dir="/tmp"))
+    uds_path = uds_dir / "svc.sock"
+    engine = TorchLoRAEngine(device="cpu", model_factory=counting_factory)
+
+    try:
+        with OperatorServiceServer(
+            engine=engine,
+            checkpoint_dir=tmp_path / "ckpts",
+            uds_path=uds_path,
+        ):
+            client = ServiceClient(uds_path=uds_path)
+            try:
+                trainer = client.create_lora_training_client(
+                    base_model="tiny/shared-qwen",
+                    lora_config=LoraConfig(rank=4, alpha=8, dropout=0.0),
+                    seed=83,
+                )
+                assert factory_calls == 1
+
+                datum = Datum(
+                    model_input=ModelInput.from_ints([1, 2, 3, 4]),
+                    loss_fn_inputs={
+                        "target_tokens": TensorData.from_ints([2, 3, 4, 5]),
+                        "weights": TensorData.from_floats([0.0, 1.0, 1.0, 1.0]),
+                    },
+                )
+
+                # Snapshot 1 before major training
+                trainer.forward_backward([datum], "cross_entropy").result()
+                trainer.optim_step(AdamParams(learning_rate=1e-2)).result()
+                sampler_v1 = trainer.save_weights_and_get_sampling_client(name="snap-v1")
+                assert factory_calls == 1  # Shared resident base model!
+
+                # Train several more steps so weights diverge significantly
+                for _ in range(8):
+                    trainer.forward_backward([datum], "cross_entropy").result()
+                    trainer.optim_step(AdamParams(learning_rate=8e-2)).result()
+
+                sampler_v2 = trainer.save_weights_and_get_sampling_client(name="snap-v2")
+                assert factory_calls == 1  # Still only ONE base model loaded!
+
+                mslot = engine._models[trainer.model_id]
+                shared_handle = mslot.handle
+                assert shared_handle is not None
+                assert shared_handle.refcount == 3  # trainer + sampler_v1 + sampler_v2
+
+                # Snapshot live trainer weights before sampling from both snapshots
+                live_weights = [p.detach().clone() for _, p in mslot.trainable_params]
+
+                lps_v1 = sampler_v1.compute_logprobs(ModelInput.from_ints([1, 2, 3, 4])).result()
+                lps_v2 = sampler_v2.compute_logprobs(ModelInput.from_ints([1, 2, 3, 4])).result()
+                assert lps_v1 != lps_v2
+
+                s1 = sampler_v1.sample(
+                    ModelInput.from_ints([1, 2, 3]),
+                    num_samples=1,
+                    sampling_params=SamplingParams(max_tokens=3, temperature=0.0),
+                ).result()
+                s2 = sampler_v2.sample(
+                    ModelInput.from_ints([1, 2, 3]),
+                    num_samples=1,
+                    sampling_params=SamplingParams(max_tokens=3, temperature=0.0),
+                ).result()
+                assert len(s1.sequences[0].tokens) == 3
+                assert len(s2.sequences[0].tokens) == 3
+
+                # Live trainer weights MUST be bit-exact restored after sampler swaps
+                for orig_w, (_, cur_p) in zip(live_weights, mslot.trainable_params, strict=True):
+                    assert torch.equal(orig_w, cur_p.detach())
+
+                # Closing trainer keeps shared resident base model alive for open samplers!
+                trainer.close()
+                assert shared_handle.destroyed is False
+                assert shared_handle.refcount == 2
+                lps_v1_after = sampler_v1.compute_logprobs(
+                    ModelInput.from_ints([1, 2, 3, 4])
+                ).result()
+                assert lps_v1_after == lps_v1
+
+                sampler_v1.close()
+                assert shared_handle.destroyed is False
+                assert shared_handle.refcount == 1
+                lps_v2_after = sampler_v2.compute_logprobs(
+                    ModelInput.from_ints([1, 2, 3, 4])
+                ).result()
+                assert lps_v2_after == lps_v2
+
+                # Closing final sampler destroys shared resident handle cleanly
+                sampler_v2.close()
+                assert shared_handle.destroyed is True
+                assert shared_handle.model is None
+                assert factory_calls == 1
+            finally:
+                client.close()
+    finally:
+        shutil.rmtree(uds_dir, ignore_errors=True)
+
+
+def test_dpo_preference_sign_single_sided_b_chosen_and_contradiction_rejected():
+    import torch
+
+    engine = TorchLoRAEngine(device="cpu", model_factory=_make_tiny_lora_factory(seed=91))
+    engine.create_model("m-dpo-sign", "tiny/lm", TorchLoraConfig(rank=4, alpha=8), seed=91)
+    slot = engine._models["m-dpo-sign"]
+
+    base_a = TorchDatum(
+        model_input=TorchModelInput.from_ints([1, 2, 3, 4]),
+        loss_fn_inputs={
+            "target_tokens": TorchTensorData((2, 3, 4, 10), dtype="int64"),
+            "weights": TorchTensorData((0.0, 0.0, 1.0, 1.0), dtype="float32"),
+            "ref_logprobs": TorchTensorData((0.0, 0.0, -3.1, -2.9), dtype="float32"),
+        },
+    )
+    base_b = TorchDatum(
+        model_input=TorchModelInput.from_ints([1, 2, 3, 4]),
+        loss_fn_inputs={
+            "target_tokens": TorchTensorData((2, 3, 4, 22), dtype="int64"),
+            "weights": TorchTensorData((0.0, 0.0, 1.0, 1.0), dtype="float32"),
+            "ref_logprobs": TorchTensorData((0.0, 0.0, -3.8, -3.2), dtype="float32"),
+        },
+    )
+
+    # Reference: explicit (chosen=base_b, rejected=base_a)
+    ref_out = engine.forward_backward("m-dpo-sign", [base_b, base_a], "dpo", {"beta": 0.2})
+    ref_grads = [p.grad.detach().clone() for _, p in slot.trainable_params]
+    slot.optimizer.zero_grad(set_to_none=True)
+
+    # Pair (a, b) where ONLY second datum b carries is_chosen=1 -> MUST match (b, a)!
+    b_is_chosen = TorchDatum(
+        model_input=base_b.model_input,
+        loss_fn_inputs={
+            **dict(base_b.loss_fn_inputs),
+            "is_chosen": TorchTensorData((1.0,), dtype="float32"),
+        },
+    )
+    out_is_chosen = engine.forward_backward(
+        "m-dpo-sign", [base_a, b_is_chosen], "dpo", {"beta": 0.2}
+    )
+    assert math.isclose(out_is_chosen.metrics["loss"], ref_out.metrics["loss"], rel_tol=1e-6)
+    assert math.isclose(
+        out_is_chosen.metrics["reward_margin_mean"],
+        ref_out.metrics["reward_margin_mean"],
+        rel_tol=1e-6,
+    )
+    for rg, (_, p) in zip(ref_grads, slot.trainable_params, strict=True):
+        assert torch.allclose(rg, p.grad, atol=1e-6, rtol=1e-5)
+    slot.optimizer.zero_grad(set_to_none=True)
+
+    # Pair (a, b) where ONLY second datum b carries dpo_sign=+1 -> MUST match (b, a)!
+    b_pos_sign = TorchDatum(
+        model_input=base_b.model_input,
+        loss_fn_inputs={
+            **dict(base_b.loss_fn_inputs),
+            "dpo_sign": TorchTensorData((1.0,), dtype="float32"),
+        },
+    )
+    out_pos_sign = engine.forward("m-dpo-sign", [base_a, b_pos_sign], "dpo", {"beta": 0.2})
+    assert math.isclose(out_pos_sign.metrics["loss"], ref_out.metrics["loss"], rel_tol=1e-6)
+
+    # Pair (a, b) where ONLY second datum b carries is_chosen=0 -> MUST match (a, b)!
+    ref_ab = engine.forward("m-dpo-sign", [base_a, base_b], "dpo", {"beta": 0.2})
+    b_rejected = TorchDatum(
+        model_input=base_b.model_input,
+        loss_fn_inputs={
+            **dict(base_b.loss_fn_inputs),
+            "is_chosen": TorchTensorData((0.0,), dtype="float32"),
+        },
+    )
+    out_b_rej = engine.forward("m-dpo-sign", [base_a, b_rejected], "dpo", {"beta": 0.2})
+    assert math.isclose(out_b_rej.metrics["loss"], ref_ab.metrics["loss"], rel_tol=1e-6)
+
+    # Contradictory signs (both chosen or both rejected) MUST raise ServiceValidationError!
+    a_is_chosen = TorchDatum(
+        model_input=base_a.model_input,
+        loss_fn_inputs={
+            **dict(base_a.loss_fn_inputs),
+            "is_chosen": TorchTensorData((1.0,), dtype="float32"),
+        },
+    )
+    with pytest.raises(ServiceValidationError, match="opposite"):
+        engine.forward("m-dpo-sign", [a_is_chosen, b_is_chosen], "dpo")
+
+    b_zero_sign = TorchDatum(
+        model_input=base_b.model_input,
+        loss_fn_inputs={
+            **dict(base_b.loss_fn_inputs),
+            "dpo_sign": TorchTensorData((0.0,), dtype="float32"),
+        },
+    )
+    with pytest.raises(ServiceValidationError, match="non-zero"):
+        engine.forward("m-dpo-sign", [base_a, b_zero_sign], "dpo")
+
+    engine.shutdown()
+
+
+def test_lora_config_guards_cuda_rng_mismatch_use_after_close_and_insert_race(
+    caplog, monkeypatch
+):
+    import logging
+
+    import torch
+
+    from nlop.service.torch_engine import (
+        _filter_target_modules_for_flags,
+        _parse_lora_config,
+        _validate_and_decode_rng_json,
+    )
+
+    # Important 2: fractional alpha preserved cleanly without rounding to 0 or 2
+    cfg_half, _, _ = _parse_lora_config({"rank": 4, "alpha": 0.5}, r3_mode="off")
+    assert cfg_half.alpha == 0.5
+    cfg_one_half, _, _ = _parse_lora_config({"rank": 4, "alpha": 1.5}, r3_mode="off")
+    assert cfg_one_half.alpha == 1.5
+
+    # Important 3: train_unembed=True and train_attn=False & train_mlp=False fail closed
+    with pytest.raises(ServiceValidationError, match="train_unembed"):
+        _parse_lora_config({"rank": 4, "train_unembed": True}, r3_mode="off")
+    with pytest.raises(ServiceValidationError, match="train_attn.*train_mlp"):
+        _parse_lora_config({"rank": 4, "train_attn": False, "train_mlp": False}, r3_mode="off")
+
+    sample_mods = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+    assert _filter_target_modules_for_flags(
+        sample_mods, train_attn=True, train_mlp=False
+    ) == ["q_proj", "k_proj", "v_proj", "o_proj"]
+    assert _filter_target_modules_for_flags(
+        sample_mods, train_attn=False, train_mlp=True
+    ) == ["gate_proj", "up_proj", "down_proj"]
+
+    # Important 9: unsupported bias rejected at parse time BEFORE calling model_factory
+    factory_called = False
+
+    def _forbid_factory(*_a, **_kw):
+        nonlocal factory_called
+        factory_called = True
+        raise AssertionError("model_factory must not run on invalid bias")
+
+    eng_bias = TorchLoRAEngine(device="cpu", model_factory=_forbid_factory)
+    with pytest.raises(ServiceValidationError, match="Unsupported lora_config.bias"):
+        eng_bias.create_model("m-bias", "tiny/lm", {"rank": 4, "bias": "all"})
+    with pytest.raises(ServiceValidationError, match="Unsupported lora_config.bias"):
+        eng_bias.create_model("m-bias2", "tiny/lm", {"rank": 4, "bias": "lora_only"})
+    assert factory_called is False
+    eng_bias.shutdown()
+
+    # Important 5: CUDA RNG visible-device mismatch logs warning and restores available devices
+    from nlop.service.torch_engine import _capture_rng_json
+
+    rng_doc = _capture_rng_json(torch)
+    fake_cuda_b64 = base64.b64encode(bytes([1, 2, 3, 4])).decode("ascii")
+    rng_doc["torch_cuda_b64"] = [fake_cuda_b64, fake_cuda_b64]
+
+    # Case 5a: GPU checkpoint resumed on CPU (0 visible GPUs) logs warning and succeeds
+    with caplog.at_level(logging.WARNING):
+        _py, _cpu, cuda_tensors_cpu = _validate_and_decode_rng_json(torch, rng_doc)
+    assert cuda_tensors_cpu == []
+    assert any("CUDA RNG device count differs" in rec.message for rec in caplog.records)
+
+    # Case 5b: 2-GPU checkpoint resumed on 1 visible GPU restores 1 device with warning
+    caplog.clear()
+    real_gen = torch.Generator
+
+    class _DummyCudaGen:
+        def set_state(self, _tensor: Any) -> None:
+            return None
+
+    def _mock_gen(device: str = "cpu"):
+        if str(device).startswith("cuda"):
+            return _DummyCudaGen()
+        return real_gen(device=device)
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch, "Generator", _mock_gen)
+    with caplog.at_level(logging.WARNING):
+        _py2, _cpu2, cuda_tensors_1gpu = _validate_and_decode_rng_json(torch, rng_doc)
+    assert len(cuda_tensors_1gpu) == 1
+    assert any("CUDA RNG device count differs" in rec.message for rec in caplog.records)
+
+    # Important 8: use-after-close after slot lookup raises clean KeyError (HTTP 404), never TypeError
+    eng = TorchLoRAEngine(device="cpu", model_factory=_make_tiny_lora_factory(seed=13))
+    eng.create_model("m-close", "tiny/lm", TorchLoraConfig(rank=4, alpha=8))
+    slot = eng._models["m-close"]
+    eng.close_model("m-close")
+    assert slot.closed is True
+    with pytest.raises(KeyError, match="Unknown model_id"):
+        with slot.lock:
+            eng._require_open_model_locked(slot)
+
+    # Important 6: insert-lock race on duplicate model_id releases losing slot cleanly
+    base_fac = _make_tiny_lora_factory(seed=14)
+    race_engine_ref: dict[str, TorchLoRAEngine] = {}
+
+    def racing_factory(base_model: str, lora_config: TorchLoraConfig, device: str) -> Any:
+        built = base_fac(base_model, lora_config, device)
+        eng_r = race_engine_ref["engine"]
+        if "m-race" not in eng_r._models:
+            # Simulate a concurrent thread inserting m-race before this call reaches insert lock
+            eng_r._models["m-race"] = slot  # pre-occupied sentinel
+        return built
+
+    eng_race = TorchLoRAEngine(device="cpu", model_factory=racing_factory, max_models=2)
+    race_engine_ref["engine"] = eng_race
+    with pytest.raises(ServiceValidationError, match="already exists"):
+        eng_race.create_model("m-race", "tiny/lm", TorchLoraConfig(rank=4, alpha=8))
+    eng_race._models.clear()
+    eng_race.shutdown()
+    eng.shutdown()

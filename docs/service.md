@@ -2,6 +2,9 @@
 
 `nlop.service` turns `nonlocally-operator` (`nlop`) into a disaggregated, Tinker-compatible LoRA training and sampling service (`nlop-service-v1`). Your training script stays pure Python on a laptop or CPU orchestrator—owning data pipelines, renderers, LR schedules, reward evaluation, and RL loops—while `nlop-service --engine torch` executes real PyTorch/PEFT/R3/vLLM LoRA primitives inside a local GPU process or a Propagator GPU session container.
 
+> [!NOTE]
+> **Module packaging layout:** Core service types, server, transport, and `TorchLoRAEngine` live in `nlop.service`. Sibling integrations referenced in this guide live in companion packages `nlop.propagator` (PR #15: `PropagatorSessionTransport`, `PropagatorRewardBackend`, `MuxAdapterPublisher`, `GpuYieldGuard`, `nlop-submit`) and `nlop.cookbook` (PR #17: renderers, training loops, and post-training recipes).
+
 ---
 
 ## Architecture Overview
@@ -187,10 +190,12 @@ On `SIGTERM` (or `server.begin_drain()`), the server transitions to draining mod
 
 ### Runtime Safety Guarantees
 
+- **Pre-tensor vocab bounds validation:** Every `forward`, `forward_backward`, `sample`, and `compute_logprobs` call validates all input, prompt, and target token IDs against `0 <= token_id < vocab_size` (allowing `-100` ignore targets) **before** allocating tensors so malformed client requests return HTTP 400 without risking a CUDA device-side assert.
 - **Transactional gradient accumulation:** Before each `forward_backward` call, existing `param.grad` references are stashed and cleared so microbatches accumulate into clean staging buffers. If any datum yields a non-finite loss, overflowing importance ratio, R3 error, or non-finite gradient, the call rolls back to the exact pre-call accumulated gradients and raises without corrupting accumulated state.
 - **MoE Rollout Routing Replay (`CheckpointSafeR3`):** When `r3_mode="replay"`, `TorchLoRAEngine` enforces `assert_zero_lora_dropout(model)`, replays `routed_experts` during forward and non-reentrant checkpointed backward (`set_phase("backward")`), and calls `verify_bwd_empty()` to fail closed on any stack drift.
 - **Autograd-safe inference (`torch.no_grad()`):** `forward()`, `sample()`, and `compute_logprobs()` strictly use `torch.no_grad()` (never `torch.inference_mode()`).
-- **Dynamic per-step AdamW:** `optim_step()` updates `lr`, `betas`, `eps`, and `weight_decay` on every step, verifies finite gradients before stepping, clips gradient norms, checks parameter finiteness, zeroes grads, and increments `step` and `weight_version`.
+- **Dynamic per-step transactional AdamW:** `optim_step()` snapshots trainable parameters and AdamW state before stepping, updates `lr`, `betas`, `eps`, and `weight_decay`, verifies finite gradients, clips gradient norms, checks post-step parameter and optimizer-state finiteness, and rolls back bit-identically (clearing grads and preserving `step` / `weight_version`) if any non-finite value occurs.
+- **Shared-base colocated samplers & split-GPU vLLM workers:** Colocated samplers created from a training slot (`save_weights_and_get_sampling_client` / `create_sampler` for the same `base_model`) share the resident base model via reference-counted handles, storing only lightweight CPU LoRA snapshots and swapping adapter weights in-place under the model lock (restoring training weights in `try/finally`). For split-GPU rollouts, start the service with `--engine torch --vllm-url http://127.0.0.1:8000` (plus optional `--vllm-api-key-env` / `--allow-non-loopback-vllm`) or configure `TorchLoRAEngine(default_vllm_url=...)` / `create_sampler(..., vllm_url=...)`; the engine loads adapters via `/v1/load_lora_adapter`, requests `return_token_ids=True` on `/v1/completions`, verifies token/logprob alignment, and unloads adapters via `/v1/unload_lora_adapter` on `close_sampler()`.
 - **Deterministic VRAM release:** `close_model()`, `close_sampler()`, and `shutdown()` clear R3 hooks, optimizer state, and parameter gradients and invoke `gc.collect()` + `torch.cuda.empty_cache()` inside `try/finally`.
 
 ---
@@ -283,10 +288,14 @@ For online RL with untrusted code execution, theorem provers, or containerized p
 # Local CPU reference engine (zero ML deps; ideal for CI and protocol testing)
 nlop-service --uds-path /tmp/nlop-dev/service.sock --engine reference
 
-# Local GPU PyTorch engine
+# Local GPU PyTorch engine (colocated shared-base sampling)
 nlop-service --uds-path /run/nlprop/service.sock --checkpoint-dir runs/ckpts --engine torch
 
-# Submit batch workflows or inspect Propagator fleet capabilities
+# Local GPU PyTorch engine with split-GPU loopback vLLM rollout worker
+nlop-service --uds-path /run/nlprop/service.sock --checkpoint-dir runs/ckpts \
+  --engine torch --vllm-url http://127.0.0.1:8000 --vllm-api-key-env VLLM_API_KEY
+
+# Submit batch workflows or inspect Propagator fleet capabilities (provided by nlop.propagator, PR #15)
 nlop-submit fleet
 nlop-submit workflow sft_lora --image nlop-train --data-dir ./dataset
 ```

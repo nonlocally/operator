@@ -8,6 +8,13 @@ Security & systems invariants:
 - Zero heavy ML imports at module import time (``torch``, ``transformers``,
   ``peft``, ``safetensors``, ``vllm``, ``numpy``, ``PIL``, ``wandb`` are never
   loaded until a runtime engine method executes).
+- Pre-tensor token bounds validation: all input, prompt, and target token IDs
+  are checked against ``[0, vocab_size)`` before creating any PyTorch tensor so
+  out-of-range IDs return HTTP 4xx instead of triggering CUDA device-side asserts.
+- Shared resident base model for colocated samplers: creating multiple colocated
+  samplers from the same ``base_model`` reuses the active resident base model
+  via reference-counted handles and lightweight CPU LoRA snapshots swapped under
+  the model lock (preventing OOM from duplicate base-model loads).
 - Zero-pickle state checkpoints: ``save_state()`` serializes LoRA adapter
   weights into ``adapter/adapter_model.safetensors``, AdamW moment tensors into
   ``optimizer.safetensors``, and metadata/RNG into finite canonical JSON +
@@ -16,14 +23,15 @@ Security & systems invariants:
   ``create_sampler()`` verify path safety, ban symlinks/extra files, and verify
   every file's SHA-256 digest via :func:`nlop.service.checkpoints.verify_checkpoint_dir`
   BEFORE any tensor deserialization runs.
-- Transactional gradient accumulation: non-finite losses, overflowing ratios,
-  R3 errors, or non-finite gradients fail closed without mutating previously
-  accumulated gradients.
+- Transactional gradient accumulation & optimizer stepping: non-finite losses,
+  overflowing ratios, R3 errors, or non-finite gradients roll back accumulated
+  gradients; non-finite post-step parameters or optimizer updates roll back both
+  trainable parameters and AdamW state bit-identically and clear gradients.
 - ``forward()``, ``sample()``, and ``compute_logprobs()`` execute under
   ``torch.no_grad()`` (never ``torch.inference_mode()``).
 - ``close_model()``, ``close_sampler()``, and ``shutdown()`` release model,
-  optimizer, grad buffers, Python references, and CUDA cache inside
-  ``try/finally``.
+  optimizer, grad buffers, vLLM LoRA adapters, Python references, and CUDA cache
+  inside ``try/finally``.
 """
 
 from __future__ import annotations
@@ -158,6 +166,41 @@ TorchSamplerMetadata = SamplerMetadata
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_ATTN_MODULE_HINTS: tuple[str, ...] = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "qkv_proj",
+    "kv_a_proj",
+    "kv_b_proj",
+    "q_a_proj",
+    "q_b_proj",
+    "wq_",
+    "wk_",
+    "wv_",
+    "wo_",
+    "wr_",
+    "gate_attn",
+    "sink_proj",
+    "in_proj",
+    "out_proj",
+    "self_attn",
+    "attn",
+    "linear_attn",
+)
+_MLP_MODULE_HINTS: tuple[str, ...] = (
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+    "gate_up_proj",
+    "fc1",
+    "fc2",
+    "w1",
+    "w2",
+    "w3",
+    "mlp",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -210,6 +253,25 @@ def _as_strict_int(value: Any, label: str) -> int:
     return int(value)
 
 
+def _validate_token_ids_in_vocab(
+    tokens: Sequence[int],
+    vocab_size: int | None,
+    label: str,
+    *,
+    allow_ignore_index: bool = False,
+) -> None:
+    """Validate all token IDs BEFORE constructing any PyTorch tensor (prevents CUDA asserts)."""
+    for idx, tok in enumerate(tokens):
+        if allow_ignore_index and tok == -100:
+            continue
+        if tok < 0:
+            raise ServiceValidationError(f"{label}[{idx}] token ID {tok} must be non-negative")
+        if vocab_size is not None and tok >= vocab_size:
+            raise ServiceValidationError(
+                f"{label}[{idx}] token ID {tok} is out of range for vocab_size={vocab_size}"
+            )
+
+
 def _extract_attr_or_key(obj: Any, *names: str, default: Any = None) -> Any:
     if isinstance(obj, Mapping):
         for name in names:
@@ -221,6 +283,38 @@ def _extract_attr_or_key(obj: Any, *names: str, default: Any = None) -> Any:
         if val is not None:
             return val
     return default
+
+
+def _classify_lora_target(name: str) -> tuple[bool, bool]:
+    """Return ``(is_attn, is_mlp)`` heuristic classification for a module name/suffix."""
+    lower = name.lower()
+    # Inkling attention gate (`o_proj.gate_proj`) is an attention projection, not MLP.
+    if "o_proj.gate_proj" in lower or "gate_attn" in lower:
+        return True, False
+    is_attn = any(hint in lower for hint in _ATTN_MODULE_HINTS)
+    is_mlp = any(hint in lower for hint in _MLP_MODULE_HINTS)
+    return is_attn, is_mlp
+
+
+def _filter_target_modules_for_flags(
+    target_modules: Sequence[str],
+    *,
+    train_attn: bool,
+    train_mlp: bool,
+) -> list[str]:
+    if train_attn and train_mlp:
+        return list(target_modules)
+    selected: list[str] = []
+    for mod in target_modules:
+        is_attn, is_mlp = _classify_lora_target(mod)
+        if (train_attn and is_attn) or (train_mlp and is_mlp):
+            selected.append(mod)
+    if not selected:
+        raise ServiceValidationError(
+            f"No eligible LoRA target modules remain for train_attn={train_attn}, "
+            f"train_mlp={train_mlp} from candidates {list(target_modules)!r}"
+        )
+    return selected
 
 
 def _parse_lora_config(raw: Any, *, r3_mode: str) -> tuple[LoraConfig, str, str]:
@@ -256,8 +350,6 @@ def _parse_lora_config(raw: Any, *, r3_mode: str) -> tuple[LoraConfig, str, str]
         eff_r3 = "replay" if (r3_mode == "replay" or raw_r3 == "replay") else "off"
         target_preset = str(_extract_attr_or_key(raw, "target_preset", default="auto"))
         bias = str(_extract_attr_or_key(raw, "bias", default="none"))
-        if bias not in ("none", "all", "lora_only"):
-            raise ServiceValidationError(f"Unsupported lora_config.bias: {bias!r}")
         cfg = LoraConfig(
             rank=_extract_attr_or_key(raw, "rank", "r", default=16),
             alpha=_extract_attr_or_key(raw, "alpha", "lora_alpha", default=None),
@@ -272,6 +364,19 @@ def _parse_lora_config(raw: Any, *, r3_mode: str) -> tuple[LoraConfig, str, str]
     else:
         raise ServiceValidationError(f"Unsupported lora_config type: {type(raw).__name__}")
 
+    if bias != "none":
+        raise ServiceValidationError(
+            f"Unsupported lora_config.bias={bias!r}; TorchLoRAEngine only supports bias='none'"
+        )
+    if cfg.train_unembed:
+        raise ServiceValidationError(
+            "lora_config.train_unembed=True is not supported by TorchLoRAEngine; "
+            "only language attention/MLP LoRA adapters are permitted"
+        )
+    if not cfg.train_attn and not cfg.train_mlp:
+        raise ServiceValidationError(
+            "At least one of lora_config.train_attn or lora_config.train_mlp must be True"
+        )
     for mod_name in cfg.target_modules:
         lower = mod_name.lower()
         if "vision" in lower or "visual" in lower:
@@ -481,17 +586,30 @@ def _model_supports_kwarg(model: Any, kwarg: str) -> bool:
 
 
 def _infer_vocab_size(model: Any) -> int | None:
+    """Determine strict valid token upper bound from embeddings, config, and lm_head."""
+    bounds: list[int] = []
+    get_emb = getattr(model, "get_input_embeddings", None)
+    if callable(get_emb):
+        with contextlib.suppress(Exception):
+            emb = get_emb()
+            num_emb = getattr(emb, "num_embeddings", None)
+            if isinstance(num_emb, int) and not isinstance(num_emb, bool) and num_emb > 0:
+                bounds.append(num_emb)
+    direct_emb = getattr(model, "embed", None)
+    num_emb_direct = getattr(direct_emb, "num_embeddings", None)
+    if isinstance(num_emb_direct, int) and not isinstance(num_emb_direct, bool) and num_emb_direct > 0:
+        bounds.append(num_emb_direct)
     cfg = getattr(model, "config", None)
     if cfg is not None:
         for obj in (getattr(cfg, "text_config", None), cfg):
             vs = getattr(obj, "vocab_size", None)
             if isinstance(vs, int) and not isinstance(vs, bool) and vs > 0:
-                return vs
+                bounds.append(vs)
     lm_head = getattr(model, "lm_head", None)
     out_f = getattr(lm_head, "out_features", None)
     if isinstance(out_f, int) and not isinstance(out_f, bool) and out_f > 0:
-        return out_f
-    return None
+        bounds.append(out_f)
+    return min(bounds) if bounds else None
 
 
 def _extract_logits(outputs: Any) -> Any:
@@ -544,7 +662,12 @@ def _validate_and_decode_rng_json(
     torch: Any,
     rng_doc: Mapping[str, Any],
 ) -> tuple[tuple[Any, ...], Any, list[Any]]:
-    """Validate RNG JSON on disposable generators BEFORE mutating global RNG state."""
+    """Validate RNG JSON on disposable generators BEFORE mutating global RNG state.
+
+    When visible CUDA device count differs from checkpoint CUDA RNG count, logs
+    a warning and restores only the active/available devices rather than crashing
+    resume across different GPU topologies.
+    """
     try:
         py_state = tuple_tree(rng_doc["python"])
         random.Random().setstate(py_state)
@@ -555,25 +678,58 @@ def _validate_and_decode_rng_json(
         raw_cuda = rng_doc.get("torch_cuda_b64", [])
         if not isinstance(raw_cuda, list):
             raise ValueError("torch_cuda_b64 must be a list")
-        cuda_tensors: list[Any] = []
+        decoded_cuda: list[Any] = []
+        for b64_item in raw_cuda:
+            c_raw = base64.b64decode(str(b64_item).encode("ascii"), validate=True)
+            decoded_cuda.append(torch.tensor(list(c_raw), dtype=torch.uint8))
+
         cuda_count = (
             torch.cuda.device_count()
             if (torch.cuda.is_available() and torch.cuda.is_initialized())
             else 0
         )
-        if raw_cuda and len(raw_cuda) != cuda_count:
-            raise ValueError(
-                f"CUDA RNG device count mismatch: checkpoint has {len(raw_cuda)}, "
-                f"live has {cuda_count}"
+        if decoded_cuda and len(decoded_cuda) != cuda_count:
+            _LOGGER.warning(
+                "CUDA RNG device count differs (checkpoint=%d, visible=%d); "
+                "restoring %d active device(s)",
+                len(decoded_cuda),
+                cuda_count,
+                min(len(decoded_cuda), cuda_count),
             )
-        for dev_idx, b64_item in enumerate(raw_cuda):
-            c_raw = base64.b64decode(str(b64_item).encode("ascii"), validate=True)
-            c_tensor = torch.tensor(list(c_raw), dtype=torch.uint8)
+        restore_count = min(len(decoded_cuda), cuda_count)
+        cuda_tensors: list[Any] = []
+        for dev_idx in range(restore_count):
+            c_tensor = decoded_cuda[dev_idx]
             torch.Generator(device=f"cuda:{dev_idx}").set_state(c_tensor)
             cuda_tensors.append(c_tensor)
     except Exception as exc:
         raise CheckpointIntegrityError(f"Invalid or incompatible RNG state: {exc}") from exc
     return py_state, cpu_tensor, cuda_tensors
+
+
+def _snapshot_optimizer_state_cpu(torch: Any, optimizer: Any) -> dict[str, Any]:
+    """Deep-copy optimizer state dict with all tensors cloned to CPU for rollback safety."""
+    sd = optimizer.state_dict()
+    cloned_state: dict[Any, dict[str, Any]] = {}
+    for pid, pstate in sd.get("state", {}).items():
+        cloned_state[pid] = {
+            k: (v.detach().cpu().clone() if isinstance(v, torch.Tensor) else copy.deepcopy(v))
+            for k, v in pstate.items()
+        }
+    return {
+        "state": cloned_state,
+        "param_groups": copy.deepcopy(sd.get("param_groups", [])),
+    }
+
+
+def _optimizer_state_is_finite(torch: Any, optimizer: Any) -> str | None:
+    """Return offending state key if any optimizer state tensor is non-finite, else None."""
+    for idx, pstate in optimizer.state.items():
+        for key, val in pstate.items():
+            if isinstance(val, torch.Tensor) and val.is_floating_point():
+                if not bool(torch.isfinite(val).all()):
+                    return f"optimizer.state[{idx}].{key}"
+    return None
 
 
 def _serialize_optimizer_safetensors(
@@ -684,6 +840,27 @@ def _deserialize_optimizer_safetensors(
     return {"state": reconstructed_state, "param_groups": reconstructed_groups}
 
 
+def _snapshot_adapter_cpu(
+    model: Any,
+    trainable_params: Sequence[tuple[str, Any]],
+) -> dict[str, Any]:
+    """Snapshot current adapter weights as lightweight contiguous CPU tensors."""
+    peft_configs = getattr(model, "peft_config", None)
+    if isinstance(peft_configs, Mapping) and peft_configs:
+        import peft
+
+        adapter_name = next(iter(peft_configs))
+        raw_sd = peft.get_peft_model_state_dict(model, adapter_name=adapter_name)
+        return {
+            str(name): tensor.detach().cpu().contiguous().clone()
+            for name, tensor in raw_sd.items()
+        }
+    return {
+        str(name): param.detach().cpu().contiguous().clone()
+        for name, param in trainable_params
+    }
+
+
 def _extract_adapter_state_and_config(
     model: Any,
     trainable_params: Sequence[tuple[str, Any]],
@@ -713,7 +890,9 @@ def _extract_adapter_state_and_config(
     inferred_targets = sorted(
         {name.rsplit(".lora_", 1)[0] if ".lora_" in name else name for name in adapter_sd}
     )
-    alpha_val = float(lora_config.alpha) if lora_config.alpha is not None else float(2 * lora_config.rank)
+    alpha_val = (
+        float(lora_config.alpha) if lora_config.alpha is not None else float(2 * lora_config.rank)
+    )
     cfg = {
         "peft_type": "LORA",
         "r": int(lora_config.rank),
@@ -729,6 +908,26 @@ def _extract_adapter_state_and_config(
         "custom_factory": True,
     }
     return adapter_sd, cfg, False
+
+
+def _adapter_shapes_match_model(
+    model: Any,
+    trainable_params: Sequence[tuple[str, Any]],
+    loaded_tensors: Mapping[str, Any],
+) -> bool:
+    peft_configs = getattr(model, "peft_config", None)
+    if isinstance(peft_configs, Mapping) and peft_configs:
+        import peft
+
+        adapter_name = next(iter(peft_configs))
+        current = peft.get_peft_model_state_dict(model, adapter_name=adapter_name)
+        return set(loaded_tensors) == set(current) and all(
+            tensor.shape == current[key].shape for key, tensor in loaded_tensors.items()
+        )
+    named = dict(trainable_params)
+    return set(loaded_tensors) == set(named) and all(
+        tensor.shape == named[key].shape for key, tensor in loaded_tensors.items()
+    )
 
 
 def _apply_verified_adapter_weights(
@@ -772,8 +971,29 @@ def _apply_verified_adapter_weights(
 
 
 # ---------------------------------------------------------------------------
-# Internal model & sampler slots
+# Reference-counted resident base model handle & model/sampler slots
 # ---------------------------------------------------------------------------
+
+
+@dataclass
+class _SharedModelHandle:
+    """Reference-counted resident base model shared across a trainer and colocated samplers."""
+
+    base_model: str
+    device: str
+    model: Any
+    tokenizer: Any
+    trainable_params: list[tuple[str, Any]]
+    family: ModelFamilyAdapter | None
+    moe_layout: MoERoutingLayout | None
+    r3: CheckpointSafeR3 | None
+    vocab_size: int | None
+    is_custom_factory: bool
+    lora_alpha: float | None = None
+    router_predicate: Callable[[str, Any], bool] | None = None
+    lock: threading.RLock = field(default_factory=threading.RLock)
+    refcount: int = 1
+    destroyed: bool = False
 
 
 @dataclass
@@ -781,27 +1001,56 @@ class _TorchModelSlot:
     model_id: str
     base_model: str
     model_family_name: str
-    family: ModelFamilyAdapter | None
-    moe_layout: MoERoutingLayout | None
     r3_mode: str
-    r3: CheckpointSafeR3 | None
     lora_config: LoraConfig
     lora_bias: str
-    device: str
-    model: Any
-    tokenizer: Any
+    handle: _SharedModelHandle | None
     optimizer: Any
-    trainable_params: list[tuple[str, Any]]
     gradient_checkpointing_active: bool
-    is_custom_factory: bool
-    vocab_size: int | None = None
     step: int = 0
     weight_version: int = 0
     accumulated_microbatches: int = 0
     has_pending_grads: bool = False
     sampler_snapshot_count: int = 0
+    closed: bool = False
     created_at: float = field(default_factory=time.time)
     lock: threading.RLock = field(default_factory=threading.RLock)
+
+    @property
+    def device(self) -> str:
+        return self.handle.device if self.handle is not None else "cpu"
+
+    @property
+    def model(self) -> Any:
+        return self.handle.model if self.handle is not None else None
+
+    @property
+    def tokenizer(self) -> Any:
+        return self.handle.tokenizer if self.handle is not None else None
+
+    @property
+    def trainable_params(self) -> list[tuple[str, Any]]:
+        return self.handle.trainable_params if self.handle is not None else []
+
+    @property
+    def family(self) -> ModelFamilyAdapter | None:
+        return self.handle.family if self.handle is not None else None
+
+    @property
+    def moe_layout(self) -> MoERoutingLayout | None:
+        return self.handle.moe_layout if self.handle is not None else None
+
+    @property
+    def r3(self) -> CheckpointSafeR3 | None:
+        return self.handle.r3 if self.handle is not None else None
+
+    @property
+    def vocab_size(self) -> int | None:
+        return self.handle.vocab_size if self.handle is not None else None
+
+    @property
+    def is_custom_factory(self) -> bool:
+        return self.handle.is_custom_factory if self.handle is not None else False
 
 
 @dataclass
@@ -811,11 +1060,10 @@ class _TorchSamplerSlot:
     adapter_dir: str | None
     mode: Literal["colocated", "vllm_http"]
     device: str
-    model: Any = None
-    tokenizer: Any = None
-    family: ModelFamilyAdapter | None = None
-    moe_layout: MoERoutingLayout | None = None
-    r3: CheckpointSafeR3 | None = None
+    handle: _SharedModelHandle | None = None
+    adapter_cpu_state: dict[str, Any] | None = None
+    use_disable_adapter: bool = False
+    vocab_size: int | None = None
     model_id: str | None = None
     checkpoint_uri: str | None = None
     weight_version: int = 0
@@ -824,6 +1072,8 @@ class _TorchSamplerSlot:
     vllm_api_key: str | None = None
     vllm_timeout_s: float = 300.0
     vllm_model_name: str | None = None
+    vllm_adapter_loaded: bool = False
+    closed: bool = False
     created_at: float = field(default_factory=time.time)
     lock: threading.RLock = field(default_factory=threading.RLock)
 
@@ -844,7 +1094,9 @@ class TorchLoRAEngine:
       ``dr_grpo``, ``cispo``, and ``dpo``.
     - Zero-pickle ``.safetensors`` + JSON ``nlop-checkpoint-v1`` state checkpoints
       with pre-load SHA-256 verification.
-    - Colocated HF sampling AND external loopback vLLM worker sampling.
+    - Shared-base colocated sampling (near-zero extra VRAM per sampler) AND
+      external loopback vLLM worker sampling (with ``/v1/load_lora_adapter`` and
+      ``/v1/unload_lora_adapter`` lifecycle).
     """
 
     def __init__(
@@ -855,6 +1107,9 @@ class TorchLoRAEngine:
         model_factory: Callable[[str, LoraConfig, str], Any] | None = None,
         gradient_checkpointing: bool | None = None,
         completion_only_logits: Literal["auto", "on", "off"] = "auto",
+        default_vllm_url: str | None = None,
+        allow_non_loopback_vllm: bool = False,
+        vllm_api_key: str | None = None,
         vllm_http_transport: Callable[..., tuple[int, bytes]] | None = None,
         router_predicate: Callable[[str, Any], bool] | None = None,
         max_models: int = 8,
@@ -868,11 +1123,23 @@ class TorchLoRAEngine:
             raise ServiceValidationError(
                 f"Unsupported completion_only_logits mode: {completion_only_logits!r}"
             )
+        if default_vllm_url is not None:
+            parsed = urllib.parse.urlparse(default_vllm_url)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                raise ServiceValidationError(f"Invalid default_vllm_url: {default_vllm_url!r}")
+            if not allow_non_loopback_vllm and not is_loopback_host(parsed.hostname):
+                raise ServiceValidationError(
+                    f"Refusing non-loopback default_vllm_url {default_vllm_url!r} "
+                    "without allow_non_loopback_vllm=True"
+                )
         self._configured_device = device
         self._dtype_name = dtype
         self._model_factory = model_factory
         self._gradient_checkpointing_opt = gradient_checkpointing
         self._completion_only_logits = completion_only_logits
+        self._default_vllm_url = default_vllm_url.rstrip("/") if default_vllm_url else None
+        self._allow_non_loopback_vllm = bool(allow_non_loopback_vllm)
+        self._default_vllm_api_key = vllm_api_key
         self._vllm_http_transport = vllm_http_transport or _default_vllm_http_transport
         self._router_predicate = router_predicate
         self._max_models = _validate_positive_int(max_models, "max_models")
@@ -956,6 +1223,7 @@ class TorchLoRAEngine:
                 "bf16_supported": bf16_supported,
                 "supports_vllm_export": True,
                 "supports_vllm_sampler": True,
+                "default_vllm_url_configured": self._default_vllm_url is not None,
                 "supported_model_families": list(MODEL_FAMILIES),
                 "checkpoint_format": "safetensors",
             },
@@ -970,7 +1238,7 @@ class TorchLoRAEngine:
             if self._closed:
                 raise ServiceUnavailableError("TorchLoRAEngine has been shut down")
             slot = self._models.get(model_id)
-            if slot is None:
+            if slot is None or slot.closed:
                 raise KeyError(f"Unknown model_id: {model_id!r}")
             return slot
 
@@ -979,9 +1247,56 @@ class TorchLoRAEngine:
             if self._closed:
                 raise ServiceUnavailableError("TorchLoRAEngine has been shut down")
             slot = self._samplers.get(sampler_id)
-            if slot is None:
+            if slot is None or slot.closed:
                 raise KeyError(f"Unknown sampler_id: {sampler_id!r}")
             return slot
+
+    def _require_open_model_locked(self, slot: _TorchModelSlot) -> _SharedModelHandle:
+        if slot.closed or slot.handle is None or slot.handle.destroyed:
+            raise KeyError(f"Unknown model_id: {slot.model_id!r}")
+        return slot.handle
+
+    def _require_open_sampler_locked(self, slot: _TorchSamplerSlot) -> None:
+        if slot.closed:
+            raise KeyError(f"Unknown sampler_id: {slot.sampler_id!r}")
+        if slot.mode == "colocated" and (slot.handle is None or slot.handle.destroyed):
+            raise KeyError(f"Unknown sampler_id: {slot.sampler_id!r}")
+
+    def _destroy_handle(self, handle: _SharedModelHandle) -> None:
+        """Destroy a resident model handle once its refcount reaches zero (caller holds handle.lock)."""
+        try:
+            handle.destroyed = True
+            if handle.r3 is not None:
+                with contextlib.suppress(Exception):
+                    handle.r3.remove()
+            if handle.model is not None:
+                with contextlib.suppress(Exception):
+                    for param in handle.model.parameters():
+                        param.grad = None
+        finally:
+            handle.r3 = None
+            handle.trainable_params = []
+            handle.model = None
+            handle.tokenizer = None
+            gc.collect()
+            torch_mod = sys.modules.get("torch")
+            if torch_mod is not None and torch_mod.cuda.is_available():
+                with contextlib.suppress(Exception):
+                    torch_mod.cuda.empty_cache()
+
+    def _decref_and_maybe_destroy_handle(self, handle: _SharedModelHandle) -> None:
+        """Decrement handle refcount under self._lock and destroy when zero (caller holds handle.lock)."""
+        with self._lock:
+            handle.refcount -= 1
+            should_destroy = handle.refcount <= 0
+        if should_destroy:
+            self._destroy_handle(handle)
+        else:
+            gc.collect()
+            torch_mod = sys.modules.get("torch")
+            if torch_mod is not None and torch_mod.cuda.is_available():
+                with contextlib.suppress(Exception):
+                    torch_mod.cuda.empty_cache()
 
     # ------------------------------------------------------------------
     # Model lifecycle: create_model / close_model
@@ -1158,48 +1473,75 @@ class TorchLoRAEngine:
             r3_mode="replay" if effective_r3_mode == "replay" else "off",
         )
 
-        slot = _TorchModelSlot(
-            model_id=model_id,
+        handle = _SharedModelHandle(
             base_model=base_model,
-            model_family_name=family.name if family is not None else model_family,
+            device=device,
+            model=model,
+            tokenizer=tokenizer,
+            trainable_params=trainable_params,
             family=family,
             moe_layout=(
                 moe_layout
                 if moe_layout is not None
                 else (family.build_moe_layout(getattr(model, "config", None)) if family else None)
             ),
-            r3_mode=effective_r3_mode,
             r3=r3,
-            lora_config=final_lora,
-            lora_bias=lora_bias,
-            device=device,
-            model=model,
-            tokenizer=tokenizer,
-            optimizer=optimizer,
-            trainable_params=trainable_params,
-            gradient_checkpointing_active=use_gc,
-            is_custom_factory=is_custom_factory,
             vocab_size=_infer_vocab_size(model),
+            is_custom_factory=is_custom_factory,
+            lora_alpha=(
+                float(parsed_lora.alpha)
+                if parsed_lora.alpha is not None
+                else float(2 * parsed_lora.rank)
+            ),
+            router_predicate=router_pred,
+            refcount=1,
         )
 
+        slot = _TorchModelSlot(
+            model_id=model_id,
+            base_model=base_model,
+            model_family_name=family.name if family is not None else model_family,
+            r3_mode=effective_r3_mode,
+            lora_config=final_lora,
+            lora_bias=lora_bias,
+            handle=handle,
+            optimizer=optimizer,
+            gradient_checkpointing_active=use_gc,
+            lock=handle.lock,
+        )
+
+        # Atomic re-check of closed, duplicate model_id, and max_models under insert lock.
+        insert_error: Exception | None = None
         with self._lock:
-            if model_id in self._models:
-                self._release_model_slot(slot)
-                raise ServiceValidationError(f"model_id already exists: {model_id!r}")
-            self._models[model_id] = slot
+            if self._closed:
+                insert_error = ServiceUnavailableError("TorchLoRAEngine has been shut down")
+            elif model_id in self._models:
+                insert_error = ServiceValidationError(f"model_id already exists: {model_id!r}")
+            elif len(self._models) >= self._max_models:
+                insert_error = ServiceUnavailableError(
+                    f"Maximum active models reached ({self._max_models}); close a model first"
+                )
+            else:
+                self._models[model_id] = slot
+        if insert_error is not None:
+            self._release_model_slot(slot)
+            raise insert_error
 
         if init_checkpoint_dir is not None:
             try:
                 verified_manifest, _, _ = verify_checkpoint_directory(init_checkpoint_dir)
+                ckpt_kind = str(verified_manifest.get("kind", "state"))
                 has_opt = "optimizer.safetensors" in verified_manifest.get("files", {})
-                return self.load_state(
+                return self._load_state_internal(
                     model_id,
                     init_checkpoint_dir,
                     manifest=verified_manifest,
                     load_optimizer=has_opt,
+                    expected_kind=ckpt_kind if ckpt_kind in ("state", "sampler_weights") else "state",
                 )
             except BaseException:
-                self.close_model(model_id)
+                with contextlib.suppress(KeyError):
+                    self.close_model(model_id)
                 raise
 
         return self._build_model_metadata(slot)
@@ -1280,16 +1622,23 @@ class TorchLoRAEngine:
                 if target_preset == "auto" and family is not None
                 else target_preset
             )
-            target_modules, _ = select_lora_target_modules(base, preset=preset, config=config)
+            selected_targets, _ = select_lora_target_modules(base, preset=preset, config=config)
+            target_modules = _filter_target_modules_for_flags(
+                selected_targets,
+                train_attn=lora_config.train_attn,
+                train_mlp=lora_config.train_mlp,
+            )
 
-        alpha_val = (
+        alpha_raw = (
             float(lora_config.alpha)
             if lora_config.alpha is not None
             else float(2 * lora_config.rank)
         )
+        # Preserve exact float alpha without rounding fractional values like 0.5 or 1.5.
+        peft_alpha: int | float = int(alpha_raw) if alpha_raw.is_integer() else alpha_raw
         peft_cfg = PeftLoraConfig(
             r=int(lora_config.rank),
-            lora_alpha=int(round(alpha_val)),
+            lora_alpha=peft_alpha,
             lora_dropout=float(lora_config.dropout),
             target_modules=target_modules,
             bias=lora_bias,
@@ -1336,46 +1685,73 @@ class TorchLoRAEngine:
 
     def _release_model_slot(self, slot: _TorchModelSlot) -> None:
         with slot.lock:
+            if slot.closed:
+                return
+            slot.closed = True
+            handle = slot.handle
             try:
-                if slot.r3 is not None:
-                    with contextlib.suppress(Exception):
-                        slot.r3.remove()
                 if slot.optimizer is not None:
                     with contextlib.suppress(Exception):
                         slot.optimizer.zero_grad(set_to_none=True)
                     with contextlib.suppress(Exception):
                         slot.optimizer.state.clear()
-                if slot.model is not None:
+                if handle is not None and handle.model is not None:
                     with contextlib.suppress(Exception):
-                        for param in slot.model.parameters():
+                        for param in handle.model.parameters():
                             param.grad = None
             finally:
-                slot.r3 = None
                 slot.optimizer = None
-                slot.trainable_params = []
-                slot.model = None
-                slot.tokenizer = None
-                gc.collect()
-                torch_mod = sys.modules.get("torch")
-                if torch_mod is not None and torch_mod.cuda.is_available():
-                    with contextlib.suppress(Exception):
-                        torch_mod.cuda.empty_cache()
+                slot.handle = None
+                if handle is not None:
+                    self._decref_and_maybe_destroy_handle(handle)
+                else:
+                    gc.collect()
+                    torch_mod = sys.modules.get("torch")
+                    if torch_mod is not None and torch_mod.cuda.is_available():
+                        with contextlib.suppress(Exception):
+                            torch_mod.cuda.empty_cache()
 
     def _release_sampler_slot(self, slot: _TorchSamplerSlot) -> None:
         with slot.lock:
+            if slot.closed:
+                return
+            slot.closed = True
+            handle = slot.handle
             try:
-                if slot.r3 is not None:
-                    with contextlib.suppress(Exception):
-                        slot.r3.remove()
+                if (
+                    slot.mode == "vllm_http"
+                    and slot.vllm_adapter_loaded
+                    and slot.vllm_url is not None
+                ):
+                    try:
+                        self._vllm_post_json(
+                            slot.vllm_url,
+                            "/v1/unload_lora_adapter",
+                            {"lora_name": slot.sampler_id},
+                            api_key=slot.vllm_api_key,
+                            timeout=min(slot.vllm_timeout_s, 30.0),
+                        )
+                    except Exception as exc:
+                        _LOGGER.warning(
+                            "Failed to unload vLLM LoRA adapter %s: %s",
+                            slot.sampler_id,
+                            redact_secrets(
+                                str(exc),
+                                extra_secrets=(slot.vllm_api_key,) if slot.vllm_api_key else (),
+                            ),
+                        )
             finally:
-                slot.r3 = None
-                slot.model = None
-                slot.tokenizer = None
-                gc.collect()
-                torch_mod = sys.modules.get("torch")
-                if torch_mod is not None and torch_mod.cuda.is_available():
-                    with contextlib.suppress(Exception):
-                        torch_mod.cuda.empty_cache()
+                slot.vllm_adapter_loaded = False
+                slot.adapter_cpu_state = None
+                slot.handle = None
+                if handle is not None:
+                    self._decref_and_maybe_destroy_handle(handle)
+                else:
+                    gc.collect()
+                    torch_mod = sys.modules.get("torch")
+                    if torch_mod is not None and torch_mod.cuda.is_available():
+                        with contextlib.suppress(Exception):
+                            torch_mod.cuda.empty_cache()
 
     def close_model(self, model_id: str) -> None:
         with self._lock:
@@ -1399,10 +1775,10 @@ class TorchLoRAEngine:
             self._models.clear()
             self._samplers.clear()
         try:
-            for slot in models:
-                self._release_model_slot(slot)
             for sslot in samplers:
                 self._release_sampler_slot(sslot)
+            for slot in models:
+                self._release_model_slot(slot)
         finally:
             gc.collect()
             torch_mod = sys.modules.get("torch")
@@ -1424,9 +1800,10 @@ class TorchLoRAEngine:
         slot = self._get_model_slot(model_id)
         torch = _require_torch()
         with slot.lock:
-            was_training = bool(getattr(slot.model, "training", False))
-            if hasattr(slot.model, "eval"):
-                slot.model.eval()
+            handle = self._require_open_model_locked(slot)
+            was_training = bool(getattr(handle.model, "training", False))
+            if hasattr(handle.model, "eval"):
+                handle.model.eval()
             try:
                 # Strictly torch.no_grad(), never torch.inference_mode().
                 with torch.no_grad():
@@ -1439,8 +1816,8 @@ class TorchLoRAEngine:
                         backward=False,
                     )
             finally:
-                if was_training and hasattr(slot.model, "train"):
-                    slot.model.train()
+                if was_training and hasattr(handle.model, "train"):
+                    handle.model.train()
 
     def forward_backward(
         self,
@@ -1452,17 +1829,18 @@ class TorchLoRAEngine:
         slot = self._get_model_slot(model_id)
         torch = _require_torch()
         with slot.lock:
+            handle = self._require_open_model_locked(slot)
             if slot.r3_mode == "replay" or slot.gradient_checkpointing_active:
-                assert_zero_lora_dropout(slot.model)
+                assert_zero_lora_dropout(handle.model)
 
-            was_training = bool(getattr(slot.model, "training", False))
-            if hasattr(slot.model, "train"):
-                slot.model.train()
+            was_training = bool(getattr(handle.model, "training", False))
+            if hasattr(handle.model, "train"):
+                handle.model.train()
 
             # Snapshot existing accumulated grads by reference (zero copy) and clear
             # param.grad so this call executes transactionally.
-            saved_grads = [param.grad for _, param in slot.trainable_params]
-            for _, param in slot.trainable_params:
+            saved_grads = [param.grad for _, param in handle.trainable_params]
+            for _, param in handle.trainable_params:
                 param.grad = None
 
             try:
@@ -1474,21 +1852,21 @@ class TorchLoRAEngine:
                     loss_fn_config=loss_fn_config,
                     backward=True,
                 )
-                for pname, param in slot.trainable_params:
+                for pname, param in handle.trainable_params:
                     if param.grad is not None and not bool(torch.isfinite(param.grad).all()):
                         raise ServiceValidationError(
                             f"Non-finite gradient detected on parameter {pname!r}; aborting batch"
                         )
             except BaseException:
                 # Roll back to exact pre-call accumulated gradients on ANY error.
-                for (_, param), prev in zip(slot.trainable_params, saved_grads, strict=True):
+                for (_, param), prev in zip(handle.trainable_params, saved_grads, strict=True):
                     param.grad = prev
                 raise
             finally:
-                if not was_training and hasattr(slot.model, "eval"):
-                    slot.model.eval()
+                if not was_training and hasattr(handle.model, "eval"):
+                    handle.model.eval()
 
-            for (_, param), prev in zip(slot.trainable_params, saved_grads, strict=True):
+            for (_, param), prev in zip(handle.trainable_params, saved_grads, strict=True):
                 if prev is not None:
                     if param.grad is None:
                         param.grad = prev
@@ -1496,7 +1874,7 @@ class TorchLoRAEngine:
                         param.grad = prev.add(param.grad)
 
             slot.accumulated_microbatches += len(datums)
-            slot.has_pending_grads = any(p.grad is not None for _, p in slot.trainable_params)
+            slot.has_pending_grads = any(p.grad is not None for _, p in handle.trainable_params)
             return result
 
     def _prepare_datum_tensors(
@@ -1512,6 +1890,9 @@ class TorchLoRAEngine:
             raise ServiceValidationError(
                 f"Input length {seq_len} exceeds max_sequence_length={self._max_sequence_length}"
             )
+        _validate_token_ids_in_vocab(
+            input_tokens, slot.vocab_size, "model_input", allow_ignore_index=False
+        )
 
         target_info = _extract_tensor_field(lfi, "target_tokens")
         if target_info is None:
@@ -1523,6 +1904,9 @@ class TorchLoRAEngine:
             )
         if any(t < -100 or (-100 < t < 0) for t in raw_targets):
             raise ServiceValidationError("target_tokens must be >= 0 or -100 (ignore index)")
+        _validate_token_ids_in_vocab(
+            raw_targets, slot.vocab_size, "target_tokens", allow_ignore_index=True
+        )
 
         weights_info = _extract_tensor_field(lfi, "weights")
         if weights_info is None:
@@ -1586,10 +1970,15 @@ class TorchLoRAEngine:
         r3_snapshot = self._resolve_r3_snapshot(slot, routed_raw)
 
         pref_sign: float | None = None
-        pref_info = _extract_tensor_field(lfi, "preference_sign")
-        if pref_info is not None and pref_info[0]:
-            pref_sign = _validate_finite_float(pref_info[0][0], "preference_sign")
-        else:
+        for sign_key in ("preference_sign", "dpo_sign"):
+            sign_info = _extract_tensor_field(lfi, sign_key)
+            if sign_info is not None and sign_info[0]:
+                val = _validate_finite_float(sign_info[0][0], sign_key)
+                if val == 0.0:
+                    raise ServiceValidationError(f"{sign_key} must be non-zero (+1 or -1)")
+                pref_sign = 1.0 if val > 0.0 else -1.0
+                break
+        if pref_sign is None:
             chosen_info = _extract_tensor_field(lfi, "is_chosen")
             if chosen_info is not None and chosen_info[0]:
                 pref_sign = 1.0 if float(chosen_info[0][0]) > 0.0 else -1.0
@@ -1724,6 +2113,12 @@ class TorchLoRAEngine:
         temperature: float = 1.0,
     ) -> tuple[Any, Any]:
         """Compute per-position ``(lp_temp, lp_t1)`` of shape ``[L]`` in float32."""
+        _validate_token_ids_in_vocab(
+            input_tokens, slot.vocab_size, "model_input", allow_ignore_index=False
+        )
+        _validate_token_ids_in_vocab(
+            target_tokens, slot.vocab_size, "target_tokens", allow_ignore_index=True
+        )
         seq_len = len(input_tokens)
         input_ids = torch.tensor([list(input_tokens)], dtype=torch.long, device=slot.device)
         attention_mask = torch.ones((1, seq_len), dtype=torch.long, device=slot.device)
@@ -1766,11 +2161,7 @@ class TorchLoRAEngine:
             raise ServiceValidationError("Model forward produced non-finite logits")
 
         safe_targets = [0 if t == -100 else t for t in target_tokens]
-        if any(t >= vocab_size for t in safe_targets):
-            bad_tok = max(safe_targets)
-            raise ServiceValidationError(
-                f"target token {bad_tok} is out of bounds for vocab_size={vocab_size}"
-            )
+        _validate_token_ids_in_vocab(safe_targets, vocab_size, "target_tokens")
         target_t = torch.tensor(safe_targets, dtype=torch.long, device=logits_2d.device)
 
         if use_ltk and int(logits_2d.shape[0]) == keep:
@@ -2157,20 +2548,28 @@ class TorchLoRAEngine:
             idx_a = 2 * pair_idx
             idx_b = idx_a + 1
             a, b = prepared[idx_a], prepared[idx_b]
-            if (
-                a["pref_sign"] is not None
-                and b["pref_sign"] is not None
-                and (a["pref_sign"] * b["pref_sign"] >= 0.0)
-            ):
-                raise ServiceValidationError(
-                    "DPO pair preference signs must be opposite (+1 chosen, -1 rejected)"
-                )
-            if a["pref_sign"] is not None and a["pref_sign"] < 0.0:
-                chosen_idx, rejected_idx = idx_b, idx_a
-                chosen, rejected = b, a
+            sa, sb = a["pref_sign"], b["pref_sign"]
+            if sa is not None and sb is not None:
+                if sa * sb >= 0.0:
+                    raise ServiceValidationError(
+                        "DPO pair preference signs must be opposite (+1 chosen, -1 rejected)"
+                    )
+                if sa > 0.0:
+                    chosen_idx, rejected_idx, chosen, rejected = idx_a, idx_b, a, b
+                else:
+                    chosen_idx, rejected_idx, chosen, rejected = idx_b, idx_a, b, a
+            elif sa is not None:
+                if sa > 0.0:
+                    chosen_idx, rejected_idx, chosen, rejected = idx_a, idx_b, a, b
+                else:
+                    chosen_idx, rejected_idx, chosen, rejected = idx_b, idx_a, b, a
+            elif sb is not None:
+                if sb > 0.0:
+                    chosen_idx, rejected_idx, chosen, rejected = idx_b, idx_a, b, a
+                else:
+                    chosen_idx, rejected_idx, chosen, rejected = idx_a, idx_b, a, b
             else:
-                chosen_idx, rejected_idx = idx_a, idx_b
-                chosen, rejected = a, b
+                chosen_idx, rejected_idx, chosen, rejected = idx_a, idx_b, a, b
 
             def _ref_score(item: dict[str, Any]) -> float:
                 ref_vals = (
@@ -2345,7 +2744,7 @@ class TorchLoRAEngine:
                 slot.r3.stop()
 
     # ------------------------------------------------------------------
-    # Optimizer step with dynamic AdamW hyperparams
+    # Optimizer step with dynamic AdamW hyperparams & transactional rollback
     # ------------------------------------------------------------------
 
     def optim_step(
@@ -2358,14 +2757,11 @@ class TorchLoRAEngine:
         torch = _require_torch()
 
         with slot.lock:
-            for group in slot.optimizer.param_groups:
-                group["lr"] = parsed.learning_rate
-                group["betas"] = (parsed.beta1, parsed.beta2)
-                group["eps"] = parsed.eps
-                group["weight_decay"] = parsed.weight_decay
+            handle = self._require_open_model_locked(slot)
 
+            # Check finite gradients BEFORE modifying params or optimizer state.
             grad_params: list[Any] = []
-            for pname, param in slot.trainable_params:
+            for pname, param in handle.trainable_params:
                 if param.grad is not None:
                     if not bool(torch.isfinite(param.grad).all()):
                         raise ServiceValidationError(
@@ -2373,33 +2769,78 @@ class TorchLoRAEngine:
                         )
                     grad_params.append(param)
 
+            # Snapshot trainable parameters & optimizer state on CPU so any non-finite
+            # post-step update (e.g. huge LR overflow) rolls back bit-identically.
+            saved_params = [param.detach().cpu().clone() for _, param in handle.trainable_params]
+            saved_opt_state = _snapshot_optimizer_state_cpu(torch, slot.optimizer)
+
+            for group in slot.optimizer.param_groups:
+                group["lr"] = parsed.learning_rate
+                group["betas"] = (parsed.beta1, parsed.beta2)
+                group["eps"] = parsed.eps
+                group["weight_decay"] = parsed.weight_decay
+
             grad_norm = 0.0
             clipped = False
-            if grad_params:
-                if parsed.grad_clip_norm is not None and parsed.grad_clip_norm > 0.0:
-                    norm_tensor = torch.nn.utils.clip_grad_norm_(
-                        grad_params,
-                        parsed.grad_clip_norm,
-                        error_if_nonfinite=True,
-                    )
-                    grad_norm = float(norm_tensor.detach().cpu().item())
-                    clipped = grad_norm > parsed.grad_clip_norm
-                else:
-                    sq_sum = sum(
-                        float(p.grad.detach().float().square().sum().cpu().item())
-                        for p in grad_params
-                    )
-                    grad_norm = math.sqrt(sq_sum)
-                    if not math.isfinite(grad_norm):
-                        raise ServiceValidationError("Refusing optim_step: non-finite grad norm")
+            try:
+                if grad_params:
+                    if parsed.grad_clip_norm is not None and parsed.grad_clip_norm > 0.0:
+                        norm_tensor = torch.nn.utils.clip_grad_norm_(
+                            grad_params,
+                            parsed.grad_clip_norm,
+                            error_if_nonfinite=True,
+                        )
+                        grad_norm = float(norm_tensor.detach().cpu().item())
+                        clipped = grad_norm > parsed.grad_clip_norm
+                    else:
+                        sq_sum = sum(
+                            float(p.grad.detach().float().square().sum().cpu().item())
+                            for p in grad_params
+                        )
+                        grad_norm = math.sqrt(sq_sum)
+                        if not math.isfinite(grad_norm):
+                            raise ServiceValidationError(
+                                "Refusing optim_step: non-finite grad norm"
+                            )
 
-            slot.optimizer.step()
-
-            for pname, param in slot.trainable_params:
-                if not bool(torch.isfinite(param).all()):
+                try:
+                    slot.optimizer.step()
+                except (OverflowError, FloatingPointError) as exc:
                     raise ServiceValidationError(
-                        f"Non-finite parameter {pname!r} after optim_step"
+                        f"Numeric overflow during optim_step ({exc}); "
+                        "rolled back trainable parameters and AdamW state"
+                    ) from exc
+                except RuntimeError as exc:
+                    if "overflow" in str(exc).lower():
+                        raise ServiceValidationError(
+                            f"Numeric overflow during optim_step ({exc}); "
+                            "rolled back trainable parameters and AdamW state"
+                        ) from exc
+                    raise
+
+                bad_name: str | None = None
+                for pname, param in handle.trainable_params:
+                    if not bool(torch.isfinite(param).all()):
+                        bad_name = pname
+                        break
+                if bad_name is None:
+                    bad_name = _optimizer_state_is_finite(torch, slot.optimizer)
+                if bad_name is not None:
+                    raise ServiceValidationError(
+                        f"Non-finite parameter or optimizer state after optim_step ({bad_name}); "
+                        "rolled back trainable parameters and AdamW state"
                     )
+            except BaseException:
+                with torch.no_grad():
+                    for (_, param), saved_t in zip(
+                        handle.trainable_params, saved_params, strict=True
+                    ):
+                        param.copy_(saved_t.to(device=param.device, dtype=param.dtype))
+                slot.optimizer.load_state_dict(saved_opt_state)
+                slot.optimizer.zero_grad(set_to_none=True)
+                slot.accumulated_microbatches = 0
+                slot.has_pending_grads = False
+                raise
 
             slot.optimizer.zero_grad(set_to_none=True)
             accum = slot.accumulated_microbatches
@@ -2444,13 +2885,14 @@ class TorchLoRAEngine:
         st_torch = _require_safetensors_torch()
 
         with slot.lock:
-            if any(p.grad is not None for _, p in slot.trainable_params):
+            handle = self._require_open_model_locked(slot)
+            if any(p.grad is not None for _, p in handle.trainable_params):
                 raise ServiceValidationError(
                     "Clear or apply pending gradients via optim_step() before save_state()"
                 )
             adapter_sd, adapter_cfg, is_peft = _extract_adapter_state_and_config(
-                slot.model,
-                slot.trainable_params,
+                handle.model,
+                handle.trainable_params,
                 slot.lora_config,
                 bias=slot.lora_bias,
             )
@@ -2474,7 +2916,7 @@ class TorchLoRAEngine:
                         "shape": list(param.shape),
                         "dtype": str(param.dtype),
                     }
-                    for pname, param in slot.trainable_params
+                    for pname, param in handle.trainable_params
                 ],
                 "optimizer": opt_meta,
                 "runtime": {
@@ -2527,12 +2969,30 @@ class TorchLoRAEngine:
         manifest: Mapping[str, Any] | None = None,
         load_optimizer: bool = True,
     ) -> ModelMetadata:
+        return self._load_state_internal(
+            model_id,
+            checkpoint_dir,
+            manifest=manifest,
+            load_optimizer=load_optimizer,
+            expected_kind="state",
+        )
+
+    def _load_state_internal(
+        self,
+        model_id: str,
+        checkpoint_dir: str | Path,
+        *,
+        manifest: Mapping[str, Any] | None = None,
+        load_optimizer: bool = True,
+        expected_kind: str = "state",
+    ) -> ModelMetadata:
         slot = self._get_model_slot(model_id)
 
         # CRITICAL: Verify SHA-256 of EVERY file BEFORE touching safetensors/torch!
-        _verified_manifest, contents, _manifest_sha256 = verify_checkpoint_directory(
+        verified_manifest, contents, _manifest_sha256 = verify_checkpoint_directory(
             checkpoint_dir,
             expected_manifest=manifest,
+            expected_kind=expected_kind,
         )
         required = {
             "adapter/adapter_model.safetensors",
@@ -2562,10 +3022,18 @@ class TorchLoRAEngine:
             error_cls=CheckpointIntegrityError,
         )
 
+        # Verify base_model matches the live slot before deserializing tensors.
+        ckpt_base = verified_manifest.get("base_model") or state_doc.get("base_model")
+        if ckpt_base is not None and str(ckpt_base) != slot.base_model:
+            raise CheckpointIntegrityError(
+                f"Checkpoint base_model {ckpt_base!r} does not match live model {slot.base_model!r}"
+            )
+
         torch = _require_torch()
         st_torch = _require_safetensors_torch()
 
         with slot.lock:
+            handle = self._require_open_model_locked(slot)
             try:
                 adapter_tensors = st_torch.load(contents["adapter/adapter_model.safetensors"])
             except Exception as exc:
@@ -2577,7 +3045,7 @@ class TorchLoRAEngine:
             if isinstance(saved_spec, list):
                 live_spec = [
                     {"name": n, "shape": list(p.shape), "dtype": str(p.dtype)}
-                    for n, p in slot.trainable_params
+                    for n, p in handle.trainable_params
                 ]
                 if len(saved_spec) != len(live_spec) or any(
                     a["name"] != b["name"] or a["shape"] != b["shape"]
@@ -2603,7 +3071,7 @@ class TorchLoRAEngine:
                 try:
                     probe_params = [
                         p.detach().cpu().clone().requires_grad_(True)
-                        for _, p in slot.trainable_params
+                        for _, p in handle.trainable_params
                     ]
                     probe_opt = torch.optim.AdamW(probe_params)
                     probe_opt.load_state_dict(copy.deepcopy(opt_state_dict))
@@ -2614,9 +3082,12 @@ class TorchLoRAEngine:
                     ) from exc
 
             _apply_verified_adapter_weights(
-                torch, slot.model, slot.trainable_params, adapter_tensors
+                torch, handle.model, handle.trainable_params, adapter_tensors
             )
 
+            restored_step = int(
+                state_doc.get("step", verified_manifest.get("step", 0))
+            )
             if load_optimizer and opt_state_dict is not None:
                 slot.optimizer.load_state_dict(opt_state_dict)
                 slot.optimizer.zero_grad(set_to_none=True)
@@ -2624,20 +3095,26 @@ class TorchLoRAEngine:
                     random.setstate(py_rng)
                 if cpu_rng is not None:
                     torch.set_rng_state(cpu_rng)
-                if cuda_rngs:
-                    torch.cuda.set_rng_state_all(cuda_rngs)
-                slot.step = int(state_doc.get("step", 0))
-                slot.weight_version = int(state_doc.get("weight_version", slot.weight_version))
+                for dev_idx, c_tensor in enumerate(cuda_rngs):
+                    torch.cuda.set_rng_state(c_tensor, device=dev_idx)
+                slot.step = restored_step
+                slot.weight_version = int(
+                    state_doc.get(
+                        "weight_version",
+                        verified_manifest.get("weight_version", slot.weight_version),
+                    )
+                )
             else:
                 slot.optimizer = torch.optim.AdamW(
-                    [p for _, p in slot.trainable_params],
+                    [p for _, p in handle.trainable_params],
                     lr=1e-4,
                     betas=(0.9, 0.95),
                     eps=1e-8,
                     weight_decay=0.0,
                 )
                 slot.optimizer.zero_grad(set_to_none=True)
-                slot.step = 0
+                # Preserve saved step counter even on weights-only restore (matching ReferenceCPUEngine).
+                slot.step = restored_step
                 slot.weight_version += 1
 
             slot.accumulated_microbatches = 0
@@ -2664,16 +3141,17 @@ class TorchLoRAEngine:
         st_torch = _require_safetensors_torch()
 
         with slot.lock:
+            handle = self._require_open_model_locked(slot)
             adapter_sd, adapter_cfg, _is_peft = _extract_adapter_state_and_config(
-                slot.model,
-                slot.trainable_params,
+                handle.model,
+                handle.trainable_params,
                 slot.lora_config,
                 bias=slot.lora_bias,
             )
             use_bf16 = (
                 bool(cast_bf16)
                 if cast_bf16 is not None
-                else (slot.device.startswith("cuda") and not slot.is_custom_factory)
+                else (handle.device.startswith("cuda") and not handle.is_custom_factory)
             )
             if use_bf16:
                 adapter_sd = {
@@ -2690,7 +3168,7 @@ class TorchLoRAEngine:
 
             vllm_exported = False
             vllm_export_info: dict[str, Any] | None = None
-            if slot.family is not None:
+            if handle.family is not None:
                 with tempfile.TemporaryDirectory(prefix="nlop-vllm-export-") as tmp_root:
                     tmp_path = Path(tmp_root)
                     hf_tmp = tmp_path / "adapter"
@@ -2698,8 +3176,8 @@ class TorchLoRAEngine:
                     (hf_tmp / "adapter_model.safetensors").write_bytes(adapter_bytes)
                     (hf_tmp / "adapter_config.json").write_bytes(adapter_cfg_bytes)
                     vllm_tmp = tmp_path / "adapter-vllm"
-                    vllm_export_info = export_vllm_adapter(hf_tmp, vllm_tmp, slot.family)
-                    verify_vllm_adapter_export(vllm_tmp, slot.family, expected_hf_dir=hf_tmp)
+                    vllm_export_info = export_vllm_adapter(hf_tmp, vllm_tmp, handle.family)
+                    verify_vllm_adapter_export(vllm_tmp, handle.family, expected_hf_dir=hf_tmp)
                     for child in sorted(vllm_tmp.rglob("*")):
                         if child.is_file():
                             rel = child.relative_to(vllm_tmp).as_posix()
@@ -2770,6 +3248,74 @@ class TorchLoRAEngine:
     # Sampler lifecycle: create_sampler / sample / compute_logprobs
     # ------------------------------------------------------------------
 
+    def _try_acquire_shared_handle(
+        self,
+        *,
+        base_model: str,
+        src_model_id: str | None,
+        adapter_tensors: Mapping[str, Any] | None,
+        adapter_cfg: Mapping[str, Any] | None = None,
+    ) -> tuple[_SharedModelHandle | None, bool]:
+        """Find a resident handle for ``base_model`` and increment refcount under ``self._lock``.
+
+        Returns ``(handle, use_disable_adapter)``.
+        """
+        req_alpha: float | None = None
+        if adapter_cfg is not None and adapter_cfg.get("lora_alpha") is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                req_alpha = float(adapter_cfg["lora_alpha"])
+
+        with self._lock:
+            candidates: list[_SharedModelHandle] = []
+            if src_model_id is not None:
+                mslot = self._models.get(src_model_id)
+                if (
+                    mslot is not None
+                    and not mslot.closed
+                    and mslot.handle is not None
+                    and not mslot.handle.destroyed
+                    and mslot.base_model == base_model
+                ):
+                    candidates.append(mslot.handle)
+            for mslot in self._models.values():
+                if (
+                    not mslot.closed
+                    and mslot.handle is not None
+                    and not mslot.handle.destroyed
+                    and mslot.base_model == base_model
+                    and mslot.handle not in candidates
+                ):
+                    candidates.append(mslot.handle)
+            for sslot in self._samplers.values():
+                if (
+                    not sslot.closed
+                    and sslot.mode == "colocated"
+                    and sslot.handle is not None
+                    and not sslot.handle.destroyed
+                    and sslot.base_model == base_model
+                    and sslot.handle not in candidates
+                ):
+                    candidates.append(sslot.handle)
+
+            for handle in candidates:
+                if adapter_tensors is not None:
+                    if (
+                        req_alpha is not None
+                        and handle.lora_alpha is not None
+                        and not math.isclose(req_alpha, handle.lora_alpha, rel_tol=1e-6, abs_tol=1e-9)
+                    ):
+                        continue
+                    if _adapter_shapes_match_model(
+                        handle.model, handle.trainable_params, adapter_tensors
+                    ):
+                        handle.refcount += 1
+                        return handle, False
+                else:
+                    if hasattr(handle.model, "disable_adapter"):
+                        handle.refcount += 1
+                        return handle, True
+        return None, False
+
     def create_sampler(
         self,
         sampler_id: str,
@@ -2778,7 +3324,7 @@ class TorchLoRAEngine:
         manifest: Mapping[str, Any] | None = None,
         *,
         vllm_url: str | None = None,
-        allow_non_loopback: bool = False,
+        allow_non_loopback: bool | None = None,
         vllm_api_key: str | None = None,
         vllm_timeout_s: float = 300.0,
         model_family: str = "auto",
@@ -2827,17 +3373,29 @@ class TorchLoRAEngine:
             else 0
         )
 
+        effective_vllm_url = vllm_url if vllm_url is not None else self._default_vllm_url
+        effective_allow_non_loopback = (
+            bool(allow_non_loopback)
+            if allow_non_loopback is not None
+            else self._allow_non_loopback_vllm
+        )
+        effective_vllm_key = (
+            vllm_api_key if vllm_api_key is not None else self._default_vllm_api_key
+        )
+
         # Mode A: external loopback vLLM worker sampler (split-GPU rollouts)
-        if vllm_url is not None:
-            parsed_url = urllib.parse.urlparse(vllm_url)
+        if effective_vllm_url is not None:
+            parsed_url = urllib.parse.urlparse(effective_vllm_url)
             if parsed_url.scheme not in ("http", "https") or not parsed_url.hostname:
-                raise ServiceValidationError(f"Invalid vllm_url: {vllm_url!r}")
-            if not allow_non_loopback and not is_loopback_host(parsed_url.hostname):
+                raise ServiceValidationError(f"Invalid vllm_url: {effective_vllm_url!r}")
+            if not effective_allow_non_loopback and not is_loopback_host(parsed_url.hostname):
                 raise ServiceValidationError(
-                    f"Refusing non-loopback vllm_url {vllm_url!r} without allow_non_loopback=True"
+                    f"Refusing non-loopback vllm_url {effective_vllm_url!r} "
+                    "without allow_non_loopback=True"
                 )
-            norm_url = vllm_url.rstrip("/")
+            norm_url = effective_vllm_url.rstrip("/")
             vllm_model_name = base_model
+            adapter_loaded = False
             if resolved_adapter_dir is not None:
                 vllm_sub = resolved_adapter_dir / "adapter-vllm"
                 lora_load_path = (
@@ -2852,10 +3410,19 @@ class TorchLoRAEngine:
                     norm_url,
                     "/v1/load_lora_adapter",
                     {"lora_name": sampler_id, "lora_path": str(lora_load_path.resolve())},
-                    api_key=vllm_api_key,
+                    api_key=effective_vllm_key,
                     timeout=vllm_timeout_s,
                 )
                 vllm_model_name = sampler_id
+                adapter_loaded = True
+
+            # Look up vocab_size from any resident model for the same base_model if available.
+            inferred_vocab: int | None = None
+            with self._lock:
+                for mslot in self._models.values():
+                    if not mslot.closed and mslot.base_model == base_model and mslot.vocab_size:
+                        inferred_vocab = mslot.vocab_size
+                        break
 
             slot = _TorchSamplerSlot(
                 sampler_id=sampler_id,
@@ -2863,26 +3430,44 @@ class TorchLoRAEngine:
                 adapter_dir=str(resolved_adapter_dir.absolute()) if resolved_adapter_dir else None,
                 mode="vllm_http",
                 device="remote",
+                vocab_size=inferred_vocab,
                 model_id=src_model_id,
                 checkpoint_uri=src_uri,
                 weight_version=src_weight_version,
                 manifest_sha256=manifest_sha256,
                 vllm_url=norm_url,
-                vllm_api_key=vllm_api_key,
+                vllm_api_key=effective_vllm_key,
                 vllm_timeout_s=_validate_finite_float(
                     vllm_timeout_s, "vllm_timeout_s", min_val=0.0, min_inclusive=False
                 ),
                 vllm_model_name=vllm_model_name,
+                vllm_adapter_loaded=adapter_loaded,
             )
+            insert_error: Exception | None = None
             with self._lock:
-                self._samplers[sampler_id] = slot
+                if self._closed:
+                    insert_error = ServiceUnavailableError("TorchLoRAEngine has been shut down")
+                elif sampler_id in self._samplers:
+                    insert_error = ServiceValidationError(
+                        f"sampler_id already exists: {sampler_id!r}"
+                    )
+                elif len(self._samplers) >= self._max_samplers:
+                    insert_error = ServiceUnavailableError(
+                        f"Maximum active samplers reached ({self._max_samplers})"
+                    )
+                else:
+                    self._samplers[sampler_id] = slot
+            if insert_error is not None:
+                self._release_sampler_slot(slot)
+                raise insert_error
             return self._build_sampler_metadata(slot)
 
-        # Mode B: colocated PyTorch / HF sampler
+        # Mode B: colocated PyTorch / HF sampler (shares resident base model whenever compatible!)
         torch = _require_torch()
         device = self._resolve_device(torch)
         adapter_bytes: bytes | None = None
         adapter_cfg: dict[str, Any] | None = None
+        adapter_cpu_tensors: dict[str, Any] | None = None
         if verified_contents is not None:
             if "adapter/adapter_model.safetensors" in verified_contents:
                 adapter_bytes = verified_contents["adapter/adapter_model.safetensors"]
@@ -2902,112 +3487,162 @@ class TorchLoRAEngine:
                 raise CheckpointIntegrityError(
                     "Verified adapter_dir does not contain adapter_model.safetensors"
                 )
-
-        parsed_lora, target_preset, lora_bias = _parse_lora_config(
-            lora_config
-            if lora_config is not None
-            else (
-                {
-                    "rank": adapter_cfg.get("r", 16),
-                    "alpha": adapter_cfg.get("lora_alpha"),
-                    "dropout": 0.0,
-                    "target_modules": adapter_cfg.get("target_modules") or (),
-                }
-                if adapter_cfg is not None
-                else None
-            ),
-            r3_mode="off",
-        )
-
-        tokenizer: Any = None
-        family: ModelFamilyAdapter | None = None
-        moe_layout: MoERoutingLayout | None = None
-        router_pred = self._router_predicate
-
-        if self._model_factory is not None:
-            built = self._model_factory(base_model, parsed_lora, device)
-            if isinstance(built, Mapping):
-                model = built["model"]
-                tokenizer = built.get("tokenizer")
-                if built.get("family") is not None:
-                    family = resolve_model_family(built["family"])
-                moe_layout = built.get("moe_layout")
-                if built.get("router_predicate") is not None:
-                    router_pred = built["router_predicate"]
-            elif isinstance(built, tuple) and len(built) == 2:
-                model, tokenizer = built
-            else:
-                model = built
-            if hasattr(model, "to"):
-                model = model.to(device)
-        else:
-            model, tokenizer, family, moe_layout, _, _ = self._load_hf_peft_model(
-                torch=torch,
-                base_model=base_model,
-                lora_config=parsed_lora,
-                target_preset=target_preset,
-                lora_bias=lora_bias,
-                model_family=model_family,
-                r3_mode="off",
-                device=device,
-                revision=revision,
-                fp8_mode=fp8_mode,
-                attn_implementation=attn_implementation,
-                gradient_checkpointing=False,
-            )
-
-        if adapter_bytes is not None:
             st_torch = _require_safetensors_torch()
             try:
-                loaded_tensors = st_torch.load(adapter_bytes)
+                raw_loaded = st_torch.load(adapter_bytes)
             except Exception as exc:
                 raise CheckpointIntegrityError(
                     f"Failed to deserialize verified sampler adapter: {exc}"
                 ) from exc
+            adapter_cpu_tensors = {
+                str(k): t.detach().cpu().contiguous().clone() for k, t in raw_loaded.items()
+            }
+
+        shared_handle, use_disable_adapter = self._try_acquire_shared_handle(
+            base_model=base_model,
+            src_model_id=src_model_id,
+            adapter_tensors=adapter_cpu_tensors,
+            adapter_cfg=adapter_cfg,
+        )
+
+        if shared_handle is not None:
+            handle = shared_handle
+        else:
+            parsed_lora, target_preset, lora_bias = _parse_lora_config(
+                lora_config
+                if lora_config is not None
+                else (
+                    {
+                        "rank": adapter_cfg.get("r", 16),
+                        "alpha": adapter_cfg.get("lora_alpha"),
+                        "dropout": 0.0,
+                        "target_modules": adapter_cfg.get("target_modules") or (),
+                    }
+                    if adapter_cfg is not None
+                    else None
+                ),
+                r3_mode="off",
+            )
+
+            tokenizer: Any = None
+            family: ModelFamilyAdapter | None = None
+            moe_layout: MoERoutingLayout | None = None
+            router_pred = self._router_predicate
+
+            if self._model_factory is not None:
+                built = self._model_factory(base_model, parsed_lora, device)
+                if isinstance(built, Mapping):
+                    model = built["model"]
+                    tokenizer = built.get("tokenizer")
+                    if built.get("family") is not None:
+                        family = resolve_model_family(built["family"])
+                    moe_layout = built.get("moe_layout")
+                    if built.get("router_predicate") is not None:
+                        router_pred = built["router_predicate"]
+                elif isinstance(built, tuple) and len(built) == 2:
+                    model, tokenizer = built
+                else:
+                    model = built
+                if hasattr(model, "to"):
+                    model = model.to(device)
+            else:
+                model, tokenizer, family, moe_layout, _, _ = self._load_hf_peft_model(
+                    torch=torch,
+                    base_model=base_model,
+                    lora_config=parsed_lora,
+                    target_preset=target_preset,
+                    lora_bias=lora_bias,
+                    model_family=model_family,
+                    r3_mode="off",
+                    device=device,
+                    revision=revision,
+                    fp8_mode=fp8_mode,
+                    attn_implementation=attn_implementation,
+                    gradient_checkpointing=False,
+                )
+
             trainable_params = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
-            _apply_verified_adapter_weights(torch, model, trainable_params, loaded_tensors)
+            if adapter_cpu_tensors is not None:
+                _apply_verified_adapter_weights(
+                    torch, model, trainable_params, adapter_cpu_tensors
+                )
 
-        if hasattr(model, "eval"):
-            model.eval()
-        for param in model.parameters():
-            param.requires_grad_(False)
+            if hasattr(model, "eval"):
+                model.eval()
+            for param in model.parameters():
+                param.requires_grad_(False)
 
-        r3_router_names = (
-            family.router_class_names if family is not None else DEFAULT_ROUTER_CLASS_NAMES
-        )
-        r3 = CheckpointSafeR3(
-            model,
-            router_class_names=r3_router_names,
-            router_predicate=router_pred,
-            require_routers=False,
-            scoring_func=family.r3_scoring_func if family is not None else "sigmoid",
-            cast_weights_to_logits_dtype=(
-                family.r3_cast_weights_to_logits_dtype if family is not None else False
-            ),
-            norm_topk_prob=family.r3_norm_topk_prob if family is not None else True,
-        )
-        if r3.router_count == 0:
-            r3.remove()
-            r3 = None
+            r3_router_names = (
+                family.router_class_names if family is not None else DEFAULT_ROUTER_CLASS_NAMES
+            )
+            r3 = CheckpointSafeR3(
+                model,
+                router_class_names=r3_router_names,
+                router_predicate=router_pred,
+                require_routers=False,
+                scoring_func=family.r3_scoring_func if family is not None else "sigmoid",
+                cast_weights_to_logits_dtype=(
+                    family.r3_cast_weights_to_logits_dtype if family is not None else False
+                ),
+                norm_topk_prob=family.r3_norm_topk_prob if family is not None else True,
+            )
+            if r3.router_count == 0:
+                r3.remove()
+                r3 = None
+
+            handle = _SharedModelHandle(
+                base_model=base_model,
+                device=device,
+                model=model,
+                tokenizer=tokenizer,
+                trainable_params=trainable_params,
+                family=family,
+                moe_layout=moe_layout,
+                r3=r3,
+                vocab_size=_infer_vocab_size(model),
+                is_custom_factory=self._model_factory is not None,
+                lora_alpha=(
+                    float(parsed_lora.alpha)
+                    if parsed_lora.alpha is not None
+                    else float(2 * parsed_lora.rank)
+                ),
+                router_predicate=router_pred,
+                refcount=1,
+            )
 
         slot = _TorchSamplerSlot(
             sampler_id=sampler_id,
             base_model=base_model,
             adapter_dir=str(resolved_adapter_dir.absolute()) if resolved_adapter_dir else None,
             mode="colocated",
-            device=device,
-            model=model,
-            tokenizer=tokenizer,
-            family=family,
-            moe_layout=moe_layout,
-            r3=r3,
+            device=handle.device,
+            handle=handle,
+            adapter_cpu_state=adapter_cpu_tensors,
+            use_disable_adapter=use_disable_adapter,
+            vocab_size=handle.vocab_size,
             model_id=src_model_id,
             checkpoint_uri=src_uri,
             weight_version=src_weight_version,
             manifest_sha256=manifest_sha256,
+            lock=handle.lock,
         )
+
+        # Atomic re-check of closed, duplicate sampler_id, and max_samplers under insert lock.
+        insert_error = None
         with self._lock:
-            self._samplers[sampler_id] = slot
+            if self._closed:
+                insert_error = ServiceUnavailableError("TorchLoRAEngine has been shut down")
+            elif sampler_id in self._samplers:
+                insert_error = ServiceValidationError(f"sampler_id already exists: {sampler_id!r}")
+            elif len(self._samplers) >= self._max_samplers:
+                insert_error = ServiceUnavailableError(
+                    f"Maximum active samplers reached ({self._max_samplers})"
+                )
+            else:
+                self._samplers[sampler_id] = slot
+        if insert_error is not None:
+            self._release_sampler_slot(slot)
+            raise insert_error
         return self._build_sampler_metadata(slot)
 
     def _build_sampler_metadata(self, slot: _TorchSamplerSlot) -> SamplerMetadata:
@@ -3019,6 +3654,8 @@ class TorchLoRAEngine:
             extra["adapter_dir"] = slot.adapter_dir
         if slot.vllm_url is not None:
             extra["vllm_url"] = slot.vllm_url
+        if slot.handle is not None:
+            extra["shared_base_model"] = slot.handle.refcount > 1
         return SamplerMetadata(
             sampler_id=slot.sampler_id,
             base_model=slot.base_model,
@@ -3057,6 +3694,38 @@ class TorchLoRAEngine:
             raise ServiceUnavailableError(f"vLLM worker returned invalid JSON: {exc}") from exc
         return parsed if isinstance(parsed, dict) else {"data": parsed}
 
+    @contextlib.contextmanager
+    def _activate_sampler_weights_locked(
+        self,
+        torch: Any,
+        slot: _TorchSamplerSlot,
+    ):
+        """Temporarily swap sampler LoRA weights onto the shared resident base model."""
+        assert slot.handle is not None
+        handle = slot.handle
+        was_training = bool(getattr(handle.model, "training", False))
+        saved_adapter: dict[str, Any] | None = None
+        disable_ctx: Any = contextlib.nullcontext()
+        if slot.adapter_cpu_state is not None:
+            saved_adapter = _snapshot_adapter_cpu(handle.model, handle.trainable_params)
+            _apply_verified_adapter_weights(
+                torch, handle.model, handle.trainable_params, slot.adapter_cpu_state
+            )
+        elif slot.use_disable_adapter and hasattr(handle.model, "disable_adapter"):
+            disable_ctx = handle.model.disable_adapter()
+        if hasattr(handle.model, "eval"):
+            handle.model.eval()
+        try:
+            with disable_ctx:
+                yield handle
+        finally:
+            if saved_adapter is not None:
+                _apply_verified_adapter_weights(
+                    torch, handle.model, handle.trainable_params, saved_adapter
+                )
+            if was_training and hasattr(handle.model, "train"):
+                handle.model.train()
+
     def sample(
         self,
         sampler_id: str,
@@ -3071,6 +3740,8 @@ class TorchLoRAEngine:
         params = _parse_sampling_params(sampling_params)
 
         with slot.lock:
+            self._require_open_sampler_locked(slot)
+            _validate_token_ids_in_vocab(prompt_tokens, slot.vocab_size, "prompt")
             if slot.mode == "vllm_http":
                 return self._sample_vllm_http(
                     slot,
@@ -3106,6 +3777,7 @@ class TorchLoRAEngine:
             "top_p": params.top_p,
             "logprobs": 1 if params.logprobs else None,
             "echo": bool(include_prompt_logprobs),
+            "return_token_ids": True,
         }
         if params.top_k > 0:
             body["top_k"] = params.top_k
@@ -3127,25 +3799,56 @@ class TorchLoRAEngine:
         )
         choices = resp.get("choices") or []
         if len(choices) != num_samples:
-            raise ServiceUnavailableError(
+            raise ServiceError(
                 f"vLLM worker returned {len(choices)} choices, expected {num_samples}"
             )
 
         sequences: list[SampledSequence] = []
         prompt_lps: tuple[float | None, ...] | None = None
-        for choice in choices:
-            tok_ids = tuple(int(t) for t in (choice.get("token_ids") or ()))
-            lp_block = choice.get("logprobs") or {}
-            raw_lps = lp_block.get("token_logprobs")
-            if params.logprobs and isinstance(raw_lps, list):
-                if include_prompt_logprobs and len(raw_lps) >= len(prompt_tokens):
+        for idx, choice in enumerate(choices):
+            if not isinstance(choice, Mapping):
+                raise ServiceError(f"vLLM worker choice[{idx}] must be an object")
+            raw_tok_ids = choice.get("token_ids")
+            if (
+                raw_tok_ids is None
+                or isinstance(raw_tok_ids, (str, bytes))
+                or not isinstance(raw_tok_ids, Sequence)
+            ):
+                raise ServiceError(
+                    f"vLLM worker choice[{idx}] missing required 'token_ids' list "
+                    "(verify vLLM supports return_token_ids=True)"
+                )
+            tok_ids = tuple(_as_strict_int(t, f"vllm.choices[{idx}].token_ids") for t in raw_tok_ids)
+
+            lp_block = choice.get("logprobs")
+            raw_lps = lp_block.get("token_logprobs") if isinstance(lp_block, Mapping) else None
+            if params.logprobs:
+                if not isinstance(raw_lps, list):
+                    raise ServiceError(
+                        f"vLLM worker choice[{idx}] omitted 'logprobs.token_logprobs'"
+                    )
+                if include_prompt_logprobs:
+                    if len(raw_lps) < len(prompt_tokens):
+                        raise ServiceError(
+                            f"vLLM worker choice[{idx}] token_logprobs ({len(raw_lps)}) "
+                            f"shorter than prompt ({len(prompt_tokens)})"
+                        )
                     if prompt_lps is None:
                         prompt_lps = tuple(
-                            None if x is None else float(x) for x in raw_lps[: len(prompt_tokens)]
+                            None if x is None else _validate_finite_float(x, "prompt_logprob")
+                            for x in raw_lps[: len(prompt_tokens)]
                         )
-                    comp_lps = tuple(float(x) for x in raw_lps[len(prompt_tokens) :])
+                    comp_raw = raw_lps[len(prompt_tokens) :]
                 else:
-                    comp_lps = tuple(float(x) for x in raw_lps)
+                    comp_raw = raw_lps
+                if len(comp_raw) != len(tok_ids):
+                    raise ServiceError(
+                        f"vLLM worker choice[{idx}] logprobs length ({len(comp_raw)}) != "
+                        f"token_ids length ({len(tok_ids)})"
+                    )
+                comp_lps: tuple[float, ...] | None = tuple(
+                    _validate_finite_float(x, f"vllm.choices[{idx}].logprob") for x in comp_raw
+                )
             else:
                 comp_lps = None
 
@@ -3173,7 +3876,10 @@ class TorchLoRAEngine:
             prompt_logprobs=prompt_lps,
             sampler_id=slot.sampler_id,
             weight_version=slot.weight_version,
-            metrics={"num_samples": float(len(sequences)), "prompt_tokens": float(len(prompt_tokens))},
+            metrics={
+                "num_samples": float(len(sequences)),
+                "prompt_tokens": float(len(prompt_tokens)),
+            },
         )
 
     def _sample_colocated(
@@ -3186,20 +3892,16 @@ class TorchLoRAEngine:
         include_prompt_logprobs: bool,
     ) -> SampleResponse:
         torch = _require_torch()
-        was_training = bool(getattr(slot.model, "training", False))
-        if hasattr(slot.model, "eval"):
-            slot.model.eval()
-
         stop_id_set = set(params.stop_token_ids)
         sequences: list[SampledSequence] = []
         prompt_logprobs_out: tuple[float | None, ...] | None = None
 
-        try:
+        with self._activate_sampler_weights_locked(torch, slot) as handle:
             # Strictly torch.no_grad(), never torch.inference_mode().
             with torch.no_grad():
                 if include_prompt_logprobs:
                     prompt_logprobs_out = tuple(
-                        self._compute_logprobs_colocated_unlocked(torch, slot, prompt_tokens)
+                        self._compute_logprobs_handle_unlocked(torch, handle, prompt_tokens)
                     )
 
                 for sample_idx in range(num_samples):
@@ -3215,11 +3917,14 @@ class TorchLoRAEngine:
                     stop_reason = "length"
 
                     for _step in range(params.max_tokens):
-                        input_ids = torch.tensor([cur_tokens], dtype=torch.long, device=slot.device)
+                        _validate_token_ids_in_vocab(cur_tokens, handle.vocab_size, "prompt")
+                        input_ids = torch.tensor(
+                            [cur_tokens], dtype=torch.long, device=handle.device
+                        )
                         fwd_kwargs: dict[str, Any] = {}
-                        if _model_supports_kwarg(slot.model, "use_cache"):
+                        if _model_supports_kwarg(handle.model, "use_cache"):
                             fwd_kwargs["use_cache"] = False
-                        outputs = slot.model(input_ids=input_ids, **fwd_kwargs)
+                        outputs = handle.model(input_ids=input_ids, **fwd_kwargs)
                         logits = _extract_logits(outputs)
                         next_logits = logits[0, -1, :].float()
                         if not bool(torch.isfinite(next_logits).all()):
@@ -3272,22 +3977,22 @@ class TorchLoRAEngine:
                             break
                         if (
                             params.stop
-                            and slot.tokenizer is not None
-                            and hasattr(slot.tokenizer, "decode")
+                            and handle.tokenizer is not None
+                            and hasattr(handle.tokenizer, "decode")
                         ):
-                            decoded_so_far = str(slot.tokenizer.decode(generated))
+                            decoded_so_far = str(handle.tokenizer.decode(generated))
                             if any(s and decoded_so_far.endswith(s) for s in params.stop):
                                 stop_reason = "stop"
                                 break
 
                     text: str | None = None
-                    if slot.tokenizer is not None and hasattr(slot.tokenizer, "decode"):
-                        text = str(slot.tokenizer.decode(generated))
+                    if handle.tokenizer is not None and hasattr(handle.tokenizer, "decode"):
+                        text = str(handle.tokenizer.decode(generated))
 
                     routed_td: TensorData | None = None
-                    if params.return_routed_experts and slot.r3 is not None and generated:
-                        routed_td = self._capture_routed_experts_colocated(
-                            torch, slot, list(prompt_tokens) + generated[:-1]
+                    if params.return_routed_experts and generated:
+                        routed_td = self._capture_routed_experts_handle(
+                            torch, handle, list(prompt_tokens) + generated[:-1]
                         )
 
                     sequences.append(
@@ -3300,9 +4005,6 @@ class TorchLoRAEngine:
                             routed_experts_blob_ref=None,
                         )
                     )
-        finally:
-            if was_training and hasattr(slot.model, "train"):
-                slot.model.train()
 
         return SampleResponse(
             sequences=tuple(sequences),
@@ -3316,36 +4018,63 @@ class TorchLoRAEngine:
             },
         )
 
-    def _capture_routed_experts_colocated(
+    def _capture_routed_experts_handle(
         self,
         torch: Any,
-        slot: _TorchSamplerSlot,
+        handle: _SharedModelHandle,
         full_prefix_tokens: Sequence[int],
-    ) -> TensorData:
-        assert slot.r3 is not None
-        slot.r3.start_record()
+    ) -> TensorData | None:
+        r3 = handle.r3
+        temp_r3: CheckpointSafeR3 | None = None
+        if r3 is None:
+            r3_router_names = (
+                handle.family.router_class_names
+                if handle.family is not None
+                else DEFAULT_ROUTER_CLASS_NAMES
+            )
+            temp_r3 = CheckpointSafeR3(
+                handle.model,
+                router_class_names=r3_router_names,
+                router_predicate=handle.router_predicate,
+                require_routers=False,
+                scoring_func=handle.family.r3_scoring_func if handle.family is not None else "sigmoid",
+                cast_weights_to_logits_dtype=(
+                    handle.family.r3_cast_weights_to_logits_dtype
+                    if handle.family is not None
+                    else False
+                ),
+                norm_topk_prob=handle.family.r3_norm_topk_prob if handle.family is not None else True,
+            )
+            if temp_r3.router_count == 0:
+                temp_r3.remove()
+                return None
+            r3 = temp_r3
+
+        r3.start_record()
         try:
             input_ids = torch.tensor(
-                [list(full_prefix_tokens)], dtype=torch.long, device=slot.device
+                [list(full_prefix_tokens)], dtype=torch.long, device=handle.device
             )
             fwd_kwargs: dict[str, Any] = {}
-            if _model_supports_kwarg(slot.model, "use_cache"):
+            if _model_supports_kwarg(handle.model, "use_cache"):
                 fwd_kwargs["use_cache"] = False
-            slot.model(input_ids=input_ids, **fwd_kwargs)
-            snapshot = slot.r3.finalize_record()
+            handle.model(input_ids=input_ids, **fwd_kwargs)
+            snapshot = r3.finalize_record()
         finally:
-            slot.r3.stop()
+            r3.stop()
+            if temp_r3 is not None:
+                temp_r3.remove()
 
-        layout = slot.moe_layout
+        layout = handle.moe_layout
         if layout is not None:
             nested = r3_snapshot_to_vllm_routed_experts(
                 snapshot,
-                router_keys_by_layer=slot.r3.router_indices,
+                router_keys_by_layer=r3.router_indices,
                 layout=layout,
             )
             num_experts = layout.num_experts
         else:
-            n_routers = slot.r3.router_count
+            n_routers = r3.router_count
             passes_per_router = max(pass_idx for _, pass_idx in snapshot) + 1
             sample_tensor = next(iter(snapshot.values()))
             topk = int(sample_tensor.shape[-1])
@@ -3364,14 +4093,14 @@ class TorchLoRAEngine:
                 )
                 nested = r3_snapshot_to_vllm_routed_experts(
                     snapshot,
-                    router_keys_by_layer=slot.r3.router_indices,
+                    router_keys_by_layer=r3.router_indices,
                     layout=inferred_layout,
                 )
             else:
                 t_len = int(sample_tensor.shape[0])
                 ordered_visits: list[list[list[int]]] = []
                 for pass_idx in range(passes_per_router):
-                    for r_key in slot.r3.router_indices:
+                    for r_key in r3.router_indices:
                         ordered_visits.append(snapshot[(r_key, pass_idx)].tolist())
                 nested = [
                     [ordered_visits[v][t] for v in range(len(ordered_visits))]
@@ -3390,6 +4119,8 @@ class TorchLoRAEngine:
         prompt_tokens = _extract_prompt_tokens(prompt)
 
         with slot.lock:
+            self._require_open_sampler_locked(slot)
+            _validate_token_ids_in_vocab(prompt_tokens, slot.vocab_size, "prompt")
             if slot.mode == "vllm_http":
                 assert slot.vllm_url is not None
                 resp = self._vllm_post_json(
@@ -3417,41 +4148,33 @@ class TorchLoRAEngine:
                 return [None if x is None else float(x) for x in raw_lps]
 
             torch = _require_torch()
-            was_training = bool(getattr(slot.model, "training", False))
-            if hasattr(slot.model, "eval"):
-                slot.model.eval()
-            try:
+            with self._activate_sampler_weights_locked(torch, slot) as handle:
                 # Strictly torch.no_grad(), never torch.inference_mode().
                 with torch.no_grad():
-                    return self._compute_logprobs_colocated_unlocked(torch, slot, prompt_tokens)
-            finally:
-                if was_training and hasattr(slot.model, "train"):
-                    slot.model.train()
+                    return self._compute_logprobs_handle_unlocked(torch, handle, prompt_tokens)
 
-    def _compute_logprobs_colocated_unlocked(
+    def _compute_logprobs_handle_unlocked(
         self,
         torch: Any,
-        slot: _TorchSamplerSlot,
+        handle: _SharedModelHandle,
         prompt_tokens: tuple[int, ...],
     ) -> list[float | None]:
+        _validate_token_ids_in_vocab(prompt_tokens, handle.vocab_size, "prompt")
         if len(prompt_tokens) == 1:
             return [None]
-        input_ids = torch.tensor([list(prompt_tokens)], dtype=torch.long, device=slot.device)
+        input_ids = torch.tensor([list(prompt_tokens)], dtype=torch.long, device=handle.device)
         fwd_kwargs: dict[str, Any] = {}
-        if _model_supports_kwarg(slot.model, "use_cache"):
+        if _model_supports_kwarg(handle.model, "use_cache"):
             fwd_kwargs["use_cache"] = False
-        outputs = slot.model(input_ids=input_ids, **fwd_kwargs)
+        outputs = handle.model(input_ids=input_ids, **fwd_kwargs)
         logits = _extract_logits(outputs)[0].float()
         if not bool(torch.isfinite(logits).all()):
             raise ServiceValidationError("Model produced non-finite logits in compute_logprobs")
         shift_logits = logits[:-1, :]
+        vocab_size = int(shift_logits.shape[-1])
+        _validate_token_ids_in_vocab(prompt_tokens[1:], vocab_size, "prompt")
         shift_targets = torch.tensor(
             list(prompt_tokens[1:]), dtype=torch.long, device=logits.device
         )
-        vocab_size = int(shift_logits.shape[-1])
-        if int(shift_targets.max().item()) >= vocab_size:
-            raise ServiceValidationError(
-                f"Prompt token {int(shift_targets.max().item())} exceeds vocab_size={vocab_size}"
-            )
         lps = shift_logits.log_softmax(dim=-1).gather(-1, shift_targets[:, None]).squeeze(-1)
         return [None, *[float(x) for x in lps.detach().cpu().tolist()]]

@@ -6,6 +6,9 @@
 - `nlop-service --engine torch` (local 1–2 GPU PyTorch/PEFT/R3/vLLM training), or
 - a remote Propagator GPU session via `PropagatorSessionTransport`.
 
+> [!NOTE]
+> **Module packaging layout:** The `nlop.cookbook` package (renderers, environments, training loops, and CLI recipes) is delivered in sibling PR #17, and `nlop.propagator` (`PropagatorSessionTransport`, `PropagatorRewardBackend`) is delivered in sibling PR #15; both build directly on `nlop.service` (`nlop-service --engine reference|torch`).
+
 ---
 
 ## Core Building Blocks
